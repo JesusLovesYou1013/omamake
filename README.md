@@ -2,7 +2,7 @@
 
 A parametric 3D CAD program made for [Omarchy](https://omarchy.org), and for any Linux system.
 
-**Status: version 0.53.** Sketch mode is about 95% done. Extrude, Chamfer and Fillet are the modelling tools so far, and cutting from a projected outline now works on real imported parts. The Timeline scrubs back and forth over every step, also in files opened from disk, and shows a chamfer, fillet or extrude growing as you drag. The other modelling tools are next.
+**Status: version 0.54.** Sketch mode is about 95% done. Extrude, Revolve, Chamfer, Fillet and Thread are the modelling tools so far, with all of Fusion 360's construction planes, and any step can be edited from the Timeline. A low-power mode on a second, lighter geometry engine is being built. The Timeline scrubs back and forth over every step, also in files opened from disk, and shows a chamfer, fillet or extrude growing as you drag. The other modelling tools are next.
 
 ## What works so far
 
@@ -16,18 +16,26 @@ A parametric 3D CAD program made for [Omarchy](https://omarchy.org), and for any
 - **Importing.** STEP, STL and OBJ files come in as solids. Fit Curved Surfaces turns a mesh's facets into true cylinders, cones, spheres, fillets and threads, and asks whether the mesh is Low Poly or Low Res. Every real triangle is kept; only loose specks under 0.02 mm, not attached to the model, are dropped. It's been proven on one threaded part and a set of test models so far.
 - **Extrude** (E in a sketch). Pull a closed sketch profile or a flat face into a new body, or join, cut or intersect with the bodies already there. A cut shows the solid it will leave while you drag, and keeps up on large imported parts. When a cut's outline lies right on a body's walls, the edges on a wall move 0.01 mm into empty space so the cut comes out clean, against every body it reaches.
 - **Chamfer and Fillet** (Shift+C, Shift+F). Bevel or round edges, every edge of a face, or a single corner or cone tip, with a live preview you drag or type into. Equal, Two Distances and Distance and Angle chamfers; Constant Radius and Chord Length fillets. Sizes too big for the space keep cutting evenly until the cuts meet (a cylinder's two rims rounded to its radius make a sphere), and chamfers and fillets that run into each other blend in either order.
+- **Revolve.** Turn a sketch profile or a face about an axis into a new body, or join, cut or intersect, like Extrude.
+- **Thread.** Real modelled threads in holes or on shafts, picked from over 650 threads in 32 families (metric, unified, pipe, ACME, hose and hydraulic), with classes of fit and an extra 3D printing clearance on top.
+- **Construction planes.** All eight of Fusion 360's kinds, plus a plane at right angles to an edge.
+- **Editing the history.** Double-click a step in the Timeline to change it; every step after it is made again.
+- **The Browser** can rename, delete and drag things into components, and a star on the Timeline makes a component the active one.
+- **Keyboard Bindings.** Every function's keys, one set for Model Mode and one for Sketch Mode, recorded right in the window.
+- **Two engines.** OpenCascade (exact surfaces) is the main engine; a lighter one built on Manifold (triangles) is coming for low-power machines. Each one opens the other's files. Both are frozen copies kept in `third_party/`, so a system update can't change OmaMake's results.
 - **Exporting** a body, a component or the whole design as a STEP file (pick it first), and sketches as a DXF file for cutting shops: pick the side that faces you and which way is down, or just export as drawn, with the dimensions placed exactly where the sketch shows them if you like.
 - **Esc.** One Esc steps out of the part of a tool you're in (a text box, a pick) without undoing or confirming anything; two quick presses leave the tool, and in a sketch they finish it.
 - **Low memory guard.** If the system runs low on memory during heavy work, OmaMake stops, closes itself to protect the system, and offers the design back the next time it starts.
-- **Saving.** Save and Save As (Ctrl+S, Ctrl+Shift+S, or search) write the whole design, its sketches, constraints and history to a readable `.omamake` file, in `~/Documents/OmaMake` unless you pick another folder. Opening comes next.
+- **Saving.** Save and Save As (Ctrl+S, Ctrl+Shift+S, or search) write the whole design, its sketches, constraints and history to a packed `.omamake` file, in `~/Documents/OmaMake` unless you pick another folder, and open it again.
 - **One history.** Every action is kept in order and Ctrl+Z steps back through all of them, in and out of sketches. The Timeline along the bottom shows it: a sketch is one point there, and inside a sketch you see only that sketch's own steps. Drag the marker back and forth to see the design as it was at any step; in an opened file the steps are rebuilt in the background while you keep working, and a faint fill shows how far they're ready.
 
 ## Building
 
-Needs Qt 6 (base, declarative, quick3d, shadertools), [Manifold](https://github.com/elalish/manifold), [OpenCascade](https://dev.opencascade.org), ccache and mold.
+Needs Qt 6 (base, declarative, quick3d, shadertools), oneTBB, zstd, ccache and mold. The two geometry engines, [OpenCascade](https://dev.opencascade.org) 7.9.3 and [Manifold](https://github.com/elalish/manifold) 3.4.1, come with OmaMake in `third_party/` and are built once (OpenCascade takes about an hour; see `third_party/README.md`):
 
 ```sh
-mkdir build && cd build
+third_party/build.sh
+mkdir -p build && cd build
 qmake6 .. && make -j2
 ./omamake
 ```

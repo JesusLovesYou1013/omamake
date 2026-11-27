@@ -26,6 +26,7 @@ Item {
     // next E (owner, 2026-11-03).
     onOpenChanged: {
         selection.clickHook = open ? viewClicked : null
+        selection.boxHook = open ? boxPicked : null
         if (open)
             return
         const box = tool.Window.activeFocusItem
@@ -77,6 +78,19 @@ Item {
             return
         }
         setTarget(picking >= 0 ? picking : 0, part)
+    }
+    // A box dragged while Extrude is open (owner, 2026-11-20: box select "ANY TIME"): the profiles and flat faces it
+    // took join what's extruded (Ctrl: taken away); anything else skipped.
+    function boxPicked(parts, mode) {
+        const areas = parts.filter(p => p.kind === "profile" || (p.kind === "face" && doc.facePlane(p.index).flat))
+        const was = selection.selected
+        if (mode === "remove") {
+            selection.selected = was.filter(q => !areas.some(p => selection.same(p, q)))
+            return say(was.length > selection.selected.length ? "Took " + (was.length - selection.selected.length) + " off" : "The box took nothing being extruded", 0)
+        }
+        const fresh = areas.filter(p => !was.some(q => selection.same(p, q)))
+        selection.selected = was.concat(fresh)
+        say(fresh.length ? "Added " + fresh.length + (fresh.length === 1 ? " area" : " areas") : "The box took no profile or flat face", 0)
     }
     function setTarget(side, part) {
         const was = side === 0 ? { e: extent1, t: target1 } : { e: extent2, t: target2 }
@@ -202,7 +216,7 @@ Item {
         const t1 = taperOf(taper1Text), t2 = taperOf(taper2Text)
         const base = d1.ok ? d1.mm : 0
         // To Object with nothing picked yet goes by the box, so the preview stays while picking.
-        return { areas: areas, mode: mode, d1: base, d2: d2.ok ? d2.mm : 0, wholeLength: false,
+        return { areas: areas, mode: mode, d1: base, d2: d2.ok ? d2.mm : 0, wholeLength: false, joinAll: true,
                  perArea: perOn ? perText.map(t => { const r = parseLen(t); return r.ok ? r.mm : base }) : [],
                  extent1: extent1 === "object" && !target1 ? "distance" : extent1,
                  extent2: extent2 === "object" && !target2 ? "distance" : extent2,
@@ -350,6 +364,61 @@ Item {
             say("Click a profile or a flat face to extrude; Ctrl or Shift adds more. Then a plain click picks what to extrude up to.", 0)
         Qt.callLater(() => { d1Field.forceActiveFocus(); d1Field.selectAll() })
     }
+    // GB-102: opened again from the Timeline, with the settings it was made with (Main.editStep). Its areas
+    // and the object it went up to are picked again on the design as it was then.
+    function partsOf(list) {
+        const out = []
+        for (const a of list || []) {
+            if (a.kind === "face") {
+                const i = a.held ? doc.globalPart("face", a.held) : a.face
+                if (i >= 0)                       // a face gone (a red step): left out, to be picked again
+                    out.push({ kind: "face", index: i })
+            } else {
+                for (const at of doc.profileSpots(a.sketch))
+                    if (doc.profileAt(a.sketch, at.u, at.v) === a.profile) {
+                        out.push({ kind: "profile", sketch: a.sketch, index: a.profile, u: at.u, v: at.v })
+                        break
+                    }
+            }
+        }
+        return out
+    }
+    function targetOf(t) {
+        if (!t || !t.kind)
+            return null
+        const out = Object.assign({}, t)
+        delete out.held
+        if (t.held && (t.kind === "face" || t.kind === "edge" || t.kind === "point")) {
+            const i = doc.globalPart(t.kind, t.held)
+            if (i < 0)
+                return null                       // gone (a red step): picked again
+            out.index = i
+        }
+        return out
+    }
+    function editFrom(s) {
+        selection.selected = partsOf(s.areas)
+        begin()
+        mode = s.mode || "one"
+        d1Text = lenText(s.d1 || 0)
+        d2Text = lenText(s.d2 || 0)
+        op1 = s.op1 || "auto"
+        op2 = s.op2 || "auto"
+        target1 = targetOf(s.target1)
+        target2 = targetOf(s.target2)
+        extent1 = s.extent1 === "object" && !target1 ? "distance" : (s.extent1 || "distance")
+        extent2 = s.extent2 === "object" && !target2 ? "distance" : (s.extent2 || "distance")
+        off1Text = lenText(s.offset1 || 0)
+        off2Text = lenText(s.offset2 || 0)
+        taper1Text = String(s.taper1 || 0) + "°"
+        taper2Text = String(s.taper2 || 0) + "°"
+        skip1 = s.skip1 || []
+        skip2 = s.skip2 || []
+        perArea = !!(s.perArea && s.perArea.length)
+        perText = perArea ? s.perArea.map(mm => lenText(mm)) : []
+        refresh()
+        Qt.callLater(() => { d1Field.forceActiveFocus(); d1Field.selectAll() })
+    }
     // Picking an object stopped: back to the distance (one Esc, GB-081). True if it was picking.
     function stopPick() {
         if (picking < 0)
@@ -374,10 +443,17 @@ Item {
     // The solid work runs off the main thread: the options go, the preview stays until the result is in.
     property double pressedAt: 0                  // when the person pressed Extrude, for the time shown after
     function done() {
-        if (!ready) { cancel(); return }
+        if (!ready) {
+            // Nothing a flat face or profile: said and logged, never a quiet close (owner, 2026-11-26).
+            console.log("extrude: Done with nothing to extrude (picked: " + JSON.stringify(selection.selected).slice(0, 400) + "); closed")
+            cancel()
+            say("Nothing to extrude: pick a profile or a flat face.", 0)
+            return
+        }
         pressedAt = Date.now()
         const r = doc.extrudeInBackground(spec())
         if (!r.ok) {
+            console.log("extrude: Done refused: " + r.why)
             say(r.why, 0)
             return
         }
@@ -389,6 +465,8 @@ Item {
     Connections {
         target: doc
         function onExtrudeFinished(r) {
+            if (r.revolve)                        // GB-098: a Revolve's (the same path); RevolveTool answers it
+                return
             tool.cutFinishing = false
             tool.clearPreview()
             tool.selection.clear()

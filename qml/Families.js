@@ -3,23 +3,29 @@
 // Tools that come in kinds, as one search row each (owner, 2026-10-30): "circle" finds Circle,
 // Enter draws its default kind, → shows every kind. The default is Fusion's first kind until the
 // owner's own use says otherwise (see `next`); a family's keyboard key (Fusion's: R, C) runs the
-// same default (OmaMake's own where Fusion has none: A G U B, Alt+F; see SketchKeys.js). Kinds by
-// their command names, in Fusion's menu order.
+// same default (OmaMake's own where Fusion has none: A G U B, Alt+F; the keys are in DefaultKeys.js,
+// as "sketch:" + the family's name; a model family's by its plain name). Kinds by their command names, in Fusion's
+// menu order.
 var families = [
-    { name: "Rectangle", letter: "r", keys: "R", words: "rectangle square box",
+    { name: "Rectangle", letter: "r", words: "rectangle square box",
       members: ["2-Point Rectangle", "3-Point Rectangle", "Center Rectangle"] },
-    { name: "Circle", letter: "c", keys: "C", words: "circle",
+    { name: "Circle", letter: "c", words: "circle",
       members: ["Center Diameter Circle", "2-Point Circle", "3-Point Circle", "2-Tangent Circle", "3-Tangent Circle"] },
-    { name: "Arc", letter: "a", keys: "A", words: "arc curve",
+    { name: "Arc", letter: "a", words: "arc curve",
       members: ["3-Point Arc", "Center Point Arc", "Tangent Arc"] },
-    { name: "Polygon", letter: "g", keys: "G", words: "polygon hexagon sides",
+    { name: "Polygon", letter: "g", words: "polygon hexagon sides",
       members: ["Circumscribed Polygon", "Inscribed Polygon", "Edge Polygon"] },
-    { name: "Slot", letter: "u", keys: "U", words: "slot",
+    { name: "Slot", letter: "u", words: "slot",
       members: ["Center To Center Slot", "Overall Slot", "Center Point Slot", "Three Point Arc Slot", "Center Point Arc Slot"] },
-    { name: "Spline", letter: "b", keys: "B", words: "spline curve b-spline",
+    { name: "Spline", letter: "b", words: "spline curve b-spline",
       members: ["Fit Point Spline", "Control Point Spline"] },
-    { name: "Chamfer", keys: "Alt F", words: "chamfer bevel corner",
-      members: ["Equal Distance Chamfer", "Distance And Angle Chamfer", "Two Distance Chamfer"] }
+    { name: "Chamfer", words: "chamfer bevel corner",
+      members: ["Equal Distance Chamfer", "Distance And Angle Chamfer", "Two Distance Chamfer"] },
+    // Model mode's (owner, 2026-11-19): Fusion's Construct menu's planes, in its order, and the older Plane
+    // Tangent To Face At Point. `mode`: the family's mode when not the sketch's (its id is then its plain name).
+    { name: "Construction Plane", mode: "model", words: "construction plane construct work plane datum reference",
+      members: ["Offset Plane", "Plane At Angle", "Tangent Plane", "Midplane", "Perpendicular Plane",
+                "Plane Through Two Edges", "Plane Through Three Points", "Plane Tangent To Face At Point", "Plane Along Path"] }
 ]
 
 // How many uses of each family are remembered, how many in a row make a new default, and how

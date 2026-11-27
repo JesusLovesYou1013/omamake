@@ -12,6 +12,7 @@
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <cstdio>
+#include <OSD_Parallel.hxx>
 #include <cstdlib>
 #include <Geom_Line.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -33,6 +34,8 @@
 #include <ShapeBuild_ReShape.hxx>
 #include <ShapeExtend.hxx>
 #include <ShapeFix_Face.hxx>
+#include <ShapeFix_Edge.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <ShapeFix_Shell.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
@@ -52,6 +55,7 @@
 #include <list>
 #include <map>
 #include <numeric>
+#include <string>
 #include <vector>
 
 namespace refine {
@@ -158,6 +162,15 @@ double areaOf(const TopoDS_Shape &s) {
     return p.Mass();
 }
 
+// The same, worked to within a billionth (OpenCascade's error-controlled integration): the quick one is off by a few
+// millionths on a face with many round holes (the owner's 15 x 10 in plate, 88 holes: 58185.87 mm2 measured as one
+// face, 58185.77 as its 89 pieces), which failed the merge's check below and left lines on the face.
+double preciseAreaOf(const TopoDS_Shape &s) {
+    GProp_GProps p;
+    BRepGProp::SurfaceProperties(s, p, 1e-9);
+    return p.Mass();
+}
+
 // A joined face can come out facing the wrong way for its shell (BRepCheck's
 // BadOrientationOfSubshape, though it faces out as the faces it replaced did): turned round
 // together with its neighbours, as the converter does after its own merge (meshsolid.cpp).
@@ -178,6 +191,86 @@ TopoDS_Shape turnedRight(const TopoDS_Shape &shape) {
     if (!BRepLib::OrientClosedSolid(turned))
         return shape;
     return turned;
+}
+
+// Two faces of one surface, each one wire, joined across the edges they share: `a`'s wire with the run along
+// `b` swapped for the rest of `b`'s wire, on `a`'s own surface; every edge kept as it is (a neighbour still
+// shares it), `b`'s given their curves on `a`'s surface. Nothing is traced anew, so a ring keeps the straight
+// wrap-around lines its pieces had (owner, 2026-11-21: a countersink cut in two by a thread cell's wall). Null
+// unless it comes out a valid face.
+TopoDS_Face spliced(const TopoDS_Face &a, const TopoDS_Face &b) {
+    const auto ordered = [](const TopoDS_Face &f, std::vector<TopoDS_Edge> &out) {
+        int wires = 0;
+        for (TopExp_Explorer w(f, TopAbs_WIRE); w.More(); w.Next(), ++wires)
+            for (BRepTools_WireExplorer e(TopoDS::Wire(w.Current()), f); e.More(); e.Next())
+                out.push_back(e.Current());
+        return wires == 1;
+    };
+    if (a.Orientation() != b.Orientation())
+        return {};
+    const TopoDS_Face fa = TopoDS::Face(a.Oriented(TopAbs_FORWARD)), fb = TopoDS::Face(b.Oriented(TopAbs_FORWARD));
+    std::vector<TopoDS_Edge> ea, eb;
+    if (!ordered(fa, ea) || !ordered(fb, eb))
+        return {};
+    TopTools_IndexedMapOfShape inA, inB;
+    for (const TopoDS_Edge &e : ea)
+        inA.Add(e);
+    for (const TopoDS_Edge &e : eb)
+        inB.Add(e);
+    const auto sharedEdge = [&](const TopoDS_Edge &e, const TopTools_IndexedMapOfShape &other, const TopoDS_Face &own) {
+        return other.Contains(e) && !BRep_Tool::IsClosed(e, own);
+    };
+    // Each wire turned to start just after its shared run, so the run is its tail.
+    const auto rotated = [&](std::vector<TopoDS_Edge> &w, const TopTools_IndexedMapOfShape &other, const TopoDS_Face &own) {
+        const std::size_t n = w.size();
+        for (std::size_t i = 0; i < n; ++i)
+            if (sharedEdge(w[(i + n - 1) % n], other, own) && !sharedEdge(w[i], other, own)) {
+                std::rotate(w.begin(), w.begin() + long(i), w.end());
+                std::size_t runs = 0;
+                for (std::size_t k = 0; k < n; ++k)
+                    runs += sharedEdge(w[k], other, own) && !sharedEdge(w[(k + 1) % n], other, own);
+                return runs == 1;
+            }
+        return false;
+    };
+    if (!rotated(ea, inB, fa) || !rotated(eb, inA, fb))
+        return {};
+    TopLoc_Location where;
+    const Handle(Geom_Surface) surface = BRep_Tool::Surface(fa, where);
+    BRep_Builder build;
+    TopoDS_Face face;
+    build.MakeFace(face, surface, where, BRep_Tool::Tolerance(fa));
+    TopoDS_Wire wire;
+    build.MakeWire(wire);
+    std::vector<TopoDS_Edge> chain;
+    for (const TopoDS_Edge &e : ea)
+        if (!sharedEdge(e, inB, fa))
+            chain.push_back(e);
+    for (const TopoDS_Edge &e : eb)
+        if (!sharedEdge(e, inA, fb))
+            chain.push_back(e);
+    for (const TopoDS_Edge &e : chain)
+        build.Add(wire, e);
+    wire.Closed(true);
+    build.Add(face, wire);
+    // b's edges' curves on a's surface (a seam, met twice, both of its own)
+    ShapeFix_Edge curves;
+    for (const TopoDS_Edge &e : eb) {
+        if (sharedEdge(e, inA, fb))
+            continue;
+        curves.FixAddPCurve(e, face, BRep_Tool::IsClosed(e, fb));
+    }
+    BRepLib::SameParameter(face, 1e-7);
+    if (!BRepCheck_Analyzer(face).IsValid()) {   // the seam's two curves the right way round
+        ShapeFix_Face fix(face);
+        fix.FixMissingSeamMode() = 0;
+        fix.Perform();
+        face = fix.Face();
+    }
+    face.Orientation(a.Orientation());
+    if (!BRepCheck_Analyzer(face).IsValid())
+        return {};
+    return face;
 }
 
 // One face for a group on `ref`'s surface, or null. `context` gathers every edge the fix swaps, so
@@ -288,7 +381,37 @@ TopoDS_Face unite(const std::vector<TopoDS_Face> &group, const TopoDS_Face &ref,
 
 } // namespace
 
-TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united) {
+// A solid's volume, its faces' shares worked out on all cores and added (the same sum OpenCascade makes one face at
+// a time): on a block with 20 threaded holes, one at a time took most of 4 s (2026-11-20).
+static double volumeOf(const TopoDS_Shape &shape) {
+    std::vector<TopoDS_Shape> faces;
+    for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next())
+        faces.push_back(f.Current());
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box);
+    const gp_Pnt mid = box.IsVoid() ? gp_Pnt() : gp_Pnt((box.CornerMin().XYZ() + box.CornerMax().XYZ()) / 2);
+    std::vector<double> share(faces.size(), 0);
+    OSD_Parallel::For(0, int(faces.size()), [&](int i) {
+        GProp_GProps props(mid);
+        BRepGProp::VolumeProperties(faces[std::size_t(i)], props);
+        share[std::size_t(i)] = props.Mass();
+    });
+    double sum = 0;
+    for (const double v : share)
+        sum += v;
+    return sum;
+}
+
+// The same, measured as one solid (OpenCascade's own sum): used only when the quick one says the merge changed it.
+// The quick one, face by face, went 13000 mm3 out on 12 crossing counterbores (2026-11-21: cylinder walls split at
+// their seams, merged right; measured whole, before and after agreed to 0.2 mm3 of 2.5 million).
+static double wholeVolumeOf(const TopoDS_Shape &shape) {
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(shape, props);
+    return props.Mass();
+}
+
+TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united, const TopTools_IndexedMapOfShape *only) {
     if (united)
         *united = 0;
     try {
@@ -320,38 +443,90 @@ TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united) {
         for (const auto &[key, group] : groups) {
             if (group.size() < 2)
                 continue;
-            // The biggest face's surface: the one the shape was built around, rather than a short
-            // piece added beside it.
-            const TopoDS_Face ref = *std::max_element(group.begin(), group.end(), [](const TopoDS_Face &a, const TopoDS_Face &b) { return areaOf(a) < areaOf(b); });
-            const TopoDS_Face one = unite(group, ref, reshape);
-            if (one.IsNull() || !BRepCheck_Analyzer(one).IsValid())
+            if (only && std::none_of(group.begin(), group.end(), [&](const TopoDS_Face &f) { return only->Contains(f); }))
                 continue;
-            // GB-063: the face made must cover what the faces it replaces did, no more and no less (an
-            // outline taken the wrong way round bounds the rest of the surface: valid, and wrong).
-            double was = 0;
-            for (const TopoDS_Face &f : group)
-                was += areaOf(f);
-            if (std::abs(areaOf(one) - was) > 1e-6 * std::max(was, 1.0))
-                continue;
-            reshape->Replace(group[0], one);
-            for (std::size_t k = 1; k < group.size(); ++k)
-                reshape->Remove(group[k]);
+            std::string why;
+            const auto join = [&](const std::vector<TopoDS_Face> &these, bool splice) {
+                // The biggest face's surface: the one the shape was built around, rather than a short
+                // piece added beside it.
+                const TopoDS_Face ref = *std::max_element(these.begin(), these.end(), [](const TopoDS_Face &a, const TopoDS_Face &b) { return areaOf(a) < areaOf(b); });
+                TopoDS_Face one;
+                if (!splice)
+                    one = unite(these, ref, reshape);
+                else {   // ring by ring onto the biggest, each across the circle it shares with what's joined so far
+                    one = ref;
+                    std::vector<TopoDS_Face> left;
+                    for (const TopoDS_Face &f : these)
+                        if (!f.IsSame(ref))
+                            left.push_back(f);
+                    while (!left.empty() && !one.IsNull()) {
+                        TopTools_IndexedMapOfShape mine;
+                        TopExp::MapShapes(one, TopAbs_EDGE, mine);
+                        const auto next = std::find_if(left.begin(), left.end(), [&](const TopoDS_Face &f) {
+                            for (TopExp_Explorer e(f, TopAbs_EDGE); e.More(); e.Next())
+                                if (mine.Contains(e.Current()) && !BRep_Tool::IsClosed(TopoDS::Edge(e.Current()), f))
+                                    return true;
+                            return false;
+                        });
+                        if (next == left.end())
+                            one.Nullify();
+                        else {
+                            one = spliced(one, *next);
+                            left.erase(next);
+                        }
+                    }
+                }
+                if (one.IsNull() || !BRepCheck_Analyzer(one).IsValid()) {
+                    why = one.IsNull() ? "not made into one" : "made, not valid";
+                    return false;
+                }
+                // GB-063: the face made must cover what the faces it replaces did, no more and no less (an
+                // outline taken the wrong way round bounds the rest of the surface: valid, and wrong).
+                double was = 0;
+                for (const TopoDS_Face &f : these)
+                    was += preciseAreaOf(f);
+                if (const double now = preciseAreaOf(one); std::abs(now - was) > 1e-6 * std::max(was, 1.0)) {
+                    why = "area " + std::to_string(now) + ", was " + std::to_string(was);
+                    return false;
+                }
+                reshape->Replace(these[0], one);
+                for (std::size_t k = 1; k < these.size(); ++k)
+                    reshape->Remove(these[k]);
+                return true;
+            };
+            if (!join(group, false)) {
+                // Those of them going all the way round, without the rest (owner, 2026-11-21: a countersink cut
+                // in two by a thread cell's wall, with a sliver of it down in the thread lying across its
+                // wrap-around line, which threw the outline of all three out; the two rings join on their own).
+                std::vector<TopoDS_Face> rings;
+                for (const TopoDS_Face &f : group) {
+                    bool wraps = false;
+                    for (TopExp_Explorer e(f, TopAbs_EDGE); e.More() && !wraps; e.Next())
+                        wraps = BRep_Tool::IsClosed(TopoDS::Edge(e.Current()), f);
+                    if (wraps)
+                        rings.push_back(f);
+                }
+                // Joined edge by edge, as they are (`spliced`).
+                if (rings.size() < 2 || rings.size() == group.size() || !join(rings, true)) {
+                    if (only)
+                        std::fprintf(stderr, "refine: %zu faces of one surface not merged: %s\n", group.size(), why.c_str());
+                    continue;
+                }
+            }
             ++joined;
         }
         if (joined == 0)
             return shape;
         TopoDS_Shape result = reshape->Apply(shape);
-        if (!BRepCheck_Analyzer(result).IsValid()) {
+        if (!BRepCheck_Analyzer(result, true, true).IsValid()) {
             // Turned round only if it still holds what it held: a whole shell can come out inside
             // out and valid (the shelf bracket: -200% volume).
             const TopoDS_Shape turned = turnedRight(result);
-            GProp_GProps was, now;
-            BRepGProp::VolumeProperties(shape, was);
-            BRepGProp::VolumeProperties(turned, now);
-            if (std::abs(now.Mass() - was.Mass()) <= 1e-5 * std::max(std::abs(was.Mass()), 1.0))
+            const double was = volumeOf(shape), now = volumeOf(turned);
+            if (std::abs(now - was) <= 1e-5 * std::max(std::abs(was), 1.0))
                 result = turned;
         }
-        if (!BRepCheck_Analyzer(result).IsValid())
+        if (!BRepCheck_Analyzer(result, true, true).IsValid())
             return {};
         // Straight edges cut in two at a corner that's gone (FreeCAD's process, modelRefine.cpp:1326:
         // BRepLib_FuseEdges, circles and seams left alone). Asking for the faces it touches first
@@ -371,28 +546,28 @@ TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united) {
         fuse.Faces(touched);
         if (!touched.IsEmpty()) {
             const TopoDS_Shape fused = fuse.Shape();
-            if (BRepCheck_Analyzer(fused).IsValid())
+            if (BRepCheck_Analyzer(fused, true, true).IsValid())
                 result = fused;
         }
         // Joined faces must hold what the faces they replace held. A shell joined valid but inside
         // out (the converted shelf bracket, -200% volume after the merge) is turned back; anything
         // else that changed what it holds isn't the same solid.
         if (shape.ShapeType() == TopAbs_SOLID) {
-            GProp_GProps was, now;
-            BRepGProp::VolumeProperties(shape, was);
-            BRepGProp::VolumeProperties(result, now);
-            const double close = 1e-5 * std::max(std::abs(was.Mass()), 1.0);
-            if (std::abs(now.Mass() + was.Mass()) <= close && std::abs(was.Mass()) > close) {
+            double was = volumeOf(shape), now = volumeOf(result);
+            if (std::abs(now - was) > 1e-5 * std::max(std::abs(was), 1.0)) {
+                was = wholeVolumeOf(shape);
+                now = wholeVolumeOf(result);
+            }
+            const double close = 1e-5 * std::max(std::abs(was), 1.0);
+            if (std::abs(now + was) <= close && std::abs(was) > close) {
                 // Its faces turned round as a whole solid would be: a solid merely flagged reversed
                 // isn't valid, and OpenCascade's merge after this one then refused it (hinge_female's
                 // countersinks stayed in halves, round 6).
                 const TopoDS_Shape turned = turnedRight(result);
-                GProp_GProps back;
-                BRepGProp::VolumeProperties(turned, back);
-                if (std::abs(back.Mass() - was.Mass()) > close || !BRepCheck_Analyzer(turned).IsValid())
+                if (std::abs(volumeOf(turned) - was) > close || !BRepCheck_Analyzer(turned, true, true).IsValid())
                     return {};
                 result = turned;
-            } else if (std::abs(now.Mass() - was.Mass()) > close)
+            } else if (std::abs(now - was) > close)
                 return {};
         }
         if (united)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 // The profile finder (owner, 2026-10-30): which areas a sketch's lines, arcs and curves close
@@ -32,7 +33,18 @@ struct Gap {
 struct Result {
     std::vector<Profile> profiles;
     std::vector<Gap> gaps;
+    // The sketch had more than kMostClosePairs pairs of segments within the gap distance of each other, or needed
+    // more than kMostWalked steps to check them (thousands of projected curves, 2026-11-26), so only loose ends were
+    // looked at for gaps, not two lines running close.
+    bool onlyEnds = false;
 };
+// How many pairs of segments within the gap distance find() will look at for gaps between two lines (each may need a
+// walk along the lines); past that, loose ends only (Result::onlyEnds).
+constexpr std::size_t kMostClosePairs = 200000;
+// How many points the walks along the lines (is this close pair joined near by?) may step through, all told, before
+// find() gives up on gaps between two lines and looks at loose ends only: about a second on the test machine (34
+// million a second; the 5000-piece bottom face of a big model takes 15 million).
+constexpr std::size_t kMostWalked = 40000000;
 
 // paths: every normal (not construction, not helper) line, arc and curve as a chain of
 // points. Closer than `touching` counts as joined; gaps are up to `gapMax` across.

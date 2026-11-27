@@ -1,5 +1,6 @@
 #include "document/profiles.h"
 
+#include <manifold/cross_section.h>
 #include <manifold/polygon.h>
 
 #include <algorithm>
@@ -110,6 +111,76 @@ static int rootOf(std::vector<int> &parent, int v) {
     return r;
 }
 
+// Does the profile's triangulation cover its own area? Thinning (triangles(): loops kept within 1e-5 mm) may move it by
+// up to the outline's length times that.
+static bool coversItself(const Profile &p) {
+    const std::vector<int> tri = triangles(p);
+    if (tri.empty())
+        return false;
+    std::vector<P> all(p.outer);
+    double around = 0;
+    for (const Path &h : p.holes)
+        all.insert(all.end(), h.begin(), h.end());
+    for (std::size_t k = 0; k < all.size(); ++k)
+        around += gap(all[k], all[(k + 1) % all.size()]);
+    double covered = 0;
+    for (std::size_t k = 0; k + 2 < tri.size(); k += 3) {
+        const P &a = all[std::size_t(tri[k])], &b = all[std::size_t(tri[k + 1])], &c = all[std::size_t(tri[k + 2])];
+        covered += std::abs(cross(minus(b, a), minus(c, a))) / 2;
+    }
+    return std::abs(covered - p.area) <= around * 2e-5 + 1e-9;
+}
+
+// A profile whose outline crosses itself drawn again as simple loops (find(), step 7): itself when it covers itself,
+// else Clipper2's union of its loops (outline anticlockwise, holes clockwise; positive winding), with the zero-width
+// lobes and spikes left as slivers taken off (Manifold's Simplify: the finest of 1e-7, 1e-6, 1e-5 mm and `touching`
+// whose loops the triangulator fills right), each outer loop with the holes inside it. Unchanged if Clipper2 gives nothing.
+static std::vector<Profile> untangled(Profile p, double touching) {
+    if (coversItself(p))
+        return {std::move(p)};
+    manifold::Polygons loops;
+    auto add = [&](const Path &l) {
+        manifold::SimplePolygon s;
+        for (const P &q : l)
+            s.push_back({q.u, q.v});
+        loops.push_back(std::move(s));
+    };
+    add(p.outer);
+    for (const Path &h : p.holes)
+        add(h);
+    const manifold::CrossSection whole(loops, manifold::CrossSection::FillRule::Positive);
+    // The finest clean-up that leaves loops the triangulator fills right: slivers under 1e-7 mm first, up to `touching`.
+    std::vector<Profile> out;
+    for (const double sliver : {1e-7, 1e-6, 1e-5, touching}) {
+        out.clear();
+        std::vector<Path> holes;
+        for (const manifold::SimplePolygon &s : whole.Simplify(sliver).ToPolygons()) {
+            Path l;
+            for (const manifold::vec2 &q : s)
+                l.push_back({q.x, q.y});
+            if (l.size() < 3)
+                continue;
+            if (signedArea(l) > 0)
+                out.push_back({l, {}, signedArea(l)});
+            else
+                holes.push_back(l);
+        }
+        for (const Path &h : holes) {
+            int in = -1;
+            for (std::size_t i = 0; i < out.size(); ++i)
+                if (inside(h[0], out[i].outer) && (in < 0 || out[i].area < out[std::size_t(in)].area))
+                    in = int(i);
+            if (in >= 0) {
+                out[std::size_t(in)].holes.push_back(h);
+                out[std::size_t(in)].area -= std::abs(signedArea(h));
+            }
+        }
+        if (!out.empty() && std::all_of(out.begin(), out.end(), coversItself))
+            return out;
+    }
+    return out.empty() ? std::vector<Profile>{std::move(p)} : out;
+}
+
 Result find(const std::vector<Path> &paths, double gapMax, double touching, const std::vector<int> &groups) {
     Result result;
 
@@ -211,6 +282,13 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
         //    be well over the gap itself, so a curve's own next stretch, or the far side of a tiny
         //    circle, doesn't count. Where two lines run close for a while (two arcs side by side)
         //    the run is one gap, at its narrowest.
+        //
+        //    Kept fast on big sketches (owner, 2026-11-26: over 15 minutes on 5000 projected pieces, a thread's curves
+        //    putting thousands of segments within the gap distance of each other): the way round uses flat arrays and
+        //    stops at the first way within its limit, loose ends look only at segments near them (a grid), and runs are
+        //    joined through each candidate's neighbouring pieces, not every pair; the same gaps as before. Past
+        //    kMostClosePairs pairs of segments within reach of each other, or kMostWalked points stepped through finding
+        //    ways round, only loose ends are looked at (onlyEnds).
         auto at = [&](const Segment &s, double t, std::vector<std::pair<int, double>> &out) {
             // The graph points either side of s at t, and how far along the line each is.
             const std::size_t i = std::min<std::size_t>(std::upper_bound(s.cuts.begin(), s.cuts.end(), t) - s.cuts.begin(),
@@ -219,40 +297,79 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
             for (std::size_t k : {i - 1, i})
                 out.push_back({s.nodes[k], gap(p, pts.at[s.nodes[k]])});
         };
-        // Shortest way along the lines from the near point on s to the one on q, looked for only
-        // as far as `limit` (gaps are small, so this stays local however big the sketch).
+        // A way along the lines from the near point on s to the one on q within `limit` (gaps are small, so this
+        // stays local however big the sketch): its length, the first such way found (every caller only asks whether
+        // there is one); infinity when there is none.
+        // Most close pairs are two stretches of one curve (its own next stretch, the far side of a small circle): how far
+        // apart they are along that path is known straight off (each segment's start along its path), no walk needed.
+        std::vector<double> startAlong(segs.size()), pathLength(paths.size());
+        for (std::size_t k = 0; k < segs.size(); ++k) {
+            startAlong[k] = pathLength[std::size_t(segs[k].path)];
+            pathLength[std::size_t(segs[k].path)] += gap(segs[k].a, segs[k].b);
+        }
+        // Points on lines that never meet (two separate outlines) have no way round at all: known straight off too.
+        std::vector<int> piece(static_cast<std::size_t>(n));
+        std::iota(piece.begin(), piece.end(), 0);
+        for (int v = 0; v < n; ++v)
+            for (int w : next[std::size_t(v)])
+                piece[std::size_t(rootOf(piece, v))] = rootOf(piece, w);
+        std::vector<double> dist(static_cast<std::size_t>(n), std::numeric_limits<double>::infinity());
+        std::vector<int> reached;
+        std::size_t walked = 0;                             // points stepped through, all ways round
         auto roundabout = [&](const Segment &s, double t, const Segment &q, double u, double limit) {
+            if (s.path == q.path) {
+                const double a = startAlong[std::size_t(&s - segs.data())] + t * gap(s.a, s.b),
+                             b = startAlong[std::size_t(&q - segs.data())] + u * gap(q.a, q.b);
+                double d = std::abs(a - b);
+                if (closed[std::size_t(s.path)])
+                    d = std::min(d, pathLength[std::size_t(s.path)] - d);
+                if (d <= limit)
+                    return d;
+            }
+            if (rootOf(piece, s.nodes.front()) != rootOf(piece, q.nodes.front()))
+                return std::numeric_limits<double>::infinity();
             std::vector<std::pair<int, double>> from, to;
             at(s, t, from);
             at(q, u, to);
-            std::map<int, double> d;
+            // A point whose straight-line distance to the far end, added on, is already past the limit can't be on a
+            // way within it: not walked (the walk stays inside an ellipse round the two points, not a whole disc).
+            const P end = along(q.a, q.b, u);
+            const double reachable = limit * (1 + 1e-9);
             using Item = std::pair<double, int>;
             std::priority_queue<Item, std::vector<Item>, std::greater<Item>> todo;
+            auto reach = [&](int v, double d) {
+                if (d >= dist[std::size_t(v)] || d + gap(pts.at[std::size_t(v)], end) > reachable)
+                    return;
+                if (dist[std::size_t(v)] == std::numeric_limits<double>::infinity())
+                    reached.push_back(v);
+                dist[std::size_t(v)] = d;
+                todo.push({d, v});
+            };
             for (const auto &[v, dv] : from)
-                if (!d.count(v) || dv < d[v]) {
-                    d[v] = dv;
-                    todo.push({dv, v});
-                }
+                reach(v, dv);
+            double best = std::numeric_limits<double>::infinity();
             while (!todo.empty()) {
                 const auto [dv, v] = todo.top();
                 todo.pop();
+                ++walked;
                 if (dv > limit)
                     break;
-                if (dv > d[v])
+                if (dv > dist[std::size_t(v)])
                     continue;
-                for (int w : next[v]) {
-                    const double nd = dv + gap(pts.at[v], pts.at[w]);
-                    const auto it = d.find(w);
-                    if (nd <= limit && (it == d.end() || nd < it->second)) {
-                        d[w] = nd;
-                        todo.push({nd, w});
-                    }
+                for (const auto &[w, dw] : to)
+                    if (w == v && dv + dw <= limit)
+                        best = std::min(best, dv + dw);
+                if (best <= limit)
+                    break;
+                for (int w : next[std::size_t(v)]) {
+                    const double nd = dv + gap(pts.at[std::size_t(v)], pts.at[std::size_t(w)]);
+                    if (nd <= limit)
+                        reach(w, nd);
                 }
             }
-            double best = std::numeric_limits<double>::infinity();
-            for (const auto &[v, dv] : to)
-                if (d.count(v))
-                    best = std::min(best, d[v] + dv);
+            for (const int v : reached)
+                dist[std::size_t(v)] = std::numeric_limits<double>::infinity();
+            reached.clear();
             return best;
         };
         // Close stretches are gathered with the places lines touch or cross (contacts): a close
@@ -270,16 +387,34 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
             const int step = std::abs(a.index - b.index);
             return step <= 1 || (closed[a.path] && step == pieces[a.path] - 1);
         };
-        for (std::size_t x = 0; x < order.size(); ++x) {
+        auto inReach = [&](std::size_t x, auto &&each) {   // each(y) for the segments after x in `order` within gapMax
             const Segment &s = segs[order[x]];
             const double sLo = std::min(s.a.v, s.b.v) - gapMax, sHi = std::max(s.a.v, s.b.v) + gapMax;
             for (std::size_t y = x + 1; y < order.size() && lo(order[y]) <= hi(order[x]) + gapMax; ++y) {
                 const Segment &q = segs[order[y]];
                 if (std::max(q.a.v, q.b.v) < sLo || std::min(q.a.v, q.b.v) > sHi)
                     continue;
+                if (!each(y))
+                    return false;
+            }
+            return true;
+        };
+        std::size_t close = 0;
+        for (std::size_t x = 0; x < order.size() && close <= kMostClosePairs; ++x)
+            inReach(x, [&](std::size_t) { return ++close <= kMostClosePairs; });
+        result.onlyEnds = close > kMostClosePairs;
+        for (std::size_t x = 0; x < order.size() && !result.onlyEnds; ++x) {
+            const Segment &s = segs[order[x]];
+            inReach(x, [&](std::size_t y) {
+                if (walked > kMostWalked) {                 // too much walking along lines: loose ends only
+                    result.onlyEnds = true;
+                    found.clear();
+                    return false;
+                }
+                const Segment &q = segs[order[y]];
                 if (s.path < int(groups.size()) && q.path < int(groups.size()) && groups[s.path] > 0
                     && groups[s.path] == groups[q.path])
-                    continue;                               // the same text
+                    return true;                            // the same text
                 const P r = minus(s.b, s.a), d = minus(q.b, q.a);
                 const double den = cross(r, d);
                 if (std::abs(den) > 1e-12 * length(r) * length(d)) {
@@ -288,12 +423,12 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
                     if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
                         if (!ownNeighbour(s, q))
                             found.push_back({order[x], order[y], {t, u, 0}, true});
-                        continue;                           // they cross: no gap
+                        return true;                        // they cross: no gap
                     }
                 }
                 const Near near = nearest(s, q);
                 if (near.size > gapMax)
-                    continue;
+                    return true;
                 if (near.size <= touching + s.slack + q.slack) {
                     if (!ownNeighbour(s, q))
                         found.push_back({order[x], order[y], near, true});
@@ -304,25 +439,43 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
                     if (!joined || !ownNeighbour(s, q))
                         found.push_back({order[x], order[y], near, joined});
                 }
-            }
+                return true;
+            });
         }
-        // A run: the same two paths, each piece the same as or next to the one before on its path.
-        auto beside = [&](int a, int b) { return a == b || ownNeighbour(segs[a], segs[b]); };
+        // A run: the same two paths, each piece the same as or next to the one before on its path. Each candidate
+        // joined to those on a piece next to its own on both paths (either way round), looked up by its pair of pieces.
+        std::vector<int> firstOf(paths.size(), -1);           // each path's first segment (segments are in path order)
+        for (std::size_t k = 0; k < segs.size(); ++k)
+            if (firstOf[std::size_t(segs[k].path)] < 0)
+                firstOf[std::size_t(segs[k].path)] = int(k);
+        auto besides = [&](int a) {                           // a and the pieces next to it on its path
+            std::vector<int> out{a};
+            const Segment &s = segs[std::size_t(a)];
+            const int first = firstOf[std::size_t(s.path)], count = pieces[std::size_t(s.path)];
+            for (const int step : {-1, 1}) {
+                int i = s.index + step;
+                if (closed[std::size_t(s.path)] && count > 1)
+                    i = (i + count) % count;
+                if (i >= 0 && i < count && i != s.index)
+                    out.push_back(first + i);
+            }
+            std::sort(out.begin(), out.end());
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return out;
+        };
         std::vector<int> run(found.size());
         std::iota(run.begin(), run.end(), 0);
         auto head = [&](int i) { return rootOf(run, i); };
-        std::map<std::pair<int, int>, std::vector<int>> byPaths;   // only the same two paths can be a run
-        for (std::size_t i = 0; i < found.size(); ++i) {
-            const int a = segs[found[i].s].path, b = segs[found[i].q].path;
-            byPaths[{std::min(a, b), std::max(a, b)}].push_back(int(i));
-        }
-        for (const auto &[paths2, list] : byPaths)
-            for (std::size_t x = 0; x < list.size(); ++x)
-                for (std::size_t y = x + 1; y < list.size(); ++y) {
-                    const Candidate &a = found[list[x]], &b = found[list[y]];
-                    if ((beside(a.s, b.s) && beside(a.q, b.q)) || (beside(a.s, b.q) && beside(a.q, b.s)))
-                        run[head(list[x])] = head(list[y]);
-                }
+        std::map<std::pair<int, int>, std::vector<int>> byPieces;
+        for (std::size_t i = 0; i < found.size(); ++i)
+            byPieces[{found[i].s, found[i].q}].push_back(int(i));
+        for (std::size_t i = 0; i < found.size(); ++i)
+            for (const int a : besides(found[i].s))
+                for (const int b : besides(found[i].q))
+                    for (const auto &key : {std::pair{a, b}, std::pair{b, a}})
+                        if (const auto it = byPieces.find(key); it != byPieces.end())
+                            for (const int j : it->second)
+                                run[std::size_t(head(int(i)))] = head(j);
         std::map<int, int> narrowest;                       // run → its narrowest candidate
         std::set<int> touched;                              // runs with a contact in them
         for (std::size_t i = 0; i < found.size(); ++i) {
@@ -337,25 +490,51 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
         for (const auto &[r, i] : narrowest)
             if (!touched.count(r))
                 picked.push_back(i);
+        std::sort(picked.begin(), picked.end());
         // Loose ends, on their own: an end near another line is a gap unless joined to it right
         // there, even where its line meets that one further off (a V whose tips nearly touch).
-        for (int e = 0; e < n; ++e) {
-            if (next[e].size() != 1)
-                continue;
-            const P end = pts.at[e];
-            int bestS = -1, bestQ = -1;
-            Near best{0, 0, gapMax + 1};
-            for (std::size_t k = 0; k < segs.size(); ++k) {
-                const Segment &s = segs[k];
-                if (s.nodes.front() == e || s.nodes.back() == e)
-                    bestS = bestS < 0 ? int(k) : bestS;
+        // Only segments near the end are looked at (a grid of cells at least gapMax across), in their order.
+        std::vector<int> endOf(std::size_t(n), -1);         // the first segment starting or ending at each point
+        for (std::size_t k = 0; k < segs.size(); ++k)
+            for (const int e : {segs[k].nodes.front(), segs[k].nodes.back()})
+                if (endOf[std::size_t(e)] < 0)
+                    endOf[std::size_t(e)] = int(k);
+        double minU = std::numeric_limits<double>::infinity(), minV = minU, maxU = -minU, maxV = -minU;
+        for (const Segment &s : segs)
+            for (const P &q : {s.a, s.b}) {
+                minU = std::min(minU, q.u); maxU = std::max(maxU, q.u);
+                minV = std::min(minV, q.v); maxV = std::max(maxV, q.v);
             }
+        const double cell = std::max({gapMax, (maxU - minU) / 512, (maxV - minV) / 512, 1e-9});
+        auto cellOf = [&](double x, double from) { return static_cast<long long>(std::floor((x - from) / cell)); };
+        std::map<std::pair<long long, long long>, std::vector<int>> grid;
+        for (std::size_t k = 0; k < segs.size(); ++k) {
+            const Segment &s = segs[k];
+            for (long long cu = cellOf(std::min(s.a.u, s.b.u), minU); cu <= cellOf(std::max(s.a.u, s.b.u), minU); ++cu)
+                for (long long cv = cellOf(std::min(s.a.v, s.b.v), minV); cv <= cellOf(std::max(s.a.v, s.b.v), minV); ++cv)
+                    grid[{cu, cv}].push_back(int(k));
+        }
+        std::vector<int> near;
+        for (int e = 0; e < n; ++e) {
+            if (next[std::size_t(e)].size() != 1)
+                continue;
+            const P end = pts.at[std::size_t(e)];
+            const int bestS = endOf[std::size_t(e)];
+            int bestQ = -1;
+            Near best{0, 0, gapMax + 1};
             if (bestS < 0)
                 continue;
-            const Segment &own = segs[bestS];
+            const Segment &own = segs[std::size_t(bestS)];
             const double t = own.nodes.front() == e ? 0 : 1;
-            for (std::size_t k = 0; k < segs.size(); ++k) {
-                const Segment &q = segs[k];
+            near.clear();
+            for (long long cu = cellOf(end.u - gapMax, minU); cu <= cellOf(end.u + gapMax, minU); ++cu)
+                for (long long cv = cellOf(end.v - gapMax, minV); cv <= cellOf(end.v + gapMax, minV); ++cv)
+                    if (const auto it = grid.find({cu, cv}); it != grid.end())
+                        near.insert(near.end(), it->second.begin(), it->second.end());
+            std::sort(near.begin(), near.end());
+            near.erase(std::unique(near.begin(), near.end()), near.end());
+            for (const int k : near) {
+                const Segment &q = segs[std::size_t(k)];
                 if (std::find(q.nodes.begin(), q.nodes.end(), e) != q.nodes.end())
                     continue;
                 if (std::min(q.a.u, q.b.u) > end.u + gapMax || std::max(q.a.u, q.b.u) < end.u - gapMax
@@ -366,13 +545,13 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
                     continue;
                 if (roundabout(own, t, q, u, 2 * size + touching) > 2 * size + touching) {
                     best = {t, u, size};
-                    bestQ = int(k);
+                    bestQ = k;
                 }
             }
             if (bestQ >= 0)
                 found.push_back({bestS, bestQ, best, false}), picked.push_back(int(found.size()) - 1);
         }
-        std::sort(picked.begin(), picked.end(), [&](int a, int b) { return found[a].near.size < found[b].near.size; });
+        std::stable_sort(picked.begin(), picked.end(), [&](int a, int b) { return found[a].near.size < found[b].near.size; });
         for (int i : picked) {
             const Candidate &c = found[i];
             const Gap g{along(segs[c.s].a, segs[c.s].b, c.near.t), along(segs[c.q].a, segs[c.q].b, c.near.u), c.near.size};
@@ -484,7 +663,16 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
         Profile p{areas[i].loop, holes[i], areas[i].area};
         for (const Path &h : holes[i])
             p.area -= std::abs(signedArea(h));
-        result.profiles.push_back(std::move(p));
+        // 7. An outline that runs back and forth across itself (owner, 2026-11-26: a shaded wedge across a projected
+        //    part). Where two pieces lie along each other a hair apart (one curve projected twice, from two edges, as a
+        //    line and as a spline 0.0001 mm off it) and cross at shallow angles, joining points closer than `touching`
+        //    moves them by up to that much, and the way round picks up zero-width lobes crossing one another (1492 on
+        //    one outline): the area is still right, but the triangulator, given such a loop, fills far outside it
+        //    (322.5 mm2 of profile, 1360.7 mm2 shaded). Only those outlines (their triangles don't cover their own area)
+        //    are drawn again by Clipper2 (positive winding: what the loop goes round), which keeps what they enclose and
+        //    drops the lobes; every other outline stays exactly as found.
+        for (Profile &clean : untangled(std::move(p), touching))
+            result.profiles.push_back(std::move(clean));
     }
     return result;
 }

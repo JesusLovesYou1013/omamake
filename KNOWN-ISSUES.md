@@ -21,7 +21,7 @@ Suspected, not proven: a system update. It started in the first session on these
 
 Reproduce: `notify-send -t 3000 "Blank test" "one"`.
 
-Cause, found 2026-10-31: Hyprland 0.57 turned `quirks:skip_non_kms_dmabuf_formats` on by default, and on this VM's graphics that leaves apps with a single buffer format, XR24, which has no alpha. The toast is a full-screen transparent window on the overlay layer, so without alpha it paints black over everything. Reported at [omacom/omarchy#17061](https://github.com/omacom/omarchy/issues/17061).
+Cause, found 2026-10-31: Hyprland 0.57 turned `quirks:skip_non_kms_dmabuf_formats` on by default, and on this VM's graphics that leaves apps with a single buffer format, XR24, which has no alpha. The toast is a full-screen transparent window on the overlay layer, so without alpha it paints black over everything. Reported at [omacom/omarchy#17061](https://github.com/omacom/omarchy/issues/17061). Checked again 2026-11-27: still open.
 
 Seen here: `quirks:skip_non_kms_dmabuf_formats` reads true, OmaMake's graphics format table has one entry, and all 5 of its buffers are XR24.
 
@@ -113,6 +113,22 @@ Status: expected, first seen 2026-11-17.
 Problem: an outline projected from a faceted mesh, then Fit Curved Surfaces run, then a cut from that older outline leaves thin slivers up to 0.026 mm thick on the rounds. The fitted round bulges past each flat facet it replaced, and the old outline still follows the facets.
 
 Resolution: run Fit Curved Surfaces before projecting, so the outline follows the true surface.
+
+## Extrude from a face goes red after a Timeline edit of a reopened design
+
+Status: open, found by OmaMake's own tests 2026-11-27.
+
+Problem: in a design saved and opened again, an Extrude that was made from a body's face (not from a sketch) turns red with "The face it was made from is gone." as soon as any earlier step is edited from the Timeline, even when the edit changes nothing (a 10 mm extrude set to 10 mm again). The red step stops the rebuild there, so every step after it is left as it was.
+
+Seen on the Lite engine with a box, a cylinder and a slot shape, each with a hole cut from a sketch on its top face, then that top face extruded 3 mm up. The same designs without the face extrude rebuild cleanly.
+
+Resolution: none yet.
+
+## Not done yet, or not tested much (0.54)
+
+- Lite (low-power mode) isn't complete yet: some exports still go through the Heavy engine, and the automatic choice of Lite on a slow machine is still being built. Lite is not in the installed version until it is.
+- Lite's faces and edges are its triangles grouped together, so a projection or an export of a round surface made in Lite can still come out faceted. Work on Lite knowing which triangles are a true curve is planned.
+- Thread, Revolve, construction planes, the Keyboard Bindings window and Timeline editing are new and haven't been tested much.
 
 ## Not done yet, or not tested much (0.53)
 

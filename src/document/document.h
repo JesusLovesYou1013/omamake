@@ -5,7 +5,9 @@
 #include "document/sketchgeometry.h"
 #include "document/profiles.h"
 #include "engine/engine.h"
+#include "engine/stop.h"
 
+#include <QIODevice>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
@@ -13,16 +15,20 @@
 #include <QVariantMap>
 #include <QVector3D>
 
+#include <array>
 #include <climits>
 #include <QPointer>
+#include <QThreadPool>
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <set>
 #include <memory>
+#include <thread>
 #include <vector>
 
 class MeshGeometry;
@@ -39,6 +45,8 @@ struct ExtrudePrism {
 
 class Document : public QObject {
     Q_OBJECT
+    // Whether the preview up now is the exact one (false: a thread's quick, low poly one, the exact one coming).
+    Q_PROPERTY(bool previewExact READ previewExact NOTIFY chamferPreviewReady)
     Q_PROPERTY(QString engineName READ engineName CONSTANT)
     Q_PROPERTY(QVector3D boundsMin READ boundsMin NOTIFY changed)
     Q_PROPERTY(QVector3D boundsMax READ boundsMax NOTIFY changed)
@@ -49,6 +57,8 @@ class Document : public QObject {
     Q_PROPERTY(QVariantList future READ future NOTIFY historyChanged)
     Q_PROPERTY(int presentCount READ presentCount NOTIFY historyChanged)
     Q_PROPERTY(bool futureStale READ futureStale NOTIFY historyChanged)
+    Q_PROPERTY(bool editing READ editing NOTIFY editChanged)
+    Q_PROPERTY(int editingStep READ editingStep NOTIFY editChanged)
     Q_PROPERTY(int sketchReadyFrom READ sketchReadyFrom NOTIFY walkChanged)
     Q_PROPERTY(bool sketchWalkDone READ sketchWalkDone NOTIFY walkChanged)
     Q_PROPERTY(int modelBuiltTo READ modelBuiltTo NOTIFY buildChanged)
@@ -56,17 +66,33 @@ class Document : public QObject {
     Q_PROPERTY(int modelReadyFrom READ modelReadyFrom NOTIFY buildChanged)
     Q_PROPERTY(bool modelBuildDone READ modelBuildDone NOTIFY buildChanged)
     Q_PROPERTY(QVariantMap browser READ browser NOTIFY structureChanged)
+    // A big model's new triangles are being packed off the window's thread; the old ones still show until they land
+    // (the window keeps a tool's preview up meanwhile, so the old model never flashes).
+    Q_PROPERTY(bool modelHanding READ modelHanding NOTIFY modelHandingChanged)
+    // Every Browser row's key and whether it's visible (shown, and every row above it too), flat: made here from
+    // the same tree, so QML needn't walk it (owner, 2026-11-24: Main.qml's walk of `browser` took 296 ms of
+    // Done on 22 shafts, each level turned into JavaScript as it was reached).
+    Q_PROPERTY(QVariantMap visibleKeys READ visibleKeys NOTIFY structureChanged)
     Q_PROPERTY(int activeComponent READ activeComponent WRITE setActiveComponent NOTIFY structureChanged)
     Q_PROPERTY(QString filePath READ filePath NOTIFY fileChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importChanged)
     Q_PROPERTY(bool working READ working NOTIFY workingChanged)
     Q_PROPERTY(QString workingWhat READ workingWhat NOTIFY workingChanged)
+    // The frozen Save / Export popup (owner, 2026-11-26; src/document/filejob.cpp): while a Save or an Export STEP runs
+    // the window can't be used; the popup shows the file, the stage and the time. fileJobStopAfter: seconds before
+    // Stop may be pressed (Export 30; Save 60, and only on the Lite engine), -1: no Stop.
+    Q_PROPERTY(bool fileJob READ fileJob NOTIFY fileJobChanged)
+    Q_PROPERTY(QString fileJobTitle READ fileJobTitle NOTIFY fileJobChanged)
+    Q_PROPERTY(QString fileJobName READ fileJobName NOTIFY fileJobChanged)
+    Q_PROPERTY(QString fileJobStage READ fileJobStage NOTIFY fileJobStageChanged)
+    Q_PROPERTY(int fileJobStopAfter READ fileJobStopAfter NOTIFY fileJobChanged)
     // Chamfer's preview is what's drawn (not the model under Ctrl/Shift): hover and picks go by it (GB-050).
     Q_PROPERTY(bool chamferPreviewShown READ chamferPreviewShown WRITE setChamferPreviewShown NOTIFY chamferPreviewShownChanged)
     Q_PROPERTY(QString importStage READ importStage NOTIFY importChanged)
     Q_PROPERTY(QString importName READ importName NOTIFY importChanged)
 
 public:
+    bool previewExact() const { return m_previewExact; }
     // `background`: a Document of the background rebuild's own (no timers, nothing logged).
     explicit Document(std::unique_ptr<omamake::GeometryEngine> engine, QObject *parent = nullptr, bool background = false);
 
@@ -88,7 +114,10 @@ public:
     // (the state just before that undo, kept whole, solids included: nothing is worked out again).
     // Anything new done after an undo ends what can be redone. Returns that action, or an empty map.
     Q_INVOKABLE QVariantMap redo();
-    bool canRedo() const { return !m_redo.empty(); }
+    bool canRedo() const { return !m_redo.empty() || editRedoReady(); }
+    // GB-102: the next Ctrl+Z / Ctrl+Y is a whole Timeline edit (Main says so, nothing else follows).
+    Q_INVOKABLE bool undoIsEdit() const { return editUndoReady(); }
+    Q_INVOKABLE bool redoIsEdit() const { return editRedoReady(); }
 
     // The Timeline's marker (owner, 2026-11-07; history/2026-11-07_timeline-rewind.md). Moving it back takes
     // steps back the way Ctrl+Z does, but keeps them as the steps behind the marker (greyed in the
@@ -97,6 +126,9 @@ public:
     // early at a step that can't be taken back. No window side effects: a sketch's steps go together,
     // unless `inSketch` (the open sketch's own Timeline row, owner 2026-11-07): then the sketch stays open.
     Q_INVOKABLE int rewindTo(int count, bool inSketch = false);
+    // Where the system clock says we are (Hole/Thread, 2026-11-20): {zone, country (ISO code), name}; the time
+    // zone's country, else the system locale's. OMAMAKE_COUNTRY (an ISO code) stands in for tests.
+    Q_INVOKABLE QVariantMap systemPlace() const;
     // Sketches drawn in between (owner, 2026-11-07: "any way that we can animate things, go ahead").
     // setSketchTween(sketch, actions, t): sketch `sketch` is drawn `t` (0 to 1) of the way to how the
     // next `actions` steps behind the marker leave it: what they draw grows from where it was started
@@ -153,6 +185,24 @@ public:
     // engine coordinates) and the span it fills along the axis (`low`..`high`, mm, from the plane), and
     // where on that plane: `box` [u0, u1, v0, v1] in the plane's `xAxis` / `yAxis`, taper allowed for.
     Q_INVOKABLE QVariantMap rewindStep(int actions);
+    // Timeline edit (owner, 2026-11-19, GB-102; history/2026-11-19_timeline-edit.md): double-click an item and
+    // the design goes back to just before it (a sketch: into it, as it was then) and its tool reopens with the
+    // settings it was made with. When the tool closes, endEdit: nothing new, the design goes back to where it
+    // was exactly; a new step, every step after the item is made again on top of it (timelineedit.cpp), a
+    // face or edge found again elsewhere marking its step yellow, one that can't be made keeping the shape it
+    // had (red). `step` is the item's record (`step` in `history`). Answers {ok, why | type, spec, sketch, record}.
+    Q_INVOKABLE QVariantMap beginEdit(int step);
+    Q_INVOKABLE void endEdit();
+    // Whether a step's item can be reopened ("" yes, else why not: the Timeline's tooltip).
+    Q_INVOKABLE static QString editableWhy(const QString &type);
+    bool editing() const { return m_edit.on; }
+    int editingStep() const { return m_edit.on ? m_edit.step : -1; }
+    // A body's own part ({body, face | edge | point, at?}) as the model numbers it now, or -1.
+    Q_INVOKABLE int globalPart(const QString &kind, const QVariantMap &ref) const;
+    // The steps with a yellow or red mark that changed bodies ([{step, level}]), and the faces and edges
+    // a step made as the model numbers them now ([{kind, index}]), to light them in the view.
+    Q_INVOKABLE QVariantList issueSteps() const;
+    Q_INVOKABLE QVariantList issueParts(int step) const;
     // These bodies' meshes, joined, into a view's shaded and outline geometry (the rewind's after shape).
     Q_INVOKABLE void fillBodies(MeshGeometry *faces, MeshGeometry *edges, const QVariantList &ids) const;
     bool rolledBack() const { return !m_future.empty(); }
@@ -168,6 +218,9 @@ public:
 
     // Fill a view's shaded geometry and its outline geometry with the model.
     Q_INVOKABLE void fill(MeshGeometry *faces, MeshGeometry *edges) const;
+    // The same, split (owner, 2026-11-19): the bodies in the active component (and the components in it) into
+    // faces / edges, the shown ones outside it into outFaces / outEdges, which the view draws faded.
+    Q_INVOKABLE void fillSplit(MeshGeometry *faces, MeshGeometry *edges, MeshGeometry *outFaces, MeshGeometry *outEdges) const;
 
     // What's under a ray (engine coordinates): {kind: "point" | "edge" | "face" | "", index}.
     // Points win over edges, edges over faces, like Fusion. A point or edge counts when the
@@ -208,6 +261,32 @@ public:
     Q_INVOKABLE QVariantMap extrudeInBackground(const QVariantMap &spec);
     // Where the arrows and per-area boxes sit: {ok, normal, anchors: [point per area]} (each area's middle on its plane).
     Q_INVOKABLE QVariantMap extrudeFrame(const QVariantMap &spec);
+    // GB-098 Revolve: for the tool's arrows and readouts: the axis's ends, the outer radius, the angle and the arc
+    // along the outer curve it comes to, or {ok: false, why}.
+    Q_INVOKABLE QVariantMap revolveFrame(const QVariantMap &spec);
+    // Revolve's own axis pick (owner, 2026-11-19): a line by itself in the profile's sketch, or else the origin axis
+    // the profile is drawn against; {axis, why}, or no axis when there's none, or more than one, to choose.
+    Q_INVOKABLE QVariantMap revolveAutoAxis(const QVariantMap &spec);
+
+    // CONSTRUCTION PLANES (owner, 2026-11-19: every plane tool in Fusion's Construct menu, plus the older Plane
+    // Tangent to Face at Point). A plane is placed once, from what was picked, and kept as it came out (as a
+    // sketch keeps its plane). spec:
+    //   method: "offset" | "angle" | "tangent" | "midplane" | "perpendicular" | "two_edges" | "three_points"
+    //           | "tangent_at_point" | "along_path"
+    //   refs: what was picked, in the method's order (constructionplanes.cpp says which), each one of
+    //     {kind: "origin_plane", name: "XY"|"XZ"|"YZ"}, {kind: "cplane", id}, {kind: "face", face, at: [x,y,z]},
+    //     {kind: "axis", name: "X"|"Y"|"Z"}, {kind: "edge", edge}, {kind: "sketch_line" | "sketch_arc" | "sketch_curve",
+    //     sketch, index}, {kind: "origin_point"}, {kind: "point", point}, {kind: "sketch_point", sketch, index}
+    //   distance, offset (mm), angle (degrees), extent ("distance" | "object"; Along Path: "proportional" |
+    //   "absolute" | "object"), proportion (0-1), direction ("u" | "v"), resize ("default" | "extended").
+    // planeFrame: where it would go, {ok, why, origin, normal, xAxis, yAxis, half (half its width, mm), corners,
+    //   needs (what to pick next)}; addConstructionPlane makes it, ONE history step; {ok, id, name} or {ok: false, why}.
+    Q_INVOKABLE QVariantMap planeFrame(const QVariantMap &spec) const;
+    Q_INVOKABLE QVariantMap addConstructionPlane(const QVariantMap &spec);
+    // The planes shown now: [{id, key, name, origin, normal, xAxis, yAxis, half, corners}] (for drawing and picking).
+    Q_INVOKABLE QVariantList constructionPlanes() const;
+    // A plane as a sketch's plane (Create Sketch on it), or {} if it's gone.
+    Q_INVOKABLE QVariantMap constructionPlane(int id) const;
     Q_INVOKABLE void fillExtrudePreview(MeshGeometry *target, MeshGeometry *wire, const QVariantMap &spec, int side);
     Q_INVOKABLE void fillExtrudeCutaway(MeshGeometry *target, const QVariantMap &spec, int side);
     // Extrude's cut region for the body's shader (GB-084 correction): the volume the cutting sides
@@ -244,9 +323,21 @@ public:
     // The model as the chamfer would leave it, worked out off the main thread on an engine of its own;
     // drawn into faces/edges when ready (chamferPreviewReady). Each call drops any older one still running.
     Q_INVOKABLE void chamferPreview(const QVariantMap &spec, MeshGeometry *faces, MeshGeometry *edges);
+    // The preview's faces in pieces (owner, 2026-11-25: the graphics card took the whole 25 MB in one frame, 110-130 ms):
+    // two sets of kPreviewPieces MeshGeometry, Main.qml's. A big preview is put into the set not shown
+    // (previewPiecesReady), Main.qml lets the card take in one piece a frame, then shows that set and says so
+    // (previewPiecesShown), and only then is the preview announced (chamferPreviewReady). previewSingle: the one
+    // model (chamferFaces) holds the preview instead (the instant one, a small one).
+    static constexpr int kPreviewPieces = 16;
+    Q_INVOKABLE void setPreviewPieces(const QVariantList &geometries);
+    Q_INVOKABLE void previewPiecesShown(int set);
     // The preview put away (Chamfer closed, or nothing to preview): one still running is dropped, and picks
     // are drawn on the model as it is again.
     Q_INVOKABLE void dropChamferPreview();
+    Q_INVOKABLE void stopChamferPreview();   // the running one stopped, what's shown kept
+    // Thread (owner, 2026-11-20): a body's round face (its own number) as a thread sees it: {ok, internal (a hole),
+    // diameter, length (mm), openStart, openEnd, why}.
+    Q_INVOKABLE QVariantMap threadSite(int body, int face, bool fromEnd = false) const;
     // The Timeline's marker part way across an Extrude, Chamfer or Fillet step (GB-057, owner pt159u: "dragging
     // back and forth will live show us the fillet or chamfer being applied in real time"; GB-058, pt160u: "it means
     // to basically represent the actual object in real time, in real space"): the design is as it was before the
@@ -260,6 +351,13 @@ public:
     Q_INVOKABLE bool rewindFramesBegin(int actions);
     Q_INVOKABLE int rewindFramesShow(double fraction, MeshGeometry *faces, MeshGeometry *edges);
     Q_INVOKABLE QVariantMap rewindFramesState() const;
+    // Memory stop, carried on (memoryspill.cpp): the popup's numbers {ownMb, limitMb, keptMb, keptSolids} (prepare:
+    // what's kept for later written to disk first, so keptMb is real); OK moves it to disk; Cancel drops the files.
+    Q_INVOKABLE QVariantMap memoryReport(bool prepare);
+    Q_INVOKABLE QVariantMap moveKeptToDisk();
+    Q_INVOKABLE void dropPrepared();
+    void logMemory(const QString &why) const;   // what OmaMake holds, to the log
+    static void clearDiskFolders();             // at start and close: this window's, and those of windows gone
     // Find in Window (Fusion's name; owner, 2026-10-30): how to bring a Browser row's things
     // (`key`: a body, sketch, component, folder or origin part) back into full view. `from` is
     // the way the camera looks from now (scene coordinates, pivot → camera), `halfAngle` the
@@ -274,6 +372,7 @@ public:
     // "hybrid design", always on here. Each node: {key, kind, name, id?, children: [...]};
     // kind is "component", "folder", "origin", "plane", "axis", "point", "body" or "sketch".
     QVariantMap browser() const;
+    QVariantMap visibleKeys() const;
     // Would opening this sketch (or, with 0, finishing the open one) take things out of sight?
     Q_INVOKABLE bool rewinds(int sketch) const;
 
@@ -289,7 +388,36 @@ public:
 
     // Fusion's New Component: an empty component inside the active one, which it then
     // activates, so the next one nests inside it. Returns its id.
-    Q_INVOKABLE int newComponent();
+    // An empty component inside `parent` (-1: the active one); `makeActive`: it becomes the active one (New Component
+    // from the search asks for the parent and leaves the active one as it was; owner, 2026-11-19).
+    Q_INVOKABLE int newComponent(int parent = -1, bool makeActive = true);
+    // Drag in the Browser (owner, 2026-11-19): a body ("b<id>"), sketch ("s<id>"), construction plane ("p<id>") or a
+    // whole component ("c<id>") into component `to` (0: the design). One Timeline step; "" when done, else why not.
+    Q_INVOKABLE QString moveInto(const QString &key, int to);
+    Q_INVOKABLE QString moveWhy(const QString &key, int to) const;
+    // Is component `id` the active one or inside it? (What operations may change; the rest is faded.)
+    Q_INVOKABLE bool inActive(int component) const;
+    Q_INVOKABLE QString componentNameOf(int id) const { return componentName(id); }
+    Q_INVOKABLE bool bodyInActive(int body) const;
+    // Is component `id` the active one or one it sits inside (the Browser leaves those rows as they are)?
+    Q_INVOKABLE bool holdsActive(int id) const;
+    Q_INVOKABLE bool sketchInActive(int sketch) const;
+    // Browser edits (owner, 2026-11-19, GB-106; browseredits.cpp). Keys as the Browser's: "c<id>" a component (not
+    // the design), "b<id>" a body, "s<id>" a sketch, "p<id>" a construction plane.
+    //   rename: Fusion's rename (not a Timeline item; Ctrl+Z takes it back);
+    //   removeItem: the Browser's X, "Delete from here on": gone from the marker on, one Timeline step (an X);
+    //   obliterate: the flame: the steps that made it taken out of the history, everything after made again;
+    //   deleteStep: the Timeline's X: that one item taken out, everything after made again.
+    // Each "" / {ok} when done, else why not.
+    Q_INVOKABLE QString renameWhy(const QString &key, const QString &name) const;
+    Q_INVOKABLE QString renameItem(const QString &key, const QString &name);
+    Q_INVOKABLE QString nameOf(const QString &key) const;
+    Q_INVOKABLE QString kindWord(const QString &key) const;     // "body", "sketch", "construction plane", "component"
+    Q_INVOKABLE QString removeWhy(const QString &key) const;
+    Q_INVOKABLE QVariantMap removeItem(const QString &key);
+    Q_INVOKABLE QVariantMap obliterate(const QString &key);
+    Q_INVOKABLE QVariantMap deleteStep(int step);
+    Q_INVOKABLE QVariantList makingSteps(const QString &key) const;   // what the flame takes out (history indexes)
 
     // Sketches. Starting one is an action, and so is finishing it: undoing the finish
     // goes back into the sketch, undoing the start takes the sketch away. plane is
@@ -497,6 +625,7 @@ public:
     // direction it looks (then every ray runs parallel). Points ON the surface count as seen. A box
     // drag takes only what is seen unless Select Through is on (owner, 2026-11-02).
     Q_INVOKABLE QVariantList hiddenFrom(const QVariantList &points, QVector3D eye, bool ortho) const;
+    Q_INVOKABLE QVariantList facesOnRays(const QVariantList &origins, const QVariantList &directions, bool through) const;
     // Up to `most` points spread over a face (the middles of its triangles), to test it for being seen.
     Q_INVOKABLE QVariantList faceSamples(int face, int most) const;
     // The Selectable menu's kind of one sketch part: 1 a normal line, arc or curve, 2 a normal
@@ -552,6 +681,7 @@ public:
     // Which of a sketch's profiles holds the spot (u, v): its index now, or -1 (a picked
     // profile is kept by a spot inside it, as profiles are renumbered when lines change).
     Q_INVOKABLE int profileAt(int sketch, double u, double v) const;
+    Q_INVOKABLE QVariantList profileOutlines(const QVariantList &sketches) const;
     // One point inside each closed profile of a sketch (the cached ones, no gap search).
     Q_INVOKABLE QVariantList profileSpots(int sketch) const;
     // The given profiles ({sketch, index}), filled (their hover and selection colours).
@@ -566,6 +696,20 @@ public:
     // saved, or why not.
     QString filePath() const { return m_filePath; }
     Q_INVOKABLE QString saveTo(const QString &path);
+    // Save as the window does it (filejob.cpp): the design read here, as saveTo reads it; the solids not yet kept as
+    // text and the file itself written on a worker, the popup up meanwhile. "" when it started (fileJobFinished
+    // follows), or why not at once. Stopped: the file on disk is left as it was.
+    Q_INVOKABLE QString saveInBackground(const QString &path);
+    // Export STEP the same way: the bodies handed to a worker's own engine, joined and written there, into a file
+    // beside the target that takes its name only when whole. "" when it started, or why not at once.
+    Q_INVOKABLE QString exportInBackground(const QString &path, const QVariantList &bodies = QVariantList());
+    // The popup's Stop (after its "are you sure"): the window is free again at once; the worker's file is thrown away.
+    Q_INVOKABLE void stopFileJob();
+    bool fileJob() const { return m_fileJob.operator bool(); }
+    QString fileJobTitle() const { return m_fileJob ? m_fileJob->title : QString(); }
+    QString fileJobName() const { return m_fileJob ? m_fileJob->name : QString(); }
+    QString fileJobStage() const { return m_fileJob ? m_fileJob->stage : QString(); }
+    int fileJobStopAfter() const { return m_fileJob ? m_fileJob->stopAfter : -1; }
     // Import a STEP, STL or OBJ: read in the background (importing, importStage), then importFinished. Holds
     // one body for now, so it says no while there is one. The file itself is kept in the design.
     Q_INVOKABLE void importFile(const QString &path);
@@ -642,6 +786,11 @@ public:
     void buildCube(double sizeMm);
 
 signals:
+    void modelHandingChanged();
+    void areasReady();
+    void openMeshLanded();           // an opened file's bodies drawn (meshOpenedLater): the view homes on them
+    void previewPiecesReady(int set, int count);
+    void previewSingle();          // a sketch's areas worked out in the background: draw the profiles again
     void changed();
     void historyChanged();
     void structureChanged();
@@ -650,7 +799,13 @@ signals:
     void fileChanged();
     void importChanged();
     void workingChanged();
+    void fileJobChanged();
+    void fileJobStageChanged();
+    // kind "save" / "export"; why "" when written; stopped: by the popup's Stop; file: the file's name; count: bodies.
+    void fileJobFinished(const QString &kind, const QString &why, bool stopped, const QString &file, int count, double seconds);
     void extrudeFinished(const QVariantMap &result);
+    void editChanged();
+    void editFinished(const QVariantMap &result);   // {rebuilt, yellow, red, seconds} (or {cancelled: true})
     // fillExtrudeCutResult's drawing is in: ok false when there was nothing to cut or a cut couldn't be built
     // (the bodies are then shown as they are); cutting = [side 0 cuts, side 1 cuts]; ms the worker's time.
     void extrudeCutResultReady(bool ok, const QVariantMap &spec, const QVariantList &cutting, double ms);
@@ -669,7 +824,9 @@ private:
     QString addOtherConstraint(Named &named, int sketch, const QString &type, int first, int second, int third, int keep);
     void refreshMesh();
     void placeImport(omamake::BodyId body, const QString &name);
-    void swapBody(int was, omamake::BodyId body);
+    // quiet: no structureChanged (a caller swapping many says it once after; owner, 2026-11-24: 22 shafts' Done told
+    // the interface 22 times, 169 ms on the window's thread)
+    void swapBody(int was, omamake::BodyId body, bool quiet = false);
 
     std::unique_ptr<omamake::GeometryEngine> m_engine;
     bool m_importing = false;
@@ -697,7 +854,19 @@ private:
     void exactEdges(const QVariantMap &plane, int face, std::vector<omamake::FlatCurve> &curves,
                     std::vector<omamake::Point2> &corners) const;
     std::set<int> m_shown;
-    mutable std::map<int, omamake::Mesh> m_meshCache;   // each body's own mesh, made once per change of that body
+    // A body's mesh, owned jointly: whoever holds a copy (a worker joining the model for the screen) keeps it whole
+    // even if the window replaces or drops the body's entry meanwhile. Reads as a plain const Mesh, never changed in
+    // place (owner, 2026-11-24: the thread preview's join and packing moved off the window's thread).
+    struct SharedMesh {
+        std::shared_ptr<const omamake::Mesh> p;
+        SharedMesh() = default;
+        SharedMesh(omamake::Mesh &&m) : p(std::make_shared<const omamake::Mesh>(std::move(m))) {}
+        SharedMesh(const omamake::Mesh &m) : p(std::make_shared<const omamake::Mesh>(m)) {}
+        const omamake::Mesh &get() const { static const omamake::Mesh none; return p ? *p : none; }
+        operator const omamake::Mesh &() const { return get(); }
+    };
+    mutable std::map<int, SharedMesh> m_meshCache;   // each body's own mesh, made once per change of that body
+    std::shared_ptr<const omamake::Mesh> sharedBodyMesh(int id) const;   // bodyMesh, held jointly
     bool m_shownSet = false;
     int m_nextBody = 1;           // the number in the next new body's name (Body1, Body2, ...)
     // A body made by an operation: in `component`'s Bodies, named BodyN. Returns its number.
@@ -711,6 +880,7 @@ private:
         double taper = 0;                      // degrees, positive widens (Fusion's way round)
         QString resolved;                      // what auto came to
         std::vector<int> hits, touches;        // bodies it cuts into / sits against
+        std::vector<int> nearby;               // joinAll: other bodies its box meets; Join checks each against the solids
     };
     struct ExtrudeJob {
         std::vector<omamake::Placement> places;
@@ -718,6 +888,19 @@ private:
         std::vector<std::pair<int, int>> faces;   // per area: (body, face number in it) for a body's face, else (0, -1)
         std::vector<ExtrudeSide> sides;
         bool fuzzy = false;   // Fuzzy profile: set only for the automatic second try (computeExtrudeTrying); see kFuzzyProfile
+        // Steps made since 2026-11-21 (spec "joinAll", owner: "reliably joining together objects that the sketch is
+        // literally on the same plane ... functionally no distance between the two bodies"): Auto also sees a body
+        // the extrude's sides lie against (a shaft in its hole), and Join makes the new solid and every body it
+        // touches one body. Older steps keep their own way, so an opened file rebuilds as it was made.
+        bool joinAll = false;
+        // GB-098 Revolve: the same job, its areas turned about an axis instead of pushed straight (extrudeArea). The
+        // sides' from/to are then degrees, not mm; everything else (areas, Auto, cut, join, new body, checks,
+        // history) is Extrude's own path.
+        bool revolve = false;
+        double axisPoint[3] = {0, 0, 0}, axisDir[3] = {0, 0, 1};   // unit, in the profile's plane; profile at r > 0
+        double outer = 0;                                          // mm: the profile's farthest point from the axis
+        double start = 0;                                          // degrees: the whole turn moved round the axis by this (GB-098)
+        double inner = 0;                                          // mm: the profile's nearest point to the axis (0: against it)
     };
     // Extrude's Cut result (fillExtrudeCutResult): the newest ask, waiting for the one worker.
     struct CutAsk {
@@ -749,6 +932,8 @@ private:
     std::atomic<int> m_cutTurn{0};
     int m_cutShownTurn = 0, m_cutClearedTurn = 0;   // the window thread's: the newest result shown, the last clear
     bool readExtrude(const QVariantMap &spec, ExtrudeJob &job, QString &why) const;
+    // GB-098: the sides of a Revolve (spec.kind "revolve"), after readExtrude has read its areas the same way.
+    bool readRevolve(const QVariantMap &spec, ExtrudeJob &job, QString &why) const;
     void previewOffUiThread(MeshGeometry *target, MeshGeometry *wire, std::shared_ptr<const ExtrudeJob> job, int side);
     void arcCentres(const SketchGeometry &g, omamake::Profile &profile) const;
     void exactCurves(int sketch, const SketchGeometry &g, omamake::Profile &profile) const;
@@ -776,6 +961,7 @@ private:
     struct ExtrudeResult {
         std::vector<std::pair<int, int>> swaps;                          // (body as it was, solid it is now)
         std::vector<std::pair<bool, std::vector<omamake::BodyId>>> made;  // (in a new component?, new solids)
+        std::vector<std::pair<int, int>> absorbed;                       // (body, the body it was joined into): gone (joinAll)
         std::map<int, omamake::Mesh> meshes;
         QStringList notes, summary;
         QStringList trace;     // every step, for a failure's log
@@ -799,11 +985,15 @@ private:
         omamake::ChamferCorner corner = omamake::ChamferCorner::Chamfer;
         int lost = 0;                                               // picked parts that aren't there any more
         bool round = false;                                         // Fillet's sets (radius / chord), not Chamfer's
+        bool thread = false;                                        // Thread's sets (owner, 2026-11-20): one face each
+        std::map<int, std::vector<omamake::ThreadCut>> threads;     // body -> its threads, faces numbered in that body
+        int faces = 0;                                              // Thread: how many holes and shafts
     };
     bool readChamfer(const QVariantMap &spec, ChamferJob &job, QString &why) const;
     int findEdge(int body, int edge, const QVariantList &at) const;
     int findPoint(int body, int point, const QVariantList &at) const;
     static QJsonObject chamferBodies(const QJsonObject &spec, const std::function<int(int)> &id);
+    static void renumberRecord(QJsonObject &a, const std::function<int(int)> &id);
     struct ChamferResult {
         std::vector<std::pair<int, int>> swaps;
         std::map<int, omamake::Mesh> meshes;
@@ -813,6 +1003,26 @@ private:
     ChamferResult computeChamfer(const ChamferJob &job) const;
     QVariantMap applyChamfer(ChamferResult &&r, const QVariantMap &spec, int lost);
     int m_previewGen = 0;
+    std::shared_ptr<std::atomic_bool> m_previewCancel;   // the running preview's: set when a newer one starts
+    // Thread's Done made ahead (owner, 2026-11-20: "open cascade could work on building that in the background while
+    // the preview is still showing"): once the exact preview is up, its worker goes on to thread the bodies for real.
+    // Done with nothing changed since (the same preview, the same spec) takes that, or waits for it if it's still
+    // being made; anything else makes it afresh. Cleared by every new preview.
+    struct DoneAhead {
+        int gen = 0;                              // the preview it was made with
+        QByteArray key;                           // the spec, as JSON
+        bool ready = false, failed = false;
+        std::map<int, std::string> solids;        // body -> its threaded solid (the engine's bytes)
+        std::map<int, std::shared_ptr<const void>> shared;   // or the body itself (Lite: shareBody)
+        ChamferResult result;                     // swaps / meshes keyed by body until loaded
+        double seconds = 0;
+        int lost = 0;                             // picked parts not there any more (as Done's own)
+    };
+    DoneAhead m_doneAhead;
+    bool m_doneWaiting = false;                   // Done was clicked while it was being made
+    QVariantMap m_doneWaitingSpec;
+    void runChamfer(ChamferJob job, const QVariantMap &spec);   // Done's own work, on a worker
+    void finishAhead(const QVariantMap &spec);                  // Done from what was made ahead
     // Chamfer's preview, so picks are drawn on the model as the chamfer would leave it (fillParts), not as it
     // is (owner, 2026-11-09): per chamfered body, its mesh after the chamfer, and per face of that mesh a spot
     // inside it and which way it faces (to know it as the body's face it was, trimmed back by the bevels).
@@ -829,9 +1039,13 @@ private:
     bool m_chamferPreviewShown = false;
     void mapLook(int body, const ChamferLook &look) const;
     std::map<int, ChamferLook> m_chamferLook;
+    bool m_previewExact = true;
     // The model with some bodies' meshes in place of their own (Chamfer's preview, the rewind's frames).
     // `extra`: one more mesh drawn with them (a rewind frame's own solid).
     omamake::Mesh modelWith(const std::map<int, omamake::Mesh> &instead, const omamake::Mesh *extra = nullptr) const;
+    // The meshes end to end, numbered on through (any thread: reads only what it's given).
+    static omamake::Mesh joinParts(const std::vector<const omamake::Mesh *> &parts);
+    mutable std::uint64_t m_previewHandGen = 0;   // each thread/chamfer preview hand-over; only the newest lands
     // GB-057 / GB-058: the rewind's frames, for the step named by m_rewindKey.
     struct RewindWork {
         std::atomic<bool> stop{false};
@@ -865,8 +1079,9 @@ private:
         QString name;
         QVariantMap plane;            // sketches only
         SketchGeometry geometry;      // sketches only
+        bool imported = false;        // bodies: came in from a file (the Browser's arrow; GB-106)
     };
-    QVector3D onSketch(const Named &sketch, double u, double v) const;
+    static QVector3D onSketch(const Named &sketch, double u, double v);
     std::pair<std::vector<profiles::Path>, std::vector<int>> profilePaths(const SketchGeometry &g) const;
     // Each sketch's profiles, worked out once per change (hovering asks on every mouse move).
     const std::vector<profiles::Profile> &profilesOf(int id, const Named &sketch) const;
@@ -883,6 +1098,56 @@ private:
         std::vector<std::vector<int>> triangles;   // each profile's, empty until drawn
     };
     mutable std::map<int, KeptProfiles> m_profiles;
+    // What fillSketches last put in each set of six targets (keyed by the first), so drawing the same lines again
+    // does nothing (owner, 2026-11-24: 22 shafts' Done drew one unchanged sketch twice, 146k triangles, 115-185 ms
+    // each on the window's thread). Only the stamp: the targets already hold the lines. Guarded, so a target made
+    // again at the same address is never taken for the old one.
+    struct DrawnSketches {
+        std::size_t stamp = 0;
+        QPointer<MeshGeometry> targets[6];
+        std::size_t coming = 0;      // the stamp being made in the background (0: none)
+        std::uint64_t turn = 0;      // each fill; a background one lands only if still the newest
+    };
+    mutable std::map<const MeshGeometry *, DrawnSketches> m_drawnSketches;
+    // The sketch lines (sketch drawn, fully constrained, construction, construction fully constrained, projected,
+    // projected construction) for these sketches: as drawn (shown), and what's held (null: worked out here from the
+    // sketch). Reads only what it's given, so it runs on any thread.
+    struct LinesFrom {
+        const Named *sketch = nullptr;
+        const SketchGeometry *shown = nullptr;
+        const std::set<int> *held = nullptr;
+    };
+    static void makeSketchLines(const std::vector<LinesFrom> &from, bool showPoints, bool showProjected, float radius,
+                                omamake::Mesh (&out)[6]);
+    // Opening a file (owner, 2026-11-25: 36-50 ms of the opening freeze): each sketch's areas worked out in the
+    // background; fillProfiles leaves a sketch out until they land (areasReady), anything else asking works them out
+    // at once as before. The stamp each is coming for.
+    mutable std::map<int, std::size_t> m_areasComing;
+    std::uint64_t m_areasTurn = 0;
+    void workOutAreasLater();
+    // An opened file's bodies meshed by a worker, its turn on the engine like every other (2026-11-25, tuning for an
+    // Intel N200: 80 to 160 ms on the window's thread at every open). Until they land the model draws without them;
+    // anything on the window's thread that needs one meanwhile makes it itself, waiting its turn on the engine.
+    void meshOpenedLater();
+public:
+    Q_INVOKABLE bool openMeshComing() const { return m_openMeshComing; }   // Load homes the view once they're drawn
+private:
+    std::atomic<int> m_openMeshTurn{0};   // read by the worker too
+    bool m_openMeshComing = false;
+    // The background drawing work above; waited for when the Document goes.
+    mutable QThreadPool m_drawPool;
+    std::vector<QPointer<MeshGeometry>> m_previewPieces;
+    int m_previewShownSet = -1;          // -1: the one model
+    struct PreviewWaiting {              // landed in pieces, announced once they're shown
+        int gen = 0;
+        std::uint64_t hand = 0;
+        int set = -1;
+        std::shared_ptr<std::map<int, ChamferLook>> looks;
+        std::function<void()> putEdges;   // the preview's edges, put in when its faces are shown
+        QString notes;
+        bool any = false, exact = false;
+    };
+    PreviewWaiting m_previewWaiting;
     // A sketch's areas, shading and curve index worked out (on a worker) and kept, for a geometry just made.
     void keepWorkedOut(int sketch, const SketchGeometry &g, KeptProfiles &&areas, std::shared_ptr<const CurveIndex> curves);
     KeptProfiles workOutAreas(const SketchGeometry &g) const;
@@ -896,6 +1161,9 @@ private:
     void forgetSketchLines(SketchGeometry &g, const QJsonObject &action);
     void removeSketch(int id);
     void removeComponent(int id);
+    // moveInto without a record (undo, rebuilds, Timeline edits): `index` its place in the new list (-1: last);
+    // `from` / `fromIndex` where it was.
+    bool placeInto(const QString &key, int to, int index = -1, int *from = nullptr, int *fromIndex = nullptr);
     QString componentName(int id) const;
     QVariantMap markVisible(QVariantMap node, bool parentVisible, const std::set<QString> &future) const;
     // While a sketch from the past is open, the rows made after it (their keys): the document is
@@ -923,6 +1191,7 @@ private:
         return root;
     }
     Component *component(int id);
+    const Component *component(int id) const { return const_cast<Document *>(this)->component(id); }
     QVariantMap componentNode(const Component &c) const;
 
     struct Parameter {
@@ -945,6 +1214,17 @@ private:
                              const std::map<QString, QString> &renames);
     std::vector<Component> m_components = {rootComponent()};
     std::map<int, Named> m_bodies, m_sketches;   // by id
+    // Construction planes by id: `plane` holds origin, normal, xAxis, yAxis (QVector3D), exact (9 doubles: origin,
+    // x, y at full precision), half (mm) and spec (how it was made).
+    std::map<int, Named> m_planes;
+    int m_nextPlane = 1;
+    struct Frame3 { double o[3] = {0, 0, 0}, n[3] = {0, 0, 1}, x[3] = {1, 0, 0}, y[3] = {0, 1, 0}; };
+    bool cpPlane(const QVariantMap &ref, Frame3 &f, std::vector<std::array<double, 3>> &spots, QString &why) const;
+    bool cpLine(const QVariantMap &ref, double a[3], double d[3], std::vector<std::array<double, 3>> &spots, QString &why) const;
+    bool cpPoint(const QVariantMap &ref, double p[3], QString &why) const;
+    bool cpSurface(const QVariantMap &ref, const double near[3], omamake::GeometryEngine::SurfaceAt &s, QString &why) const;
+    bool cpHome(const QVariantMap &line, Frame3 &f) const;
+    void removePlane(int id);
     std::set<QString> m_hidden;   // keys of hidden rows (the design's own origin starts shown)
     int m_active = 0;
     std::map<int, SketchGeometry::Point> m_dragBefore;
@@ -976,10 +1256,65 @@ private:
         omamake::BodyId body = 0;
         QByteArray stepFile, bodyFile;
         std::vector<omamake::BodyId> parked;     // solids the undo let go of (their meshes stay cached)
+        std::map<int, Named> planes;             // construction planes (set after the rest)
     };
     std::vector<Redo> m_redo;
     std::vector<Redo> m_future;     // the steps behind the Timeline's marker, the next one last
     int m_staleAt = 0;              // history length at which a step made while the marker was back sits (0: none)
+    // A Timeline edit going on (beginEdit): the item's record, the history length the marker went back to
+    // (`base`) and had (`end`), and for a sketch, the sketch as it was when it was opened again.
+    struct EditState {
+        bool on = false;
+        int step = -1, base = 0, end = 0, sketch = 0;
+        // GB-106: steps taken out (history indexes as they were) and/or a Remove put in at `base`: no tool is
+        // reopened; `first` is the history index of the first state kept in the old Timeline (old[0]), `synthetic`
+        // when that state is only the design at the marker (not a step of its own); `gone`: bodies (old ids) the
+        // steps taken out made, which later steps don't bring back.
+        std::set<int> drop;
+        int first = -1;
+        bool synthetic = false;
+        QString summary;
+        std::function<void()> atBase;
+        std::set<int> gone;
+        QString type;
+        SketchGeometry sketchStart;
+        std::map<int, Named> bodiesAtStart;     // the design's bodies just before the edited step
+        std::vector<Redo> redoKept;             // Ctrl+Y's steps, put back if the edit changes nothing
+    };
+    EditState m_edit;
+    bool m_replaying = false;       // finishEdit is making the later steps again (showBodies waits)
+    std::set<int> m_shownWaiting;   // what the window asked to show meanwhile
+    bool m_shownAsked = false;
+    void finishEdit();
+    void cancelEdit();
+    struct Replay;                  // one later step being made again (timelineedit.cpp)
+    void replayOne(Replay &r);
+    void replayExtrude(Replay &r);
+    void replayChamfer(Replay &r);
+    void replayPlane(Replay &r);
+    void replaySketch(Replay &r);
+    void freezeBodies(Replay &r, const QString &why);
+    QVariantMap rewriteSteps(const std::set<int> &drop, const QString &insertKey, const QString &summary);
+    QJsonObject takeOut(const QString &key);        // the Remove step's record: what it took out, to put back
+    void putBack(const QJsonObject &rec, bool notBodies);
+    void dropMapping(const QJsonObject &record, const std::map<int, Named> &beforeBodies, const std::map<int, Named> &afterBodies,
+                     std::map<int, int> &toNew);
+    std::set<int> stepsMaking(const QString &key) const;
+    void keepName(int now, const Redo &state, int was);
+    static void aliasRecord(QJsonObject &a, const std::map<int, Named> &before, const std::map<int, Named> &after);
+    int edgeLike(int was, const omamake::Mesh &wm, int local, int now, const omamake::Mesh &nm, int *choices = nullptr) const;
+    const omamake::Mesh *meshIfAlive(int id) const;
+    static QJsonObject heldBodies(const QJsonObject &spec, const std::function<int(int)> &id);
+    int refindPart(const QString &kind, const QVariantMap &ref, const Redo &before, const std::map<int, int> &toNew, QString &level) const;
+    int refindProfile(int sketch, int profile, const SketchGeometry &was, QString &level) const;
+    // A face a step names, kept by where it is too (faceWhere: its middle, facing, area), so either engine finds it
+    // again whatever number its own count gives it (faceByWhere; -1: none like it). 2026-11-26.
+    QJsonObject faceWhere(int body, int face) const;
+    int faceByWhere(int body, int face, const QVariantMap &where) const;
+    QString m_numberedBy;   // the engine ("Lite"/"Heavy") the opened file's steps were numbered by; empty: this one
+    bool oldPart(const Redo &state, const QString &kind, int global, int &body, int &local) const;
+    int partBase(const QString &kind, int body) const;
+    QJsonObject heldRefs(const QJsonObject &spec) const;   // record(): each model part a spec names, by its body too
     // A sketch drawn in between two states of itself (setSketchTween, liveTween).
     struct SketchTween {
         int sketch = 0;
@@ -1020,18 +1355,46 @@ private:
         std::set<QString> hiddenBodies;    // "b<id>" keys
         int nextBody = 1, nextComponent = 1;
         omamake::BodyId body = 0;
+        std::map<int, int> records;        // a body as the steps' records name it -> its id in this design
     };
     std::map<int, Built> m_built;
     std::map<QString, QByteArray> m_importSolids;   // each import's solid, packed, by its step's time stamp
     std::set<int> m_builtOwned;            // solids loaded for m_built: never let go of by undo
     int m_loaded = 0;                      // the steps that came from the file
     int m_builtTo = -1;
+    // A Timeline edit is one Ctrl+Z (owner, 2026-11-19): what came after its step, the other way round, kept
+    // whole. `at`: the history's length where it can be taken back / put back; `depth`: Ctrl+Y's count then.
+    struct EditUndo {
+        int base = 0, at = 0, depth = 0;
+        QString summary;
+        std::vector<Redo> future;               // in m_future's order (the next one at back())
+        bool plain = false;                     // GB-106: `summary` is said as it is (not "Change to ...")
+        int markerOld = -1, markerNew = -1;     // a Remove put in back in time: where the marker was / is after
+        int loaded = 0;                         // an opened file's steps (m_loaded) and their rebuilt designs past
+        std::map<int, Built> built;             // `base` (m_built), so those steps go back again as before
+    };
+    std::vector<EditUndo> m_editUndo, m_editRedo;
+    bool editUndoReady() const;
+    bool editRedoReady() const;
+    QVariantMap swapEdit(std::vector<EditUndo> &from, std::vector<EditUndo> &to, const QString &verb);
+    void dropEditStates(std::vector<EditUndo> &list, std::size_t keep);
     int m_buildingTo = -1;                 // modelBuildingTo (GB-062)
     bool m_buildDone = true, m_buildStarted = false;
     QString m_buildWhy;
     int m_buildGen = 0;                    // which opening a result from the thread belongs to
     std::shared_ptr<std::atomic_bool> m_buildCancel;
     struct Arrived;                        // what the thread sends back (document.cpp)
+    struct BuildStep;                      // one step as the rebuild takes it (document.cpp)
+    std::shared_ptr<const void> planDesign(QString &why);   // Lite's STEP export (filejob.cpp)
+    struct ExportBody { int id; QString name; int component; std::string exact; };   // a body Lite's STEP export takes
+    static QString heavyExport(const std::shared_ptr<const void> &plan, const QString &numberedBy,
+                               const std::vector<ExportBody> &bodies, const std::function<bool()> &stopped,
+                               const std::function<void(const QString &)> &stage,
+                               const std::function<QString(omamake::GeometryEngine &, omamake::BodyId)> &write);
+    bool buildPlan(int upTo, std::vector<BuildStep> &plan, QString &why);
+    static bool runPlan(Document &r, const std::vector<BuildStep> &plan, bool lite, const QString &numberedBy, Arrived &arrived,
+                        std::map<int, int> &toR, const std::function<bool()> &gone, const std::function<void(int)> &tell,
+                        const std::function<void(int, const QString &)> &snap);
     std::shared_ptr<Arrived> m_arrived;    // solids still to load here, a few at a time
     QTimer *m_buildTimer = nullptr;
     bool m_background = false;
@@ -1061,31 +1424,103 @@ private:
     QString m_filePath;     // where it was last saved ("" until then)
     QJsonObject toJson() const;
     // toJson's text of each body's solid and each imported mesh, made once (GB-089: the recovery file after every step).
-    struct SolidText { QString file, source; };
+    // Kept as base64 bytes (half a QString's memory), each with its own key (blobs, below).
+    struct SolidText { QByteArray file; QString source; mutable quint64 key = 0; };
     mutable std::map<int, SolidText> m_solidText;
-    mutable std::map<std::string, QString> m_sourceText;
+    struct SourceText { QByteArray text; mutable quint64 key = 0; };
+    mutable std::map<std::string, SourceText> m_sourceText;
     // A packed file's base64 and the mesh it came from, made once while the bytes stay the same (shared, same data).
-    struct PackedText { QByteArray of; QString text, source; };
+    struct PackedText { QByteArray of, text; QString source; mutable quint64 key = 0; };
     mutable PackedText m_bodyFileText, m_stepFileText;
     mutable std::map<QString, PackedText> m_importText;
     const PackedText &packedText(PackedText &kept, const QByteArray &bytes, bool withSource) const;
     // Set by recoveryState: solids not made into text yet are left out of toJson and put here, for the writer.
     mutable std::vector<std::pair<int, std::function<std::string()>>> *m_laterSolids = nullptr;
+    // Set by saveTo and recoveryState: each big text (a solid, an imported mesh or file) goes into toJson as a short
+    // marker (blobMarker), its bytes into this map by key; writeSpliced puts them back (a Save), or the recovery keeps
+    // each in a file of its own, written once (fast-save, 2026-11-26).
+    mutable std::map<quint64, QByteArray> *m_blobsOut = nullptr;
+    QJsonValue bigText(const QByteArray &base64, quint64 &key) const;
+    QJsonObject toJson(std::map<quint64, QByteArray> *blobs) const;
 public:
-    // GB-089: the writer's text of a solid, kept (on the window's thread).
-    void keepSolidText(int body, const QString &file, const QString &source) {
+    // GB-089: the writer's text of a solid (or an imported mesh), kept (on the window's thread).
+    void keepSolidText(int body, const QByteArray &file, quint64 key, const QString &source) {
         if (m_bodies.count(body))
-            m_solidText[body] = {file, source};
+            m_solidText[body] = {file, source, key};
     }
+    void keepSourceText(const std::string &name, const QByteArray &text, quint64 key) {
+        if (m_sourceText[name].text.isEmpty())
+            m_sourceText[name] = {text, key};
+    }
+    // Big texts by reference (fast-save): a new key (any thread); the marker standing for it in the JSON; the JSON
+    // written with each marker replaced by its text (false: a text missing, or the write failed); the keys a JSON uses.
+    static quint64 newBlobKey();
+    static QString blobMarker(quint64 key);
+    static bool writeSpliced(const QByteArray &json, const std::function<QByteArray(quint64)> &blob, QIODevice &out);
+    static std::vector<quint64> blobKeysIn(const QByteArray &json);
     // The recovery's solids still to write: the work for each (run on any thread), and the mesh source's name lookup.
     struct LaterSolid { int body; std::function<std::string()> write; };
-    QJsonObject recoveryState(std::vector<LaterSolid> &later);
+    QJsonObject recoveryState(std::vector<LaterSolid> &later, std::map<quint64, QByteArray> &blobs);
     std::string engineSourceOf(const std::string &bytes) const { return m_engine->sourceOf(bytes); }
     std::string engineSourceBytes(const std::string &name) const { return m_engine->sourceBytes(name); }
 private:
     struct BvhNode { float lo[3]; float hi[3]; int left; int right; int first; int count; };
+    void ensureBvh() const;
     mutable std::vector<BvhNode> m_bvh;      // the model's triangles in a tree, built when first needed
     mutable std::vector<int> m_bvhTriangles;
     omamake::Mesh m_mesh;   // the model as last built, with its faces, edges and points
+    // Counts each new m_mesh (refreshMesh is its only writer), and which one fillSplit last handed to which four
+    // targets in the usual case (nothing outside the active component): handing the same over again does nothing
+    // (owner, 2026-11-24: 22 shafts' Done handed the same 510k-triangle model over twice, about 100 ms each).
+    std::uint64_t m_meshRevision = 0;
+    mutable std::uint64_t m_meshHanded = 0;
+    mutable QPointer<MeshGeometry> m_handedTo[4];
+    // Off the window's thread (models of kOffThreadVertices or more): the worker reads m_mesh, so refreshMesh waits
+    // for it before writing (packing takes 3 to 50 ms). m_handGen counts every hand-over; one that lands after a newer
+    // one began is dropped. m_handingRev: the mesh on its way (0: none).
+    mutable std::shared_future<void> m_packing;
+    mutable std::uint64_t m_handGen = 0, m_handingRev = 0;
+    mutable bool m_handing = false;
+    void waitForPacking() const;
+public:
+    bool modelHanding() const { return m_handing; }
+    ~Document() override;
+private:
+    // The Save / Export running (filejob.cpp). Shared with its worker: the worker sees `stop`, the window its stage.
+    struct FileJob {
+        QString kind, title, name, target;
+        QString stage;
+        int stopAfter = -1;
+        int count = 0;
+        QString oldName;                       // Save: the design's name before it took the file's
+        std::chrono::steady_clock::time_point started;
+        omamake::CancelFlag stop = std::make_shared<std::atomic_bool>(false);
+    };
+    std::shared_ptr<FileJob> m_fileJob;        // null: none running (a stopped one's worker may still be ending)
+    // A file the Lite engine saved, opened by the Heavy engine (owner, 2026-11-26: the two engines "need to understand
+    // eachother"): the bodies Lite made itself carry no exact solid, so the Heavy engine makes them again from the
+    // design's steps (the background rebuild, started at once) while the window waits under the popup (fileJob
+    // "open"). `was`: the file's id (the steps' records name it -was until it is here); where it stood in its component.
+    struct Awaiting {
+        int was = 0, component = 0, position = 0;
+        QString name;
+        bool imported = false, hidden = false;
+    };
+    std::vector<Awaiting> m_awaiting;
+    QString m_awaitingWhy;                     // set: they couldn't be made (Save refuses: it would lose them)
+    void startTranslation(const QString &file, const QString &fromEngine);
+    bool placeAwaiting(Arrived &a, QString &why);
+    void endTranslation(const QString &why);
+    std::thread m_fileWorker;
+    std::shared_ptr<std::atomic_bool> m_fileWorkerDone = std::make_shared<std::atomic_bool>(true);
+    QString startFileWorker(std::shared_ptr<FileJob> job, std::function<QString(FileJob &)> work);
+    void setFileJobStage(const std::shared_ptr<FileJob> &job, const QString &stage);
+    // Kept for later, moved to disk at a memory stop (memoryspill.cpp): the files written for the popup, not yet let
+    // go of; meshes on disk (read back by bodyMesh).
+    std::map<int, QString> m_prepared;
+    mutable std::map<int, QString> m_meshOnDisk;
+    QString diskFolder() const;
+    std::set<int> keptForLater() const;
+    bool meshFromDisk(int id, omamake::Mesh &out) const;
     QVector3D m_boundsMin, m_boundsMax;
 };

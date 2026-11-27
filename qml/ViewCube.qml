@@ -239,15 +239,15 @@ Item {
         onExited: if (!pressed) cube.hovered = null
     }
 
-    // Home: back to the starting angle (Fusion keeps a little house by the cube).
+    // Home: back to the starting angle (Fusion keeps a little house by the cube). Bottom left, always
+    // shown (owner, 2026-11-19; it was top left, shown only on hover).
     Item {
         id: home
+        objectName: "viewCubeHome"
         x: 8
-        y: 8
+        y: cube.height - height - 8
         width: 22
         height: 22
-        opacity: cube.hot ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: 150 } }
 
         Canvas {
             anchors.fill: parent

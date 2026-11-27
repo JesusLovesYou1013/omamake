@@ -1,5 +1,8 @@
+#include <chrono>
+#include <cstdio>
 #include <QVector4D>
 #include <cstring>
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QQuickWindow>
 #include <QKeyEvent>
@@ -7,6 +10,8 @@
 #include <QMouseEvent>
 #include <QCoreApplication>
 #include "document/document.h"
+#include "document/pack.h"
+#include "engine/cores.h"
 #include "engine/stop.h"
 #include "view/regionmask.h"
 
@@ -19,10 +24,13 @@
 #include <QSignalBlocker>
 
 #include <QDateTime>
+#include <QTimeZone>
+#include <QLocale>
 #include <QFontDatabase>
 #include <QElapsedTimer>
 #include <QThread>
 #include <QThreadPool>
+static void giveBackOffUiThread(const char *after);   // defined beside runChamfer
 #include <QImage>
 #include <manifold/manifold.h>
 #include <unordered_map>
@@ -71,11 +79,126 @@ QString Document::engineName() const {
     return QString::fromStdString(m_engine->name());
 }
 
+// A model this big or bigger is packed for the screen off the window's thread (Document::fillSplit). 100k vertices
+// pack in about a ms on a quiet machine, but fresh memory can cost far more at times (2026-11-24: 465k vertices took
+// 3 ms at opening and 70 to 220 ms at Done).
+static constexpr std::size_t kOffThreadVertices = 100000;
+
+Document::~Document() {
+    if (m_fileJob)                       // a Save or Export still running (filejob.cpp): stopped, its file thrown away
+        m_fileJob->stop->store(true);
+    if (m_fileWorker.joinable())
+        m_fileWorker.join();
+    waitForPacking();                    // a worker may still be reading m_mesh
+    m_drawPool.waitForDone();            // and sketch lines or areas still being made
+}
+
+void Document::waitForPacking() const {
+    if (m_packing.valid())
+        m_packing.wait();
+}
+
 void Document::fill(MeshGeometry *faces, MeshGeometry *edges) const {
     if (faces)
         faces->setMesh(m_mesh);
     if (edges)
         edges->setMesh(m_mesh);
+}
+
+void Document::fillSplit(MeshGeometry *faces, MeshGeometry *edges, MeshGeometry *outFaces, MeshGeometry *outEdges) const {
+    QVariantList in, out;
+    for (const auto &entry : m_bodies) {
+        if (m_shownSet && !m_shown.count(entry.first))
+            continue;
+        (inActive(entry.second.component) ? in : out) << entry.first;
+    }
+    MeshGeometry *const to[4] = {faces, edges, outFaces, outEdges};
+    const auto sameTargets = [&] {
+        return std::equal(std::begin(to), std::end(to), std::begin(m_handedTo),
+                          [](MeshGeometry *a, const QPointer<MeshGeometry> &b) { return a == b.data(); });
+    };
+    static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+    if (out.isEmpty()) {                 // the usual case: all of it, as it always was
+        const bool same = m_meshRevision != 0 && sameTargets()
+                       && (m_handing ? m_handingRev == m_meshRevision : m_meshHanded == m_meshRevision);
+        if (same) {
+            if (say)
+                std::fprintf(stderr, "model: as handed over, kept\n");
+            return;
+        }
+        const std::uint64_t gen = ++m_handGen, rev = m_meshRevision;
+        for (int i = 0; i < 4; ++i)
+            m_handedTo[i] = to[i];
+        const auto t0 = std::chrono::steady_clock::now();
+        if (m_mesh.positions.size() / 3 < kOffThreadVertices) {   // small: here, at once (well under a ms or two)
+            fill(faces, edges);
+            fillBodies(outFaces, outEdges, {});
+            m_meshHanded = rev;
+            m_handingRev = 0;
+            if (m_handing) {             // a bigger one on its way is now older: dropped when it lands
+                m_handing = false;
+                emit const_cast<Document *>(this)->modelHandingChanged();
+            }
+            if (say)
+                std::fprintf(stderr, "model: handed over here in %.1f ms (%zu triangles)\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                             m_mesh.indices.size() / 3);
+            return;
+        }
+        // Big: packed on a worker (it only reads m_mesh; refreshMesh waits for it), handed over when it lands. The
+        // old triangles show until then.
+        waitForPacking();
+        auto done = std::make_shared<std::promise<void>>();
+        m_packing = done->get_future().share();
+        m_handingRev = rev;
+        if (!m_handing) {
+            m_handing = true;
+            emit const_cast<Document *>(this)->modelHandingChanged();
+        }
+        const bool facesLines = faces && faces->lines(), edgesLines = edges && edges->lines();
+        const bool wantFaces = faces, wantEdges = edges;
+        Document *self = const_cast<Document *>(this);
+        const omamake::Mesh *mesh = &m_mesh;
+        QThreadPool::globalInstance()->start([self, mesh, done, gen, rev, facesLines, edgesLines, wantFaces, wantEdges, t0] {
+            auto packedFaces = std::make_shared<MeshGeometry::Packed>(), packedEdges = std::make_shared<MeshGeometry::Packed>();
+            if (wantFaces)
+                *packedFaces = MeshGeometry::pack(*mesh, facesLines);
+            if (wantEdges)
+                *packedEdges = MeshGeometry::pack(*mesh, edgesLines);
+            const double packedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            // Posted first, then said done: ~Document waits for done, so self is alive while posting.
+            QMetaObject::invokeMethod(self, [self, gen, rev, packedFaces, packedEdges, packedMs, t0] {
+                if (gen != self->m_handGen)
+                    return;              // a newer hand-over began after this one
+                const auto l0 = std::chrono::steady_clock::now();
+                if (MeshGeometry *f = self->m_handedTo[0].data(); f && packedFaces->vertices.size() + packedFaces->indices.size() > 0)
+                    f->setPacked(*packedFaces);
+                if (MeshGeometry *e = self->m_handedTo[1].data(); e && packedEdges->vertices.size() > 0)
+                    e->setPacked(*packedEdges);
+                self->fillBodies(self->m_handedTo[2].data(), self->m_handedTo[3].data(), {});
+                self->m_meshHanded = rev;
+                self->m_handingRev = 0;
+                self->m_handing = false;
+                emit self->modelHandingChanged();
+                if (say)
+                    std::fprintf(stderr, "model: packed off the window's thread in %.1f ms, landed %.1f ms after, handed over %.1f ms\n",
+                                 packedMs,
+                                 std::chrono::duration<double, std::milli>(l0 - t0).count() - packedMs,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count());
+            }, Qt::QueuedConnection);
+            done->set_value();           // m_mesh read through: refreshMesh may write it again
+        });
+        return;
+    }
+    ++m_handGen;                         // split: made each time, here; anything on its way is older
+    m_meshHanded = 0;
+    if (m_handing) {
+        m_handing = false;
+        m_handingRev = 0;
+        emit const_cast<Document *>(this)->modelHandingChanged();
+    }
+    fillBodies(faces, edges, in);
+    fillBodies(outFaces, outEdges, out);
 }
 
 // Model Chamfer and Model Fillet are one pipeline (GB-051): a spec whose sets are Fillet's ("radius" / "chord")
@@ -87,7 +210,7 @@ static bool filletSpec(const QVariantMap &spec) {
     }
     return spec.value(QStringLiteral("feature")).toString() == QLatin1String("fillet");
 }
-static bool edgeStep(const QString &type) { return type == QLatin1String("chamfer") || type == QLatin1String("fillet"); }
+static bool edgeStep(const QString &type) { return type == QLatin1String("chamfer") || type == QLatin1String("fillet") || type == QLatin1String("thread"); }
 
 namespace {
 
@@ -101,6 +224,8 @@ constexpr double kFitShare = 0.01;
 QString notParallel() {
     return QStringLiteral("Those lines aren't parallel. Make them Parallel first, then dimension the gap.");
 }
+
+} // namespace
 
 // A sketch plane at full precision: its "exact" origin and axes when it has them (a plane on a
 // body's face, since 2026-11-03), else its vectors, which are only floats (exact for the origin
@@ -125,6 +250,9 @@ void planeAxes(const QVariantMap &plane, double o[3], double x[3], double y[3]) 
         y[k] = fy[k];
     }
 }
+
+namespace {
+
 
 // A sketch plane for the file: its vectors as [x, y, z] in mm (JSON has no vector type).
 QJsonObject planeJson(const QVariantMap &plane) {
@@ -251,6 +379,65 @@ QJsonObject Document::geometryJson(const SketchGeometry &g, const Named *s) cons
 }
 
 QJsonObject Document::toJson() const {
+    return toJson(nullptr);
+}
+
+quint64 Document::newBlobKey() {
+    static std::atomic<quint64> next{1};
+    return next++;
+}
+
+QString Document::blobMarker(quint64 key) {
+    return QString(QChar(0x01)) + QStringLiteral("blob:") + QString::number(key);
+}
+
+// The marker as the JSON text holds it: a quoted string starting "\u0001blob:" (the control character escaped).
+static const QByteArray kBlobMark = QByteArrayLiteral("\"\\u0001blob:");
+
+bool Document::writeSpliced(const QByteArray &json, const std::function<QByteArray(quint64)> &blob, QIODevice &out) {
+    qsizetype at = 0;
+    for (qsizetype m; (m = json.indexOf(kBlobMark, at)) >= 0;) {
+        const qsizetype from = m + kBlobMark.size(), end = json.indexOf('"', from);
+        if (end < 0)
+            break;
+        bool ok = false;
+        const quint64 key = json.mid(from, end - from).toULongLong(&ok);
+        const QByteArray text = ok ? blob(key) : QByteArray();
+        if (text.isEmpty())
+            return false;
+        if (out.write(json.constData() + at, m + 1 - at) < 0 || out.write(text) != text.size())   // up to and with the opening quote
+            return false;
+        at = end;                                                                                 // the closing quote next
+    }
+    return out.write(json.constData() + at, json.size() - at) >= 0;
+}
+
+std::vector<quint64> Document::blobKeysIn(const QByteArray &json) {
+    std::vector<quint64> keys;
+    for (qsizetype m = 0; (m = json.indexOf(kBlobMark, m)) >= 0;) {
+        m += kBlobMark.size();
+        const qsizetype end = json.indexOf('"', m);
+        if (end < 0)
+            break;
+        bool ok = false;
+        if (const quint64 key = json.mid(m, end - m).toULongLong(&ok); ok)
+            keys.push_back(key);
+    }
+    return keys;
+}
+
+QJsonValue Document::bigText(const QByteArray &base64, quint64 &key) const {
+    if (!key)
+        key = newBlobKey();
+    if (!m_blobsOut)
+        return QString::fromLatin1(base64);
+    (*m_blobsOut)[key] = base64;   // shared, not copied
+    return blobMarker(key);
+}
+
+QJsonObject Document::toJson(std::map<quint64, QByteArray> *blobs) const {
+    m_blobsOut = blobs;
+    struct Reset { std::map<quint64, QByteArray> *&p; ~Reset() { p = nullptr; } } reset{m_blobsOut};
     auto ids = [](const std::vector<int> &v) {
         QJsonArray out;
         for (int id : v)
@@ -272,6 +459,8 @@ QJsonObject Document::toJson() const {
         QJsonObject body{{QStringLiteral("id"), id}, {QStringLiteral("component"), b.component},
                          {QStringLiteral("name"), b.name}, {QStringLiteral("key"), QStringLiteral("b%1").arg(id)},
                          {QStringLiteral("shown"), !m_hidden.count(QStringLiteral("b%1").arg(id))}};
+        if (b.imported)
+            body.insert(QStringLiteral("imported"), true);
         if (id == int(m_body)) {   // (the whole drawn model's numbers, on the newest body)
             body.insert(QStringLiteral("mesh"), QJsonObject{
                 {QStringLiteral("triangles"), int(m_mesh.indices.size() / 3)},
@@ -297,6 +486,13 @@ QJsonObject Document::toJson() const {
         sketches.append(o);
     }
 
+    QJsonArray planes;       // construction planes (owner, 2026-11-19)
+    for (const auto &[id, s] : m_planes)
+        planes.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("component"), s.component},
+                                  {QStringLiteral("name"), s.name}, {QStringLiteral("key"), QStringLiteral("p%1").arg(id)},
+                                  {QStringLiteral("shown"), !m_hidden.count(QStringLiteral("p%1").arg(id))},
+                                  {QStringLiteral("plane"), planeJson(s.plane)}});
+
     QJsonArray hidden;
     for (const QString &k : m_hidden)
         hidden.append(k);
@@ -318,6 +514,8 @@ QJsonObject Document::toJson() const {
             {QStringLiteral("components"), components},
             {QStringLiteral("bodies"), bodies},
             {QStringLiteral("sketches"), sketches},
+            {QStringLiteral("construction_planes"), planes},
+            {QStringLiteral("next_plane"), m_nextPlane},
             {QStringLiteral("hidden"), hidden},
             {QStringLiteral("parameters"), [&] {
                  QJsonArray all;
@@ -350,7 +548,7 @@ QJsonObject Document::toJson() const {
                      const auto own = m_importSolids.find(a.value(QStringLiteral("at")).toString());
                      if (own != m_importSolids.end() && !m_bodies.count(a.value(QStringLiteral("body")).toInt()) && own->second != m_bodyFile) {
                          const PackedText &packed = packedText(m_importText[own->first], own->second, true);   // GB-089: made once
-                         a.insert(QStringLiteral("solid"), packed.text);
+                         a.insert(QStringLiteral("solid"), bigText(packed.text, packed.key));
                          if (!packed.source.isEmpty()) {
                              a.insert(QStringLiteral("solid_source"), packed.source);
                              if (!sources.count(packed.source.toStdString()))
@@ -361,7 +559,7 @@ QJsonObject Document::toJson() const {
                  }
                  return all;
              }()},
-            {QStringLiteral("solids"), [&] {           // every body's exact solid (Heavy engine; Lite can't save)
+            {QStringLiteral("solids"), [&] {           // every body's solid (Heavy: exact; Lite: its triangles)
                  QJsonArray all;
                  // GB-089: each solid's text made once and kept (a body's solid never changes: an operation makes a
                  // new one with a new number), so the recovery file, written after every step, costs little.
@@ -375,14 +573,14 @@ QJsonObject Document::toJson() const {
                          SolidText made;
                          const std::string bytes = m_engine->saveBody(omamake::BodyId(entry.first));
                          if (!bytes.empty()) {
-                             made.file = QString::fromLatin1(qCompress(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size()))).toBase64());
+                             made.file = omamake::packBytes(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size()))).toBase64();
                              made.source = QString::fromStdString(m_engine->sourceOf(bytes));
                          }
                          kept = m_solidText.emplace(entry.first, std::move(made)).first;
                      }
                      if (kept->second.file.isEmpty())
                          continue;
-                     QJsonObject one{{QStringLiteral("id"), entry.first}, {QStringLiteral("file"), kept->second.file}};
+                     QJsonObject one{{QStringLiteral("id"), entry.first}, {QStringLiteral("file"), bigText(kept->second.file, kept->second.key)}};
                      if (const QString &source = kept->second.source; !source.isEmpty()) {
                          one.insert(QStringLiteral("source"), source);
                          if (!sources.count(source.toStdString()))
@@ -394,8 +592,8 @@ QJsonObject Document::toJson() const {
                      it = m_bodies.count(it->first) ? std::next(it) : m_solidText.erase(it);
                  return all;
              }()},
-            {QStringLiteral("body_file"), packedText(m_bodyFileText, m_bodyFile, true).text},
-            {QStringLiteral("step_file"), packedText(m_stepFileText, m_stepFile, false).text}};
+            {QStringLiteral("body_file"), [&] { const PackedText &t = packedText(m_bodyFileText, m_bodyFile, true); return t.text.isEmpty() ? QJsonValue(QString()) : bigText(t.text, t.key); }()},
+            {QStringLiteral("step_file"), [&] { const PackedText &t = packedText(m_stepFileText, m_stepFile, false); return t.text.isEmpty() ? QJsonValue(QString()) : bigText(t.text, t.key); }()}};
     if (const QString source = m_bodyFileText.source; !source.isEmpty()) {
         out.insert(QStringLiteral("body_file_source"), source);
         if (!sources.count(source.toStdString()))
@@ -406,11 +604,11 @@ QJsonObject Document::toJson() const {
         for (const auto &entry : sources) {
             const std::string &name = entry.first;
             auto &text = m_sourceText[name];      // GB-089: made once per imported mesh
-            if (text.isEmpty()) {
+            if (text.text.isEmpty()) {
                 const std::string mesh = m_engine->sourceBytes(name);
-                text = QString::fromLatin1(qCompress(QByteArray::fromRawData(mesh.data(), qsizetype(mesh.size()))).toBase64());
+                text = {omamake::packBytes(QByteArray::fromRawData(mesh.data(), qsizetype(mesh.size()))).toBase64(), 0};
             }
-            all.append(QJsonObject{{QStringLiteral("name"), QString::fromStdString(name)}, {QStringLiteral("mesh"), text}});
+            all.append(QJsonObject{{QStringLiteral("name"), QString::fromStdString(name)}, {QStringLiteral("mesh"), bigText(text.text, text.key)}});
         }
         out.insert(QStringLiteral("sources"), all);
     }
@@ -420,6 +618,9 @@ QJsonObject Document::toJson() const {
 QString Document::saveTo(const QString &path) {
     if (m_importing || m_working)
         return QStringLiteral("Wait for the import to finish.");
+    if (!m_awaitingWhy.isEmpty())   // see saveInBackground
+        return QStringLiteral("%1 bodies of this Lite design couldn't be made by the Heavy engine (%2); saving now would lose them.")
+            .arg(m_awaiting.size()).arg(m_awaitingWhy);
     // The Timeline's marker back (until the steps behind it are saved too, history/2026-11-07_timeline-rewind.md
     // phase 4): the whole design is saved, with the marker put back where it was afterwards.
     if (!m_future.empty()) {
@@ -446,7 +647,12 @@ QString Document::saveTo(const QString &path) {
         m_components.front().name = oldName;
         return QStringLiteral("Couldn't write %1: %2").arg(target, file.errorString());
     }
-    file.write(QJsonDocument(toJson()).toJson(QJsonDocument::Indented));
+    // The big texts (each kept, base64) go straight from memory into the file, never through the JSON (fast-save,
+    // 2026-11-26): the same file as before, without a copy of every solid made and written twice.
+    std::map<quint64, QByteArray> blobs;
+    const QByteArray json = QJsonDocument(toJson(&blobs)).toJson(QJsonDocument::Indented);
+    if (!writeSpliced(json, [&](quint64 key) { const auto it = blobs.find(key); return it == blobs.end() ? QByteArray() : it->second; }, file))
+        file.cancelWriting();
     if (!file.commit()) {
         m_components.front().name = oldName;
         return QStringLiteral("Couldn't write %1: %2").arg(target, file.errorString());
@@ -551,7 +757,7 @@ void Document::importFile(const QString &path) {
             stage("Making the triangles to draw");
             mesh = m_engine->mesh(body);
             const std::string bytes = m_engine->saveBody(body);
-            packed = qCompress(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size())));
+            packed = omamake::packBytes(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size())));
         }
         const double seconds = clock.elapsed() / 1000.0;
         QMetaObject::invokeMethod(this, [this, file, body, meshFile, mesh = std::move(mesh), packed, seconds, why] {
@@ -619,7 +825,7 @@ void Document::fitSurfaces(const QString &style) {
             stage("Making the triangles to draw");
             mesh = m_engine->mesh(body);
             const std::string bytes = m_engine->saveBody(body);
-            packed = qCompress(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size())));
+            packed = omamake::packBytes(QByteArray::fromRawData(bytes.data(), qsizetype(bytes.size())));
         }
         const double seconds = clock.elapsed() / 1000.0;
         QMetaObject::invokeMethod(this, [this, from, kept, body, result, mesh = std::move(mesh), packed, seconds, why] {
@@ -648,7 +854,7 @@ void Document::fitSurfaces(const QString &style) {
 }
 
 // The same body in the tree, a different solid behind it. The old solid is left to the caller.
-void Document::swapBody(int was, omamake::BodyId body) {
+void Document::swapBody(int was, omamake::BodyId body, bool quiet) {
     const int now = int(body);
     m_bodies[now] = m_bodies[was];
     m_bodies.erase(was);
@@ -659,11 +865,13 @@ void Document::swapBody(int was, omamake::BodyId body) {
     m_body = body;
     // The old solid's mesh stays cached (owner, 2026-11-07): the Timeline's marker, undo and redo
     // show it again without meshing it again. It goes when the solid is released (releaseBody).
-    emit structureChanged();
+    if (!quiet)
+        emit structureChanged();
 }
 
 void Document::placeImport(omamake::BodyId body, const QString &name) {
     addBody(body, m_active, name);
+    m_bodies.at(int(body)).imported = true;          // the Browser's arrow (GB-106)
     emit structureChanged();
 }
 
@@ -677,7 +885,7 @@ void Document::addCube(double sizeMm) {
     emit changed();
 }
 
-QJsonObject Document::recoveryState(std::vector<LaterSolid> &later) {
+QJsonObject Document::recoveryState(std::vector<LaterSolid> &later, std::map<quint64, QByteArray> &blobs) {
     if (m_importing || m_working)
         return {};
     std::unique_lock<std::mutex> turn(m_engineLock, std::try_to_lock);   // a worker on the engine: not now
@@ -687,7 +895,7 @@ QJsonObject Document::recoveryState(std::vector<LaterSolid> &later) {
     // off this thread: its work is taken here, the solid itself is never changed.
     std::vector<std::pair<int, std::function<std::string()>>> missing;
     m_laterSolids = &missing;
-    QJsonObject out = toJson();
+    QJsonObject out = toJson(&blobs);
     m_laterSolids = nullptr;
     for (auto &[body, write] : missing)
         if (write)
@@ -698,8 +906,9 @@ QJsonObject Document::recoveryState(std::vector<LaterSolid> &later) {
 const Document::PackedText &Document::packedText(PackedText &kept, const QByteArray &bytes, bool withSource) const {
     if (kept.of.constData() != bytes.constData() || kept.of.size() != bytes.size() || (kept.text.isEmpty() && !bytes.isEmpty())) {
         kept.of = bytes;
-        kept.text = QString::fromLatin1(bytes.toBase64());
-        kept.source = withSource && !bytes.isEmpty() ? QString::fromStdString(m_engine->sourceOf(qUncompress(bytes).toStdString())) : QString();
+        kept.text = bytes.toBase64();
+        kept.key = 0;   // new bytes: a new key
+        kept.source = withSource && !bytes.isEmpty() ? QString::fromStdString(m_engine->sourceOf(omamake::unpackBytes(bytes).toStdString())) : QString();
     }
     return kept;
 }
@@ -934,13 +1143,65 @@ QString Document::openFrom(const QString &path) {
     QFile file(source);
     if (!file.open(QIODevice::ReadOnly))
         return QStringLiteral("Couldn't open %1: %2").arg(source, file.errorString());
+    // Test only (OMAMAKE_THREAD_STAGES): how long each part of opening holds the window's thread.
+    static const bool sayOpen = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;
+    QElapsedTimer openClock;
+    openClock.start();
+    double openLap = 0;
+    const auto lapOpen = [&](const char *what) {
+        if (!sayOpen)
+            return;
+        const double now = openClock.nsecsElapsed() / 1e6;
+        std::fprintf(stderr, "open stage %s %.1f ms\n", what, now - openLap);
+        openLap = now;
+    };
     QJsonParseError bad;
-    const QJsonDocument parsed = QJsonDocument::fromJson(file.readAll(), &bad);
+    QByteArray raw = file.readAll();
+    // A recovery file: its big texts (solids, meshes) are files of their own, in "<its stem>.blobs" beside it.
+    if (raw.contains(kBlobMark)) {
+        const QFileInfo info(source);
+        QString stem = info.fileName();
+        if (const qsizetype dot = stem.lastIndexOf(QLatin1String(".s")); dot > 0)
+            stem.truncate(dot);
+        const QDir blobs(info.absoluteDir().filePath(stem + QStringLiteral(".blobs")));
+        QBuffer whole;
+        whole.open(QIODevice::WriteOnly);
+        const bool ok = writeSpliced(raw, [&](quint64 key) {
+            QFile f(blobs.filePath(QString::number(key)));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        }, whole);
+        if (!ok)
+            return QStringLiteral("%1: part of the saved design is missing.").arg(info.fileName());
+        raw = whole.buffer();
+    }
+    const QJsonDocument parsed = QJsonDocument::fromJson(raw, &bad);
+    raw.clear();
     const QJsonObject d = parsed.object();
     if (parsed.isNull() || d.value(QStringLiteral("format")).toString() != QLatin1String("omamake"))
         return QStringLiteral("%1 isn't an OmaMake design.").arg(QFileInfo(source).fileName());
     if (d.value(QStringLiteral("version")).toInt() > 1)
         return QStringLiteral("%1 was saved by a newer OmaMake.").arg(QFileInfo(source).fileName());
+    // Each body's saved bytes, read once here. Bodies saved by the other engine (owner, 2026-11-26: the two engines
+    // "need to understand eachother"): Lite reads the Heavy engine's exact solids itself (cut into triangles, the
+    // exact solid kept for the next Save); the Heavy engine reads the exact solid a Lite body carries (one Lite opened
+    // or imported, unchanged since), and makes the bodies Lite made itself again from the design's steps (m_awaiting).
+    std::vector<std::pair<QJsonObject, std::string>> savedSolids;
+    const bool fileLite = d.value(QStringLiteral("engine")).toString().startsWith(QLatin1String("Lite"));
+    m_numberedBy = d.contains(QStringLiteral("engine")) ? (fileLite ? QStringLiteral("Lite") : QStringLiteral("Heavy")) : QString();
+    const bool hereLite = m_engine->name().rfind("Lite", 0) == 0;
+    int lacking = 0;
+    for (const QJsonValue &v : d.value(QStringLiteral("solids")).toArray()) {
+        const QJsonObject o = v.toObject();
+        std::string bytes = omamake::unpackBytes(QByteArray::fromBase64(o.value(QStringLiteral("file")).toString().toLatin1())).toStdString();
+        if (fileLite && !hereLite && omamake::exactInside(bytes).empty())
+            ++lacking;
+        savedSolids.emplace_back(o, std::move(bytes));
+    }
+    if (fileLite != hereLite && !savedSolids.empty())
+        qInfo().noquote() << "open:" << QFileInfo(source).fileName() << "was saved by the" << (fileLite ? "Lite" : "Heavy") << "engine;"
+                          << savedSolids.size() << "bodies, read by this one's"
+                          << (hereLite ? "(exact solids cut into triangles)" : "(the exact solids they carry)")
+                          << (lacking ? QStringLiteral("; %1 carry none: made again from the design's steps").arg(lacking) : QString());
 
     auto ints = [](const QJsonValue &v) {
         std::vector<int> out;
@@ -950,6 +1211,8 @@ QString Document::openFrom(const QString &path) {
     };
     // Everything here goes; the file's design takes its place.
     cancelBuild();
+    m_awaiting.clear();
+    m_awaitingWhy.clear();
     m_importSolids.clear();
     for (const auto &entry : m_bodies)
         m_engine->release(omamake::BodyId(entry.first));
@@ -966,6 +1229,8 @@ QString Document::openFrom(const QString &path) {
     m_components.clear();
     m_bodies.clear();
     m_sketches.clear();
+    m_planes.clear();
+    m_nextPlane = 1;
     m_hidden.clear();
     m_snapshots.clear();
     m_dragBefore.clear();
@@ -974,6 +1239,9 @@ QString Document::openFrom(const QString &path) {
     m_liveSketch = 0;
     m_liveWaiting = false;
     m_actions = {};
+    m_edit = EditState{};                // GB-102: kept Timeline edits go with the old design
+    dropEditStates(m_editUndo, 0);
+    dropEditStates(m_editRedo, 0);
     clearRedo();
     for (const Redo &r : m_future)
         for (const omamake::BodyId b : r.parked)
@@ -1000,36 +1268,44 @@ QString Document::openFrom(const QString &path) {
     std::map<QString, std::string> sources;          // the meshes imported bodies came in as (see toJson)
     for (const QJsonValue &v : d.value(QStringLiteral("sources")).toArray()) {
         const QJsonObject o = v.toObject();
-        sources[o.value(QStringLiteral("name")).toString()] = qUncompress(QByteArray::fromBase64(o.value(QStringLiteral("mesh")).toString().toLatin1())).toStdString();
+        sources[o.value(QStringLiteral("name")).toString()] = omamake::unpackBytes(QByteArray::fromBase64(o.value(QStringLiteral("mesh")).toString().toLatin1())).toStdString();
     }
     const auto tieSource = [&](const std::string &bytes, const QString &name) {
         if (const auto found = sources.find(name); !name.isEmpty() && found != sources.end())
             m_engine->addSource(bytes, name.toStdString(), found->second);
     };
     std::map<int, int> solidOf;
-    for (const QJsonValue &v : d.value(QStringLiteral("solids")).toArray()) {
-        const QJsonObject o = v.toObject();
-        const QByteArray packed = QByteArray::fromBase64(o.value(QStringLiteral("file")).toString().toLatin1());
-        const std::string bytes = qUncompress(packed).toStdString();
+    for (auto &[o, bytes] : savedSolids) {
+        // A Lite body with no exact solid is made from the design's steps, always: its triangles alone would give a
+        // faceted body (Lite's triangles stand for a body only as an Import Mesh step's own solid, read in the rebuild).
+        if (fileLite && !hereLite && omamake::exactInside(bytes).empty())
+            continue;
         tieSource(bytes, o.value(QStringLiteral("source")).toString());
         const omamake::BodyId id = m_engine->loadBody(bytes);
         if (id)
             solidOf[o.value(QStringLiteral("id")).toInt()] = int(id);
         else
-            qWarning().noquote() << "open: a saved body couldn't be read";
+            qWarning().noquote() << "open: saved body" << o.value(QStringLiteral("id")).toInt() << "couldn't be read (" << bytes.size()
+                                 << "bytes); it is left out";
+        std::string().swap(bytes);
     }
-    const bool haveSolids = !solidOf.empty();
+    savedSolids.clear();
+    lapOpen("read, parsed and the solids loaded");
+    const bool haveSolids = !solidOf.empty() || lacking;   // (every body Lite's own: all of them made from the steps)
+    // The file's last imported body (body_file), read once: it was read again for every history step (decoded and
+    // unpacked each time; with no import, an empty text that printed "qUncompress: Input data is corrupted" per step).
+    m_bodyFile = QByteArray::fromBase64(d.value(QStringLiteral("body_file")).toString().toLatin1());
+    if (!m_bodyFile.isEmpty())
+        tieSource(omamake::unpackBytes(m_bodyFile).toStdString(), d.value(QStringLiteral("body_file_source")).toString());
     for (const QJsonValue &v : d.value(QStringLiteral("history")).toArray()) {
         QJsonObject a = v.toObject();
         if (!haveSolids && a.value(QStringLiteral("type")).toString() == QLatin1String("cube"))
             buildCube(a.value(QStringLiteral("size_mm")).toDouble());
-        m_bodyFile = QByteArray::fromBase64(d.value(QStringLiteral("body_file")).toString().toLatin1());
-        tieSource(qUncompress(m_bodyFile).toStdString(), d.value(QStringLiteral("body_file_source")).toString());
         const QString kind = a.value(QStringLiteral("type")).toString();
         if (haveSolids) {
             // the solids are already back
         } else if ((kind == QLatin1String("import_step") || kind == QLatin1String("import_mesh")) && !m_bodyFile.isEmpty()) {
-            m_body = m_engine->loadBody(qUncompress(m_bodyFile).toStdString());
+            m_body = m_engine->loadBody(omamake::unpackBytes(m_bodyFile).toStdString());
             if (!m_body)
                 qWarning().noquote() << "open: the saved body couldn't be read";
         } else if (kind == QLatin1String("import_step")) {
@@ -1037,7 +1313,7 @@ QString Document::openFrom(const QString &path) {
             const QString temp = QDir::temp().filePath(QStringLiteral("omamake-%1.step").arg(QCoreApplication::applicationPid()));
             QFile out(temp);
             std::string why;
-            if (out.open(QIODevice::WriteOnly) && out.write(qUncompress(m_stepFile)) > 0) {
+            if (out.open(QIODevice::WriteOnly) && out.write(omamake::unpackBytes(m_stepFile)) > 0) {
                 out.close();
                 m_body = m_engine->importStep(temp.toStdString(), why, [](const char *) {});
             }
@@ -1050,31 +1326,11 @@ QString Document::openFrom(const QString &path) {
         // bodies by these ids, step by step).
         if (haveSolids) {
             const auto id = [&solidOf](int was) { return solidOf.count(was) ? solidOf.at(was) : (was > 0 ? -was : was); };
-            const auto ids = [&id](const QJsonArray &list) { QJsonArray out; for (const QJsonValue &v : list) out.append(id(v.toInt())); return out; };
-            if (kind == QLatin1String("extrude") || edgeStep(kind) || kind == QLatin1String("cube")
-                || kind == QLatin1String("import_step") || kind == QLatin1String("import_mesh")) {
-                if (a.contains(QStringLiteral("body")))
-                    a.insert(QStringLiteral("body"), id(a.value(QStringLiteral("body")).toInt()));
-                a.insert(QStringLiteral("created"), ids(a.value(QStringLiteral("created")).toArray()));
-                QJsonArray swaps;
-                for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray())
-                    swaps.append(ids(v.toArray()));
-                a.insert(QStringLiteral("swaps"), swaps);
-                if (kind == QLatin1String("extrude")) {
-                    QJsonObject spec = a.value(QStringLiteral("spec")).toObject();
-                    spec.insert(QStringLiteral("skip1"), ids(spec.value(QStringLiteral("skip1")).toArray()));
-                    spec.insert(QStringLiteral("skip2"), ids(spec.value(QStringLiteral("skip2")).toArray()));
-                    a.insert(QStringLiteral("spec"), spec);
-                } else if (edgeStep(kind)) {
-                    a.insert(QStringLiteral("spec"), chamferBodies(a.value(QStringLiteral("spec")).toObject(), id));
-                }
-            } else if (kind == QLatin1String("visibility") && a.value(QStringLiteral("key")).toString().startsWith(QLatin1Char('b'))) {
-                a.insert(QStringLiteral("key"), QStringLiteral("b%1").arg(id(a.value(QStringLiteral("key")).toString().mid(1).toInt())));
-            }
+            renumberRecord(a, id);
         }
         if (a.contains(QStringLiteral("solid"))) {      // an import's own solid (see save)
             m_importSolids[a.value(QStringLiteral("at")).toString()] = QByteArray::fromBase64(a.value(QStringLiteral("solid")).toString().toLatin1());
-            tieSource(qUncompress(m_importSolids[a.value(QStringLiteral("at")).toString()]).toStdString(), a.value(QStringLiteral("solid_source")).toString());
+            tieSource(omamake::unpackBytes(m_importSolids[a.value(QStringLiteral("at")).toString()]).toStdString(), a.value(QStringLiteral("solid_source")).toString());
             a.remove(QStringLiteral("solid"));
             a.remove(QStringLiteral("solid_source"));
         }
@@ -1123,21 +1379,41 @@ QString Document::openFrom(const QString &path) {
         const QJsonObject o = v.toObject();
         const int was = o.value(QStringLiteral("id")).toInt();
         const int now = haveSolids ? (solidOf.count(was) ? solidOf.at(was) : -1) : (m_body ? int(m_body) : was);
+        if (now < 0 && lacking) {    // a body Lite made itself: made again from the steps (m_awaiting)
+            Awaiting w;
+            w.was = was;
+            w.component = o.value(QStringLiteral("component")).toInt();
+            w.name = o.value(QStringLiteral("name")).toString();
+            w.imported = o.value(QStringLiteral("imported")).toBool();
+            m_awaiting.push_back(w);
+            continue;
+        }
         if (now < 0)
             continue;      // its solid couldn't be read
-        m_bodies[now] = {o.value(QStringLiteral("component")).toInt(), o.value(QStringLiteral("name")).toString(), {}, {}};
+        m_bodies[now] = {o.value(QStringLiteral("component")).toInt(), o.value(QStringLiteral("name")).toString(), {}, {},
+                         o.value(QStringLiteral("imported")).toBool()};
         renumbered[was] = now;
     }
     for (Component &c : m_components) {
         std::vector<int> kept;
-        for (int id : c.bodies)
+        for (int id : c.bodies) {
             if (renumbered.count(id))
                 kept.push_back(renumbered.at(id));
+            for (Awaiting &w : m_awaiting)
+                if (w.was == id && w.component == c.id)
+                    w.position = int(kept.size());
+        }
         c.bodies = kept;
     }
     {
         std::set<QString> hidden;
         for (const QString &key : m_hidden) {
+            bool waiting = false;
+            for (Awaiting &w : m_awaiting)
+                if (key == QStringLiteral("b%1").arg(w.was))
+                    waiting = w.hidden = true;
+            if (waiting)
+                continue;
             if (key.startsWith(QLatin1Char('b')) && renumbered.count(key.mid(1).toInt()))
                 hidden.insert(QStringLiteral("b%1").arg(renumbered.at(key.mid(1).toInt())));
             else
@@ -1148,6 +1424,22 @@ QString Document::openFrom(const QString &path) {
     if (!m_bodies.empty() && !m_body)
         m_body = omamake::BodyId(m_bodies.rbegin()->first);
 
+    for (const QJsonValue &v : d.value(QStringLiteral("construction_planes")).toArray()) {
+        const QJsonObject o = v.toObject();
+        Named s;
+        s.component = o.value(QStringLiteral("component")).toInt();
+        s.name = o.value(QStringLiteral("name")).toString();
+        const QJsonObject plane = o.value(QStringLiteral("plane")).toObject();
+        for (auto it = plane.begin(); it != plane.end(); ++it) {
+            const QJsonArray a = it.value().toArray();
+            if (it.value().isArray() && a.size() == 3)
+                s.plane.insert(it.key(), QVector3D(float(a[0].toDouble()), float(a[1].toDouble()), float(a[2].toDouble())));
+            else
+                s.plane.insert(it.key(), it.value().toVariant());
+        }
+        m_planes[o.value(QStringLiteral("id")).toInt()] = s;
+    }
+    m_nextPlane = std::max(d.value(QStringLiteral("next_plane")).toInt(1), m_planes.empty() ? 1 : m_planes.rbegin()->first + 1);
     for (const QJsonValue &v : d.value(QStringLiteral("sketches")).toArray()) {
         const QJsonObject o = v.toObject();
         Named s;
@@ -1175,6 +1467,8 @@ QString Document::openFrom(const QString &path) {
         m_sketches[o.value(QStringLiteral("id")).toInt()] = s;
     }
 
+    workOutAreasLater();
+    lapOpen("history, bodies and sketches read");
     m_filePath = source;
     restartWalk();         // the sketches' earlier states, worked out in the background from here
     // The design's steps from the file: built again in the background once the sketches' states are known.
@@ -1187,12 +1481,24 @@ QString Document::openFrom(const QString &path) {
     emit buildChanged();
     m_components.front().name = QFileInfo(source).completeBaseName();
     qInfo().noquote() << "opened:" << source;
+    lapOpen("walk started");
+    static const bool syncOpen = [] { const char *t = std::getenv("OMAMAKE_CPU_TEST"); return t && std::strstr(t, "syncopen"); }();
+    if (!syncOpen)                       // test only: the old way, meshed here (A/B runs)
+        meshOpenedLater();
     refreshMesh();
+    lapOpen("model mesh");
     emit changed();
+    lapOpen("changed told");
     emit structureChanged();
+    lapOpen("structure told");
     sketchesEdited();
+    lapOpen("sketches told");
     emit historyChanged();
+    lapOpen("history told");
     emit fileChanged();
+    lapOpen("file told");
+    if (!m_awaiting.empty())
+        startTranslation(QFileInfo(source).fileName(), fileLite ? QStringLiteral("Lite") : QStringLiteral("Heavy"));
     return {};
 }
 
@@ -1281,6 +1587,8 @@ QVariantMap Document::sketchPlane(int id) const {
 }
 
 QVariantMap Document::undo() {
+    if (editUndoReady())
+        return swapEdit(m_editUndo, m_editRedo, QStringLiteral("undid"));
     QJsonObject undone;
     return undoInto(m_redo, undone) ? undone.toVariantMap() : QVariantMap{};
 }
@@ -1426,11 +1734,49 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
     }
     // The document as it is now, kept whole for Ctrl+Y; what the undo lets go of is parked in it.
     Redo kept{last, m_components, m_bodies, m_sketches, m_hidden, m_active, m_openSketch, m_nextComponent, m_nextBody,
-              m_snapshots, m_params, m_extrudeKeep, m_beforeFit, m_body, m_stepFile, m_bodyFile, {}};
+              m_snapshots, m_params, m_extrudeKeep, m_beforeFit, m_body, m_stepFile, m_bodyFile, {}, m_planes};
     m_parking = &kept;
     struct Unpark { Redo *&p; ~Unpark() { p = nullptr; } } unpark{m_parking};
     if (built) {
         applyBuilt(*built);
+        // The bodies put back are the rebuild's, numbered afresh; the steps left (and this one, for Ctrl+Y)
+        // name them as the file did (a body gone before the save negated). Renumbered to the ones put back, or
+        // a step made after this undo names bodies the earlier steps don't, and the file it's saved in can't
+        // be built again (owner, 2026-11-21: a reopened model's thread undone and made again: no Ctrl+Z, no
+        // Timeline delete or drag back past the new one).
+        const std::map<int, int> &records = built->records;
+        const auto id = [&records](int b) { const auto f = records.find(b); return f == records.end() ? b : f->second; };
+        for (int k = 0; k + 1 < int(m_actions.size()); ++k) {
+            QJsonObject a = m_actions[k].toObject();
+            renumberRecord(a, id);
+            m_actions[k] = a;
+        }
+        QJsonObject parked = last;
+        renumberRecord(parked, id);
+        kept.action = parked;
+        if (type == QLatin1String("remove")) {      // GB-106: sketches and planes aren't in the rebuilt design
+            putBack(last, true);
+            sketchesEdited();
+        }
+    } else if (type == QLatin1String("rename")) {      // GB-106
+        const QString key = last.value(QStringLiteral("key")).toString();
+        const int id = key.mid(1).toInt();
+        const QString was = last.value(QStringLiteral("from")).toString();
+        if (key.startsWith(QLatin1Char('b')) && m_bodies.count(id))
+            m_bodies.at(id).name = was;
+        else if (key.startsWith(QLatin1Char('s')) && m_sketches.count(id))
+            m_sketches.at(id).name = was;
+        else if (key.startsWith(QLatin1Char('p')) && m_planes.count(id))
+            m_planes.at(id).name = was;
+        else if (key.startsWith(QLatin1Char('c')) && component(id)->id == id)
+            component(id)->name = was;
+        emit structureChanged();
+    } else if (type == QLatin1String("remove")) {      // GB-106
+        putBack(last, false);
+        refreshMesh();
+        sketchesEdited();
+        emit changed();
+        emit structureChanged();
     } else if (type == QLatin1String("sketch")) {
         removeSketch(last.value(QStringLiteral("id")).toInt());
         m_openSketch = 0;
@@ -1458,7 +1804,21 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
             dropBody(b.toInt());
         for (const QJsonValue &c : last.value(QStringLiteral("components")).toArray())
             removeComponent(c.toInt());
+        // Bodies it joined into another (joinAll) back as they were, where they were.
+        const QJsonArray absorbedList = last.value(QStringLiteral("absorbed")).toArray();
+        for (int k = int(absorbedList.size()) - 1; k >= 0; --k) {   // last taken out, first put back: each at its place
+            const QJsonObject o = absorbedList[k].toObject();
+            const int id = o.value(QStringLiteral("id")).toInt(), component = o.value(QStringLiteral("component")).toInt();
+            m_bodies[id] = {component, o.value(QStringLiteral("name")).toString(), {}, {}, o.value(QStringLiteral("imported")).toBool()};
+            for (Component &c : m_components)
+                if (c.id == component)
+                    c.bodies.insert(c.bodies.begin() + std::clamp(o.value(QStringLiteral("at")).toInt(), 0, int(c.bodies.size())), id);
+            if (o.value(QStringLiteral("hidden")).toBool())
+                m_hidden.insert(QStringLiteral("b%1").arg(id));
+        }
         for (const auto &[old, now] : kept->second) {
+            if (!now)
+                continue;                    // a body joined into another: put back above
             swapBody(now, omamake::BodyId(old));
             releaseBody(omamake::BodyId(now));
         }
@@ -1480,6 +1840,11 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
     } else if (type == QLatin1String("activate")) {
         m_active = last.value(QStringLiteral("from")).toInt();
         emit structureChanged();
+    } else if (type == QLatin1String("move")) {
+        placeInto(last.value(QStringLiteral("key")).toString(), last.value(QStringLiteral("from")).toInt(),
+                  last.value(QStringLiteral("from_index")).toInt(-1));
+        refreshMesh();
+        emit changed();
     } else if (type == QLatin1String("finish_sketch")) {
         m_openSketch = last.value(QStringLiteral("sketch")).toInt();   // the window goes back into it
         emit structureChanged();
@@ -1487,6 +1852,9 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
         m_openSketch = 0;                                               // the window leaves it
         if (last.value(QStringLiteral("was_hidden")).toBool())
             m_hidden.insert(QStringLiteral("s%1").arg(last.value(QStringLiteral("sketch")).toInt()));
+        emit structureChanged();
+    } else if (type == QLatin1String("construction_plane")) {
+        removePlane(last.value(QStringLiteral("id")).toInt());
         emit structureChanged();
     } else if (const int done = unstepSketch(last, [this](int id) -> SketchGeometry * {
                    const auto found = m_sketches.find(id);
@@ -1520,6 +1888,8 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
 }
 
 QVariantMap Document::redo() {
+    if (editRedoReady())
+        return swapEdit(m_editRedo, m_editUndo, QStringLiteral("redid"));
     QJsonObject redone;
     return redoFrom(m_redo, redone) ? redone.toVariantMap() : QVariantMap{};
 }
@@ -1532,6 +1902,7 @@ bool Document::redoFrom(std::vector<Redo> &from, QJsonObject &redone) {
     m_components = std::move(r.components);
     m_bodies = std::move(r.bodies);
     m_sketches = std::move(r.sketches);
+    m_planes = std::move(r.planes);
     m_hidden = std::move(r.hidden);
     m_active = r.active;
     m_openSketch = r.openSketch;
@@ -1561,7 +1932,7 @@ QVariantMap Document::rewindStep(int actions) {
     const auto shown = [this](const std::map<int, Named> &bodies, const std::set<QString> &hidden) {
         QVariantList ids;
         for (const auto &entry : bodies)
-            if (!hidden.count(QStringLiteral("b%1").arg(entry.first)) && m_meshCache.count(entry.first))
+            if (!hidden.count(QStringLiteral("b%1").arg(entry.first)) && (m_meshCache.count(entry.first) || m_meshOnDisk.count(entry.first)))
                 ids << entry.first;
         return ids;
     };
@@ -1569,12 +1940,19 @@ QVariantMap Document::rewindStep(int actions) {
     const QJsonObject last = after.action.toObject();
     QVariantMap out{{QStringLiteral("before"), before}, {QStringLiteral("after"), then},
                     {QStringLiteral("type"), last.value(QStringLiteral("type")).toString()}};
+    // A construction plane: its spec, worked out by the Timeline (Document::planeFrame) with the design as it was
+    // just before it, so it grows from what it was made from.
+    if (last.value(QStringLiteral("type")).toString() == QLatin1String("construction_plane")) {
+        out.insert(QStringLiteral("spec"), last.value(QStringLiteral("spec")).toObject().toVariantMap());
+        return out;
+    }
     if (last.value(QStringLiteral("type")).toString() != QLatin1String("extrude"))
         return out;
     // The extrude's plane, read the way it was made: the design is as it was just before it.
     ExtrudeJob job;
     QString why;
-    if (!readExtrude(last.value(QStringLiteral("spec")).toObject().toVariantMap(), job, why) || job.places.empty())
+    // GB-098: a revolve has no straight slab to move along; the window then shows the step without one.
+    if (!readExtrude(last.value(QStringLiteral("spec")).toObject().toVariantMap(), job, why) || job.places.empty() || job.revolve)
         return out;
     const omamake::Placement &place = job.places.front();
     const QVector3D origin(float(place.origin[0]), float(place.origin[1]), float(place.origin[2]));
@@ -1695,6 +2073,11 @@ int Document::rewindTo(int count, bool inSketch) {
         QJsonObject step;
         if (m_future.empty())
             m_staleAt = 0;
+        // Steps Ctrl+Z took back with the marker at the end came after every step going behind the marker
+        // now: they can't come back first going forward (that put them out of order), so they're let go,
+        // as making a step lets them go (GB-106).
+        if (m_future.empty() && int(m_actions.size()) > count && !m_redo.empty())
+            clearRedo();
         while (int(m_actions.size()) > count && undoInto(m_future, step)) {}
         // Forward: anything Ctrl+Z took back before the marker comes back first (the steps behind
         // the marker were kept on top of it), and nothing goes forward over a step made meanwhile.
@@ -1729,8 +2112,19 @@ void Document::releaseBody(omamake::BodyId body) {
 }
 
 void Document::clearRedo() {
+    std::set<int> edits;                 // a kept Timeline edit's solids stay (GB-102)
+    for (const auto *list : {&m_editUndo, &m_editRedo})
+        for (const EditUndo &e : *list)
+            for (const Redo &r : e.future) {
+                for (const auto &[id, named] : r.bodies)
+                    edits.insert(id);
+                for (const omamake::BodyId b : r.parked)
+                    edits.insert(int(b));
+            }
     for (const Redo &r : m_redo)
         for (const omamake::BodyId b : r.parked) {
+            if (edits.count(int(b)))
+                continue;
             m_engine->release(b);
             m_meshCache.erase(int(b));
         }
@@ -2043,19 +2437,92 @@ bool Document::sketchAt(int sketch, int count, SketchGeometry &out) const {
 
 // ---- The background rebuild of an opened file's design steps (modelBuiltTo) ----
 
+struct Document::BuildStep { QJsonObject action; int count; std::map<int, Named> sketches; std::string solid; QByteArray step; };
+
 struct Document::Arrived {
     std::map<int, Built> states;            // the rebuild's own solid ids
     std::map<int, Named> finalBodies;       // its bodies after the last step: the file's own bodies here
     struct Solid { std::string bytes; omamake::Mesh mesh; };
     std::map<int, Solid> solids;            // every other solid a state uses
+    std::map<int, Solid> finalSolids;       // the last state's, when bodies are awaited (m_awaiting): sent too
+    std::map<int, int> recordRename;        // an awaited body's record id (-was) -> its id here
     std::vector<int> order;                 // to load here, oldest state first
     std::size_t next = 0;
     std::map<int, int> toHere;              // its solid id -> this Document's
     bool matched = false;
     QString why;                            // set: it stopped (states only before `stoppedAt`)
+    // A Thread, Chamfer or Fillet step's faces, kept by where they are (faceWhere) where the file had only their
+    // numbers and this engine numbered them: the step's place in the history, its time, its spec so. Put in the
+    // history here, so the next Save carries them and the other engine can find the faces (2026-11-26).
+    struct Placed { int index; QString at; QJsonObject spec; };
+    std::vector<Placed> placed;
 };
 
 // A chamfer's spec with every body it names (edges, faces, features' edges) passed through `id`.
+// A step's record with its body ids renumbered by `id` (every place a record names a body).
+void Document::renumberRecord(QJsonObject &a, const std::function<int(int)> &id) {
+    const QString kind = a.value(QStringLiteral("type")).toString();
+    const auto ids = [&id](const QJsonArray &list) { QJsonArray out; for (const QJsonValue &v : list) out.append(id(v.toInt())); return out; };
+    if (kind == QLatin1String("extrude") || edgeStep(kind) || kind == QLatin1String("cube")
+        || kind == QLatin1String("import_step") || kind == QLatin1String("import_mesh")) {
+        if (a.contains(QStringLiteral("body")))
+            a.insert(QStringLiteral("body"), id(a.value(QStringLiteral("body")).toInt()));
+        a.insert(QStringLiteral("created"), ids(a.value(QStringLiteral("created")).toArray()));
+        QJsonArray swaps;
+        for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray())
+            swaps.append(ids(v.toArray()));
+        a.insert(QStringLiteral("swaps"), swaps);
+        if (a.contains(QStringLiteral("absorbed"))) {   // joinAll: the bodies joined into another
+            QJsonArray absorbed;
+            for (const QJsonValue &v : a.value(QStringLiteral("absorbed")).toArray()) {
+                QJsonObject o = v.toObject();
+                o.insert(QStringLiteral("id"), id(o.value(QStringLiteral("id")).toInt()));
+                o.insert(QStringLiteral("into"), id(o.value(QStringLiteral("into")).toInt()));
+                absorbed.append(o);
+            }
+            a.insert(QStringLiteral("absorbed"), absorbed);
+        }
+        if (a.contains(QStringLiteral("frozen"))) {     // GB-102: a kept shape's ids too
+            QJsonArray frozen;
+            for (const QJsonValue &v : a.value(QStringLiteral("frozen")).toArray()) {
+                QJsonObject o = v.toObject();
+                o.insert(QStringLiteral("id"), id(o.value(QStringLiteral("id")).toInt()));
+                if (o.value(QStringLiteral("was")).toInt())
+                    o.insert(QStringLiteral("was"), id(o.value(QStringLiteral("was")).toInt()));
+                frozen.append(o);
+            }
+            a.insert(QStringLiteral("frozen"), frozen);
+        }
+        if (kind == QLatin1String("extrude")) {
+            QJsonObject spec = a.value(QStringLiteral("spec")).toObject();
+            spec.insert(QStringLiteral("skip1"), ids(spec.value(QStringLiteral("skip1")).toArray()));
+            spec.insert(QStringLiteral("skip2"), ids(spec.value(QStringLiteral("skip2")).toArray()));
+            a.insert(QStringLiteral("spec"), spec);
+        } else if (edgeStep(kind)) {
+            a.insert(QStringLiteral("spec"), chamferBodies(a.value(QStringLiteral("spec")).toObject(), id));
+        }
+    } else if ((kind == QLatin1String("visibility") || kind == QLatin1String("move") || kind == QLatin1String("rename")
+                || kind == QLatin1String("remove"))
+               && a.value(QStringLiteral("key")).toString().startsWith(QLatin1Char('b'))) {
+        a.insert(QStringLiteral("key"), QStringLiteral("b%1").arg(id(a.value(QStringLiteral("key")).toString().mid(1).toInt())));
+    }
+    if (kind == QLatin1String("remove")) {          // GB-106: the bodies it took out, on this window's ids
+        QJsonArray items;
+        for (const QJsonValue &v : a.value(QStringLiteral("items")).toArray()) {
+            QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("k")).toString() == QLatin1String("b"))
+                o.insert(QStringLiteral("id"), id(o.value(QStringLiteral("id")).toInt()));
+            items.append(o);
+        }
+        a.insert(QStringLiteral("items"), items);
+    }
+    // GB-102: the parts a step was made from, held by their bodies (Timeline edit), on this window's.
+    if (a.value(QStringLiteral("spec")).isObject())
+        a.insert(QStringLiteral("spec"), heldBodies(a.value(QStringLiteral("spec")).toObject(), id));
+    if (a.value(QStringLiteral("follow")).isObject())
+        a.insert(QStringLiteral("follow"), heldBodies(a.value(QStringLiteral("follow")).toObject(), id));
+}
+
 QJsonObject Document::chamferBodies(const QJsonObject &spec, const std::function<int(int)> &id) {
     const auto refs = [&id](const QJsonArray &list) {
         QJsonArray out;
@@ -2091,7 +2558,14 @@ bool Document::changesBodies(const QJsonObject &a) {
     const QString type = a.value(QStringLiteral("type")).toString();
     return type == QLatin1String("extrude") || edgeStep(type) || type == QLatin1String("import_step") || type == QLatin1String("import_mesh")
         || type == QLatin1String("fit_surfaces") || type == QLatin1String("cube")
-        || (type == QLatin1String("visibility") && a.value(QStringLiteral("key")).toString().startsWith(QLatin1Char('b')));
+        || ((type == QLatin1String("visibility") || type == QLatin1String("move") || type == QLatin1String("rename"))
+            && a.value(QStringLiteral("key")).toString().startsWith(QLatin1Char('b')))
+        || (type == QLatin1String("remove") && [&] {
+               const QJsonArray items = a.value(QStringLiteral("items")).toArray();     // one array (begin and end of the same one)
+               return std::any_of(items.begin(), items.end(), [](const QJsonValue &v) {
+                   const QString k = v.toObject().value(QStringLiteral("k")).toString();
+                   return k == QLatin1String("b") || k == QLatin1String("c"); });
+           }());
 }
 
 void Document::cancelBuild() {
@@ -2115,22 +2589,17 @@ void Document::cancelBuild() {
     m_loaded = 0;
 }
 
-void Document::startBuild() {
-    m_buildStarted = true;
-    const auto stop = [this](const QString &why) {
-        m_buildWhy = why;
-        m_buildDone = true;
-        qInfo().noquote() << "timeline: the opened file's design steps can't be built again:" << why;
-        emit buildChanged();
-    };
+// The steps of the design up to `upTo` as a rebuild takes them (the open-time rebuild, startBuild; Lite's STEP
+// export, which makes the design again in the Heavy engine): each step's record; a new sketch's plane; for an extrude,
+// every sketch as it was then (from the walk); an import's solid. False (and why) when one can't be made again.
+bool Document::buildPlan(int upTo, std::vector<BuildStep> &plan, QString &why) {
+    const auto fail = [&why](const QString &w) { why = w; return false; };
     // What the thread needs, taken here: each step's record; a new sketch's plane; for an extrude, every sketch as
     // it was then (from the walk).
-    struct Step { QJsonObject action; int count; std::map<int, Named> sketches; std::string solid; QByteArray step; };
-    std::vector<Step> plan;
     std::set<int> made;
-    const int n = std::min(m_loaded, int(m_actions.size()));
+    const int n = std::min(upTo, int(m_actions.size()));
     for (int i = 0; i < n; ++i) {
-        Step s{m_actions[i].toObject(), i + 1, {}, {}, {}};
+        BuildStep s{m_actions[i].toObject(), i + 1, {}, {}, {}};
         const QString type = s.action.value(QStringLiteral("type")).toString();
         if (type == QLatin1String("import_step") || type == QLatin1String("import_mesh") || type == QLatin1String("fit_surfaces")) {
             // The imported solid: its own (kept with the step), the body itself when nothing has changed it
@@ -2143,25 +2612,27 @@ void Document::startBuild() {
             const int body = s.action.value(QStringLiteral("body")).toInt();
             const auto own = m_importSolids.find(s.action.value(QStringLiteral("at")).toString());
             if (own != m_importSolids.end())
-                s.solid = qUncompress(own->second).toStdString();
+                s.solid = omamake::unpackBytes(own->second).toStdString();
             else if (m_bodies.count(body))
                 s.solid = m_engine->saveBody(omamake::BodyId(body));
             else if (last && !m_bodyFile.isEmpty())
-                s.solid = qUncompress(m_bodyFile).toStdString();
+                s.solid = omamake::unpackBytes(m_bodyFile).toStdString();
             else if (last && !m_stepFile.isEmpty() && type != QLatin1String("fit_surfaces"))
-                s.step = qUncompress(m_stepFile);
+                s.step = omamake::unpackBytes(m_stepFile);
             if (s.solid.empty() && s.step.isEmpty())
-                return stop(QStringLiteral("step %1 (%2): the imported body isn't in the file as it was imported")
+                return fail(QStringLiteral("step %1 (%2): the imported body isn't in the file as it was imported")
                                 .arg(i + 1).arg(s.action.value(QStringLiteral("summary")).toString()));
         } else if (type == QLatin1String("sketch")) {
             const int id = s.action.value(QStringLiteral("id")).toInt();
             const auto found = m_sketches.find(id);
             if (found == m_sketches.end())
-                return stop(QStringLiteral("sketch %1 isn't in the file").arg(id));
+                return fail(QStringLiteral("sketch %1 isn't in the file").arg(id));
             Named named = found->second;
             named.geometry = {};
             s.sketches[id] = named;
             made.insert(id);
+        } else if (type == QLatin1String("extrude") && s.action.contains(QStringLiteral("frozen"))) {
+            // GB-102: kept as it was (its solids are in the record)
         } else if (type == QLatin1String("extrude")) {
             for (const int id : made) {
                 Named named = m_sketches.at(id);
@@ -2172,22 +2643,422 @@ void Document::startBuild() {
             for (const QVariant &v : s.action.value(QStringLiteral("spec")).toObject().toVariantMap().value(QStringLiteral("areas")).toList()) {
                 const QVariantMap area = v.toMap();
                 if (area.value(QStringLiteral("kind")).toString() != QLatin1String("face") && !s.sketches.count(area.value(QStringLiteral("sketch")).toInt()))
-                    return stop(QStringLiteral("the sketch of step %1 isn't known as it was then").arg(i + 1));
+                    return fail(QStringLiteral("the sketch of step %1 isn't known as it was then").arg(i + 1));
             }
         } else if (!changesBodies(s.action) && type != QLatin1String("component") && type != QLatin1String("activate")
-                   && type != QLatin1String("visibility")) {
+                   && type != QLatin1String("visibility") && type != QLatin1String("move")
+                   && type != QLatin1String("rename") && type != QLatin1String("remove")) {
             continue;                    // sketch steps: the sketches come with each extrude
         }
         plan.push_back(std::move(s));
     }
+    return true;
+}
+
+// The plan's steps made again, oldest first, in `r` (a Document of its own engine, on a worker): `toR` follows the
+// design's body ids to r's; `snap` is told after each step that changes bodies, `tell` how far it has got (at most
+// every 120 ms). A step that can't be made stops it, `out.why` saying which and why. False: given up (`gone`).
+bool Document::runPlan(Document &r, const std::vector<BuildStep> &plan, bool lite, const QString &numberedBy, Arrived &arrived,
+                       std::map<int, int> &toR, const std::function<bool()> &gone, const std::function<void(int)> &tell,
+                       const std::function<void(int, const QString &)> &snap) {
+    Arrived *out = &arrived;
+    QElapsedTimer told;
+    told.start();
+    for (const BuildStep &s : plan) {
+        if (gone())
+            return false;
+        if (told.elapsed() > 120) {
+            told.restart();
+            tell(s.count - 1);
+        }
+        if (!out->why.isEmpty())
+            break;
+        const QJsonObject &a = s.action;
+        const QString type = a.value(QStringLiteral("type")).toString();
+        const QString at = a.value(QStringLiteral("at")).toString();
+        if (gone())
+            return false;
+        const auto fail = [&](const QString &why) {
+            out->why = QStringLiteral("%1 (%2)").arg(why, a.value(QStringLiteral("summary")).toString());
+        };
+        if (type == QLatin1String("sketch")) {
+            const int id = a.value(QStringLiteral("id")).toInt();
+            const int was = r.m_active;
+            r.m_active = a.value(QStringLiteral("component")).toInt();
+            r.m_nextSketch = id;
+            r.component(r.m_active)->nextSketch = 0;   // set from the name below
+            const QString name = a.value(QStringLiteral("name")).toString();
+            bool okNumber = false;
+            const int number = name.mid(6).toInt(&okNumber);
+            r.component(r.m_active)->nextSketch = okNumber ? number : 1;
+            r.addSketch(s.sketches.at(id).plane);
+            r.m_openSketch = 0;
+            r.m_active = was;
+        } else if (type == QLatin1String("component")) {
+            r.m_nextComponent = a.value(QStringLiteral("id")).toInt();
+            r.m_active = a.value(QStringLiteral("previous_active")).toInt(a.value(QStringLiteral("parent")).toInt());
+            r.newComponent(a.value(QStringLiteral("parent")).toInt(), a.value(QStringLiteral("made_active")).toBool(true));
+        } else if (type == QLatin1String("activate")) {
+            r.m_active = a.value(QStringLiteral("to")).toInt();
+        } else if (type == QLatin1String("rename")) {      // GB-106: bodies and components carry their names
+            const QString key = a.value(QStringLiteral("key")).toString();
+            const QString to = a.value(QStringLiteral("to")).toString();
+            if (key.startsWith(QLatin1Char('b'))) {
+                const auto found = toR.find(key.mid(1).toInt());
+                if (found == toR.end() || !r.m_bodies.count(found->second)) {
+                    fail(QStringLiteral("a body renamed that can't be followed"));
+                    continue;
+                }
+                r.m_bodies.at(found->second).name = to;
+            } else if (key.startsWith(QLatin1Char('c')) && r.component(key.mid(1).toInt())->id == key.mid(1).toInt()) {
+                r.component(key.mid(1).toInt())->name = to;
+            }
+        } else if (type == QLatin1String("remove")) {      // GB-106: what it took out
+            bool lost = false;
+            for (const QJsonValue &v : a.value(QStringLiteral("items")).toArray()) {
+                const QJsonObject o = v.toObject();
+                const QString k = o.value(QStringLiteral("k")).toString();
+                const int id = o.value(QStringLiteral("id")).toInt();
+                if (k == QLatin1String("b")) {
+                    const auto found = toR.find(id);
+                    if (found == toR.end() || !r.m_bodies.count(found->second)) {
+                        lost = true;
+                        continue;
+                    }
+                    for (Component &c : r.m_components)
+                        c.bodies.erase(std::remove(c.bodies.begin(), c.bodies.end(), found->second), c.bodies.end());
+                    r.m_bodies.erase(found->second);
+                    toR.erase(found);
+                } else if (k == QLatin1String("c") && id && r.component(id)->id == id) {
+                    r.removeComponent(id);
+                } else if (k == QLatin1String("s")) {
+                    if (r.m_sketches.count(id))
+                        r.removeSketch(id);
+                } else if (k == QLatin1String("p")) {
+                    r.m_planes.erase(id);
+                }
+            }
+            if (lost) {
+                fail(QStringLiteral("a body removed that can't be followed"));
+                continue;
+            }
+        } else if (type == QLatin1String("move")) {
+            QString key = a.value(QStringLiteral("key")).toString();
+            if (key.startsWith(QLatin1Char('b'))) {
+                const auto found = toR.find(key.mid(1).toInt());
+                if (found == toR.end()) {
+                    fail(QStringLiteral("a body moved that can't be followed"));
+                    continue;
+                }
+                key = QStringLiteral("b%1").arg(found->second);
+            }
+            // A sketch or construction plane isn't in the rebuild unless an extrude used it: only bodies
+            // and components have to be where the file has them.
+            if (!r.placeInto(key, a.value(QStringLiteral("to")).toInt()) && (key.startsWith(QLatin1Char('b')) || key.startsWith(QLatin1Char('c')))) {
+                fail(QStringLiteral("something moved that isn't there"));
+                continue;
+            }
+        } else if (type == QLatin1String("visibility")) {
+            QString key = a.value(QStringLiteral("key")).toString();
+            if (key.startsWith(QLatin1Char('b'))) {
+                const auto found = toR.find(key.mid(1).toInt());
+                if (found == toR.end()) {
+                    fail(QStringLiteral("a body shown or hidden that can't be followed"));
+                    continue;
+                }
+                key = QStringLiteral("b%1").arg(found->second);
+            }
+            if (a.value(QStringLiteral("shown")).toBool())
+                r.m_hidden.erase(key);
+            else
+                r.m_hidden.insert(key);
+        } else if (type == QLatin1String("cube")) {
+            r.addCube(a.value(QStringLiteral("size_mm")).toDouble());
+            toR[a.value(QStringLiteral("body")).toInt()] = int(r.m_body);
+        } else if (type == QLatin1String("import_step") || type == QLatin1String("import_mesh")) {
+            omamake::BodyId body = 0;
+            std::string why;
+            if (!s.solid.empty()) {
+                body = r.m_engine->loadBody(s.solid);
+            } else {
+                const QString temp = QDir::temp().filePath(QStringLiteral("omamake-rebuild-%1.step").arg(QCoreApplication::applicationPid()));
+                QFile file(temp);
+                if (file.open(QIODevice::WriteOnly) && file.write(s.step) > 0) {
+                    file.close();
+                    body = r.m_engine->importStep(temp.toStdString(), why, [](const char *) {});
+                }
+                QFile::remove(temp);
+            }
+            if (!body) {
+                fail(QStringLiteral("the imported body couldn't be read back ") + QString::fromStdString(why));
+                continue;
+            }
+            r.placeImport(body, a.value(QStringLiteral("name")).toString());
+            toR[a.value(QStringLiteral("body")).toInt()] = int(body);
+        } else if (type == QLatin1String("fit_surfaces")) {
+            // The body it was run on (the newest, as then) takes the fitted solid as it was made.
+            const omamake::BodyId from = r.m_body;
+            const omamake::BodyId body = from ? r.m_engine->loadBody(s.solid) : 0;
+            if (!body) {
+                fail(QStringLiteral("the fitted body couldn't be read back"));
+                continue;
+            }
+            for (auto &[was, now] : toR)
+                if (now == int(from))
+                    now = int(body);
+            r.swapBody(int(from), body);
+        } else if (a.contains(QStringLiteral("frozen"))) {
+            // GB-102: a step a Timeline edit couldn't make again keeps its old shape, carried in the record.
+            for (const QJsonValue &v : a.value(QStringLiteral("frozen")).toArray()) {
+                const QJsonObject o = v.toObject();
+                const omamake::BodyId body = r.m_engine->loadBody(omamake::unpackBytes(QByteArray::fromBase64(o.value(QStringLiteral("solid")).toString().toLatin1())).toStdString());
+                if (!body) {
+                    fail(QStringLiteral("a kept shape couldn't be read back"));
+                    break;
+                }
+                const auto from = toR.find(o.value(QStringLiteral("was")).toInt());
+                if (o.value(QStringLiteral("was")).toInt() && from != toR.end() && r.m_bodies.count(from->second))
+                    r.swapBody(from->second, body);
+                else
+                    r.addBody(body, o.value(QStringLiteral("component")).toInt(), o.value(QStringLiteral("name")).toString());
+                toR[o.value(QStringLiteral("id")).toInt()] = int(body);
+            }
+        } else if (edgeStep(type)) {
+            bool lost = false;
+            const QJsonObject spec = chamferBodies(a.value(QStringLiteral("spec")).toObject(), [&](int was) {
+                const auto found = toR.find(was);
+                lost = lost || found == toR.end();
+                return found == toR.end() ? 0 : found->second;
+            });
+            if (lost) {
+                fail(type == QLatin1String("fillet") ? QStringLiteral("a filleted body that can't be followed") : QStringLiteral("a chamfered body that can't be followed"));
+                continue;
+            }
+            // Its faces by where they are (the other engine numbers them otherwise); kept from the faces
+            // themselves when only numbers were, and this engine numbered them.
+            const bool sameEngine = numberedBy.isEmpty() || (numberedBy == QLatin1String("Lite")) == lite;
+            QJsonObject kept = a.value(QStringLiteral("spec")).toObject(), placedSpec = spec;
+            bool unplaced = false, otherEngine = false, added = false;
+            {
+                QJsonArray keptSets = kept.value(QStringLiteral("sets")).toArray(), sets = placedSpec.value(QStringLiteral("sets")).toArray();
+                for (int k = 0; k < sets.size() && k < keptSets.size(); ++k) {
+                    QJsonObject set = sets[k].toObject(), keptSet = keptSets[k].toObject();
+                    QJsonArray faces = set.value(QStringLiteral("faces")).toArray(), keptFaces = keptSet.value(QStringLiteral("faces")).toArray();
+                    for (int j = 0; j < faces.size() && j < keptFaces.size(); ++j) {
+                        QJsonObject ref = faces[j].toObject();
+                        const int body = ref.value(QStringLiteral("body")).toInt(), face = ref.value(QStringLiteral("face")).toInt(-1);
+                        const QJsonObject where = ref.value(QStringLiteral("where")).toObject();
+                        if (!where.isEmpty()) {
+                            const int g = r.faceByWhere(body, face, where.toVariantMap());
+                            if (g < 0)
+                                unplaced = true;
+                            else
+                                ref.insert(QStringLiteral("face"), g);
+                            if (std::getenv("OMAMAKE_THREAD_STAGES") && g >= 0) {   // test only: how alike
+                                const QJsonObject here = r.faceWhere(body, g);
+                                const QJsonArray c0 = where.value(QStringLiteral("c")).toArray(), c1 = here.value(QStringLiteral("c")).toArray();
+                                const double gap = std::hypot(c0[0].toDouble() - c1[0].toDouble(), c0[1].toDouble() - c1[1].toDouble(), c0[2].toDouble() - c1[2].toDouble());
+                                std::fprintf(stderr, "timeline: face %d found as %d: middles %.6f mm apart, area x%.5f\n", face, g, gap,
+                                             here.value(QStringLiteral("area")).toDouble() / where.value(QStringLiteral("area")).toDouble());
+                            }
+                        } else if (!sameEngine) {
+                            otherEngine = true;
+                        } else if (const QJsonObject w = r.faceWhere(body, face); !w.isEmpty()) {
+                            QJsonObject keptRef = keptFaces[j].toObject();
+                            keptRef.insert(QStringLiteral("where"), w);
+                            keptFaces[j] = keptRef;
+                            added = true;
+                        }
+                        faces[j] = ref;
+                    }
+                    set.insert(QStringLiteral("faces"), faces);
+                    keptSet.insert(QStringLiteral("faces"), keptFaces);
+                    sets[k] = set;
+                    keptSets[k] = keptSet;
+                }
+                placedSpec.insert(QStringLiteral("sets"), sets);
+                kept.insert(QStringLiteral("sets"), keptSets);
+            }
+            if (otherEngine) {
+                fail(QStringLiteral("it was made with the %1 engine before steps kept where their faces are, so this engine can't tell which "
+                                    "faces it works on. Open and save the file once with the %1 engine, then this one can make it").arg(numberedBy));
+                continue;
+            }
+            if (unplaced) {
+                fail(QStringLiteral("a face it works on can't be found on the model now"));
+                continue;
+            }
+            const QVariantMap done = r.chamfer(placedSpec.toVariantMap());
+            if (!done.value(QStringLiteral("ok")).toBool()) {
+                fail((type == QLatin1String("fillet") ? QStringLiteral("a fillet couldn't be made again: ") : QStringLiteral("a chamfer couldn't be made again: ")) + done.value(QStringLiteral("why")).toString());
+                continue;
+            }
+            if (added)                       // only once its numbers made it: then they were this engine's own
+                out->placed.push_back({s.count - 1, at, kept});
+            const auto &swaps = r.m_extrudeKeep.at(r.m_extrudeToken - 1);
+            for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray()) {
+                const QJsonArray pair = v.toArray();
+                const auto from = toR.find(pair[0].toInt());
+                if (from == toR.end())
+                    continue;
+                for (const auto &[old, now] : swaps)
+                    if (old == from->second)
+                        toR[pair[1].toInt()] = now;
+            }
+        } else if (type == QLatin1String("extrude")) {
+            for (const auto &[id, named] : s.sketches) {
+                const auto found = r.m_sketches.find(id);
+                if (found != r.m_sketches.end())
+                    found->second.geometry = named.geometry;
+            }
+            r.m_profiles.clear();
+            QVariantMap spec = a.value(QStringLiteral("spec")).toObject().toVariantMap();
+            bool lost = false;
+            for (const char *key : {"skip1", "skip2"}) {
+                QVariantList ids;
+                for (const QVariant &v : spec.value(QLatin1String(key)).toList()) {
+                    const auto found = toR.find(v.toInt());
+                    lost = lost || found == toR.end();
+                    ids << (found == toR.end() ? 0 : found->second);
+                }
+                spec.insert(QLatin1String(key), ids);
+            }
+            if (lost) {
+                fail(QStringLiteral("a body left out of an extrude that can't be followed"));
+                continue;
+            }
+            const QVariantMap done = r.extrude(spec);
+            if (!done.value(QStringLiteral("ok")).toBool()) {
+                fail(QStringLiteral("an extrude couldn't be made again: ") + done.value(QStringLiteral("why")).toString());
+                continue;
+            }
+            const QVariantList made = done.value(QStringLiteral("created")).toList();
+            const QJsonArray was = a.value(QStringLiteral("created")).toArray();
+            if (made.size() != was.size()) {
+                fail(QStringLiteral("an extrude made a different number of bodies"));
+                continue;
+            }
+            for (int k = 0; k < was.size(); ++k)
+                toR[was[k].toInt()] = made[k].toInt();
+            const auto &swaps = r.m_extrudeKeep.at(r.m_extrudeToken - 1);
+            for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray()) {
+                const QJsonArray pair = v.toArray();
+                const auto from = toR.find(pair[0].toInt());
+                if (from == toR.end())
+                    continue;
+                for (const auto &[old, now] : swaps)
+                    if (old == from->second)
+                        toR[pair[1].toInt()] = now;
+            }
+        }
+        if (out->why.isEmpty() && changesBodies(a))
+            snap(s.count, at);
+    }
+    return true;
+}
+
+// Lite's STEP export (owner, 2026-11-26: Lite's exports through the Heavy engine): every step of the design as the
+// rebuild takes it, made here on the window's thread; null (and why) when one can't be.
+std::shared_ptr<const void> Document::planDesign(QString &why) {
+    auto plan = std::make_shared<std::vector<BuildStep>>();
+    if (!buildPlan(int(m_actions.size()), *plan, why))
+        return nullptr;
+    return plan;
+}
+
+// On the export's worker: the bodies asked for, in the Heavy engine, joined and handed to `write`. A body carrying
+// its exact solid (`exact` not empty: opened from a Heavy file, or imported from STEP) is that solid; one Lite made
+// itself is the same body made again from the design's steps (`plan`), as Heavy makes a Lite file's bodies when it
+// opens one. Returns why not; empty also when `stopped` (the caller says why).
+QString Document::heavyExport(const std::shared_ptr<const void> &plan, const QString &numberedBy,
+                              const std::vector<ExportBody> &bodies, const std::function<bool()> &stopped,
+                              const std::function<void(const QString &)> &stage,
+                              const std::function<QString(omamake::GeometryEngine &, omamake::BodyId)> &write) {
+    Document r(omamake::makeHeavyEngine(), nullptr, true);
+    std::map<int, int> toR;
+    if (plan) {
+        const auto &steps = *static_cast<const std::vector<BuildStep> *>(plan.get());
+        const omamake::NoTimeLimitScope madeBefore;   // every step here was made once (as the open-time rebuild)
+        const int total = steps.empty() ? 0 : steps.back().count;
+        stage(QStringLiteral("Making the design with exact surfaces"));
+        Arrived out;
+        const bool done = runPlan(r, steps, false, numberedBy, out, toR, stopped,
+                                  [&](int count) { stage(QStringLiteral("Making step %1 of %2 with exact surfaces").arg(count).arg(total)); },
+                                  [](int, const QString &) {});
+        if (!done)
+            return QString();
+        if (!out.why.isEmpty())
+            return QStringLiteral("The design couldn't be made with exact surfaces for the STEP file: %1").arg(out.why);
+        qInfo().noquote() << "export: the design made again in the Heavy engine," << steps.size() << "steps";
+    }
+    // A body made again: by its name and component, as Heavy places a Lite file's bodies when it opens one
+    // (placeAwaiting; rename steps are made again too, so the names agree). Two alike: the one the steps followed
+    // its id to (toR), else the first not taken. 0: none.
+    std::set<int> taken;
+    const auto sameBody = [&](const ExportBody &b) {
+        std::vector<int> alike;
+        for (const auto &[id, named] : r.m_bodies)
+            if (named.name == b.name && named.component == b.component && !taken.count(id))
+                alike.push_back(id);
+        int pick = alike.empty() ? 0 : alike.front();
+        if (const auto followed = toR.find(b.id); alike.size() > 1 && followed != toR.end()
+                && std::find(alike.begin(), alike.end(), followed->second) != alike.end())
+            pick = followed->second;
+        if (pick)
+            taken.insert(pick);
+        return pick;
+    };
+    omamake::BodyId all = 0;
+    const int count = int(bodies.size());
+    for (int i = 0; i < count; ++i) {
+        if (stopped())
+            return QString();
+        stage(count == 1 ? QStringLiteral("Reading the body") : QStringLiteral("Reading body %1 of %2").arg(i + 1).arg(count));
+        const ExportBody &b = bodies[std::size_t(i)];
+        omamake::BodyId one = 0;
+        if (!b.exact.empty())
+            one = r.m_engine->loadBody(b.exact);
+        else
+            one = omamake::BodyId(sameBody(b));
+        if (!one)
+            return QStringLiteral("Body %1 of %2 couldn't be made with exact surfaces for the file.").arg(i + 1).arg(count);
+        if (!all) {
+            all = one;
+            continue;
+        }
+        stage(QStringLiteral("Joining body %1 of %2").arg(i + 1).arg(count));
+        const omamake::BodyId joined = r.m_engine->combine(all, one, omamake::Combine::Join);
+        if (stopped())
+            return QString();
+        if (!joined)
+            return QStringLiteral("Couldn't join the bodies for the file (body %1 of %2).").arg(i + 1).arg(count);
+        all = joined;
+    }
+    return write(*r.m_engine, all);
+}
+
+void Document::startBuild() {
+    m_buildStarted = true;
+    const auto stop = [this](const QString &why) {
+        m_buildWhy = why;
+        m_buildDone = true;
+        qInfo().noquote() << "timeline: the opened file's design steps can't be built again:" << why;
+        emit buildChanged();
+    };
+    std::vector<BuildStep> plan;
+    if (QString why; !buildPlan(m_loaded, plan, why))
+        return stop(why);
     const bool lite = m_engine->name().rfind("Lite", 0) == 0;
+    const bool translating = !m_awaiting.empty();
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_buildCancel = cancel;
     const int gen = m_buildGen;
     QPointer<Document> self(this);
     qInfo().noquote() << "timeline: building the opened file's" << plan.size() << "design steps again in the background";
-    QThread *worker = QThread::create([self, gen, cancel, lite, plan = std::move(plan)] {
+    const QString numberedBy = m_numberedBy;
+    QThread *worker = QThread::create([self, gen, cancel, lite, translating, numberedBy, plan = std::move(plan)] {
         const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
+        const omamake::NoTimeLimitScope madeBefore;   // every step here was made once: no time limit (stop.h)
         QElapsedTimer clock;
         clock.start();
         auto out = std::make_shared<Arrived>();
@@ -2204,12 +3075,13 @@ void Document::startBuild() {
             b.nextBody = r.m_nextBody;
             b.nextComponent = r.m_nextComponent;
             b.body = r.m_body;
+            for (const auto &[was, now] : toR)
+                if (r.m_bodies.count(now))
+                    b.records[was] = now;
             out->states[count] = std::move(b);
         };
         snap(0, {});
         // How far it has got, told to the Timeline's progress fill (GB-062) at most every 120 ms.
-        QElapsedTimer told;
-        told.start();
         const auto tell = [&self, gen](int count) {
             if (self.isNull())
                 return;
@@ -2217,173 +3089,25 @@ void Document::startBuild() {
                 if (self.isNull() || self->m_buildGen != gen || self->m_buildDone)
                     return;
                 self->m_buildingTo = std::max(self->m_buildingTo, count);
+                if (self->m_fileJob && self->m_fileJob->kind == QLatin1String("open")) {
+                    self->m_fileJob->stage = QStringLiteral("Making step %1 of %2 again").arg(count).arg(self->m_loaded);
+                    emit self->fileJobStageChanged();
+                }
                 emit self->buildChanged();
             }, Qt::QueuedConnection);
         };
-        for (const Step &s : plan) {
-            if (*cancel)
-                return;
-            if (told.elapsed() > 120) {
-                told.restart();
-                tell(s.count - 1);
-            }
-            if (!out->why.isEmpty())
-                break;
-            const QJsonObject &a = s.action;
-            const QString type = a.value(QStringLiteral("type")).toString();
-            const QString at = a.value(QStringLiteral("at")).toString();
-            if (self.isNull())
-                return;
-            const auto fail = [&](const QString &why) {
-                out->why = QStringLiteral("%1 (%2)").arg(why, a.value(QStringLiteral("summary")).toString());
-            };
-            if (type == QLatin1String("sketch")) {
-                const int id = a.value(QStringLiteral("id")).toInt();
-                const int was = r.m_active;
-                r.m_active = a.value(QStringLiteral("component")).toInt();
-                r.m_nextSketch = id;
-                r.component(r.m_active)->nextSketch = 0;   // set from the name below
-                const QString name = a.value(QStringLiteral("name")).toString();
-                bool okNumber = false;
-                const int number = name.mid(6).toInt(&okNumber);
-                r.component(r.m_active)->nextSketch = okNumber ? number : 1;
-                r.addSketch(s.sketches.at(id).plane);
-                r.m_openSketch = 0;
-                r.m_active = was;
-            } else if (type == QLatin1String("component")) {
-                r.m_nextComponent = a.value(QStringLiteral("id")).toInt();
-                r.m_active = a.value(QStringLiteral("parent")).toInt();
-                r.newComponent();
-            } else if (type == QLatin1String("activate")) {
-                r.m_active = a.value(QStringLiteral("to")).toInt();
-            } else if (type == QLatin1String("visibility")) {
-                QString key = a.value(QStringLiteral("key")).toString();
-                if (key.startsWith(QLatin1Char('b'))) {
-                    const auto found = toR.find(key.mid(1).toInt());
-                    if (found == toR.end()) {
-                        fail(QStringLiteral("a body shown or hidden that can't be followed"));
-                        continue;
-                    }
-                    key = QStringLiteral("b%1").arg(found->second);
-                }
-                if (a.value(QStringLiteral("shown")).toBool())
-                    r.m_hidden.erase(key);
-                else
-                    r.m_hidden.insert(key);
-            } else if (type == QLatin1String("cube")) {
-                r.addCube(a.value(QStringLiteral("size_mm")).toDouble());
-                toR[a.value(QStringLiteral("body")).toInt()] = int(r.m_body);
-            } else if (type == QLatin1String("import_step") || type == QLatin1String("import_mesh")) {
-                omamake::BodyId body = 0;
-                std::string why;
-                if (!s.solid.empty()) {
-                    body = r.m_engine->loadBody(s.solid);
-                } else {
-                    const QString temp = QDir::temp().filePath(QStringLiteral("omamake-rebuild-%1.step").arg(QCoreApplication::applicationPid()));
-                    QFile file(temp);
-                    if (file.open(QIODevice::WriteOnly) && file.write(s.step) > 0) {
-                        file.close();
-                        body = r.m_engine->importStep(temp.toStdString(), why, [](const char *) {});
-                    }
-                    QFile::remove(temp);
-                }
-                if (!body) {
-                    fail(QStringLiteral("the imported body couldn't be read back ") + QString::fromStdString(why));
-                    continue;
-                }
-                r.placeImport(body, a.value(QStringLiteral("name")).toString());
-                toR[a.value(QStringLiteral("body")).toInt()] = int(body);
-            } else if (type == QLatin1String("fit_surfaces")) {
-                // The body it was run on (the newest, as then) takes the fitted solid as it was made.
-                const omamake::BodyId from = r.m_body;
-                const omamake::BodyId body = from ? r.m_engine->loadBody(s.solid) : 0;
-                if (!body) {
-                    fail(QStringLiteral("the fitted body couldn't be read back"));
-                    continue;
-                }
-                for (auto &[was, now] : toR)
-                    if (now == int(from))
-                        now = int(body);
-                r.swapBody(int(from), body);
-            } else if (edgeStep(type)) {
-                bool lost = false;
-                const QJsonObject spec = chamferBodies(a.value(QStringLiteral("spec")).toObject(), [&](int was) {
-                    const auto found = toR.find(was);
-                    lost = lost || found == toR.end();
-                    return found == toR.end() ? 0 : found->second;
-                });
-                if (lost) {
-                    fail(type == QLatin1String("fillet") ? QStringLiteral("a filleted body that can't be followed") : QStringLiteral("a chamfered body that can't be followed"));
-                    continue;
-                }
-                const QVariantMap done = r.chamfer(spec.toVariantMap());
-                if (!done.value(QStringLiteral("ok")).toBool()) {
-                    fail((type == QLatin1String("fillet") ? QStringLiteral("a fillet couldn't be made again: ") : QStringLiteral("a chamfer couldn't be made again: ")) + done.value(QStringLiteral("why")).toString());
-                    continue;
-                }
-                const auto &swaps = r.m_extrudeKeep.at(r.m_extrudeToken - 1);
-                for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray()) {
-                    const QJsonArray pair = v.toArray();
-                    const auto from = toR.find(pair[0].toInt());
-                    if (from == toR.end())
-                        continue;
-                    for (const auto &[old, now] : swaps)
-                        if (old == from->second)
-                            toR[pair[1].toInt()] = now;
-                }
-            } else if (type == QLatin1String("extrude")) {
-                for (const auto &[id, named] : s.sketches) {
-                    const auto found = r.m_sketches.find(id);
-                    if (found != r.m_sketches.end())
-                        found->second.geometry = named.geometry;
-                }
-                r.m_profiles.clear();
-                QVariantMap spec = a.value(QStringLiteral("spec")).toObject().toVariantMap();
-                bool lost = false;
-                for (const char *key : {"skip1", "skip2"}) {
-                    QVariantList ids;
-                    for (const QVariant &v : spec.value(QLatin1String(key)).toList()) {
-                        const auto found = toR.find(v.toInt());
-                        lost = lost || found == toR.end();
-                        ids << (found == toR.end() ? 0 : found->second);
-                    }
-                    spec.insert(QLatin1String(key), ids);
-                }
-                if (lost) {
-                    fail(QStringLiteral("a body left out of an extrude that can't be followed"));
-                    continue;
-                }
-                const QVariantMap done = r.extrude(spec);
-                if (!done.value(QStringLiteral("ok")).toBool()) {
-                    fail(QStringLiteral("an extrude couldn't be made again: ") + done.value(QStringLiteral("why")).toString());
-                    continue;
-                }
-                const QVariantList made = done.value(QStringLiteral("created")).toList();
-                const QJsonArray was = a.value(QStringLiteral("created")).toArray();
-                if (made.size() != was.size()) {
-                    fail(QStringLiteral("an extrude made a different number of bodies"));
-                    continue;
-                }
-                for (int k = 0; k < was.size(); ++k)
-                    toR[was[k].toInt()] = made[k].toInt();
-                const auto &swaps = r.m_extrudeKeep.at(r.m_extrudeToken - 1);
-                for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray()) {
-                    const QJsonArray pair = v.toArray();
-                    const auto from = toR.find(pair[0].toInt());
-                    if (from == toR.end())
-                        continue;
-                    for (const auto &[old, now] : swaps)
-                        if (old == from->second)
-                            toR[pair[1].toInt()] = now;
-                }
-            }
-            if (out->why.isEmpty() && changesBodies(a))
-                snap(s.count, at);
-        }
+        if (!runPlan(r, plan, lite, numberedBy, *out, toR, [&] { return *cancel || self.isNull(); }, tell, snap))
+            return;
         if (!plan.empty())
             tell(plan.back().count);
+        if (std::getenv("OMAMAKE_THREAD_STAGES"))   // test only: what this engine made of the last step
+            for (const auto &[id, named] : r.m_bodies)
+                std::fprintf(stderr, "timeline: rebuilt body %d volume %.4f\n", id, r.volumeOf(id));
         // The solids the states use: the last state's bodies are the file's own; the others travel as bytes.
         out->finalBodies = r.m_bodies;
+        if (translating && out->why.isEmpty())
+            for (const auto &[id, named] : r.m_bodies)
+                out->finalSolids[id] = {r.m_engine->saveBody(omamake::BodyId(id)), r.bodyMesh(id)};
         if (!out->why.isEmpty())
             out->states.clear();
         std::set<int> seen;
@@ -2402,6 +3126,16 @@ void Document::startBuild() {
                 return;
             qInfo().noquote() << "timeline: built again in" << seconds << "s;" << out->states.size() << "states,"
                               << out->solids.size() << "earlier solids to load" << (out->why.isEmpty() ? QString() : QStringLiteral("; stopped: ") + out->why);
+            for (const Arrived::Placed &p : out->placed)   // the step still as it was (its time the same): its faces' places in
+                if (p.index < self->m_actions.size()) {
+                    QJsonObject a = self->m_actions[p.index].toObject();
+                    if (a.value(QStringLiteral("at")).toString() == p.at) {
+                        a.insert(QStringLiteral("spec"), p.spec);
+                        self->m_actions[p.index] = a;
+                    }
+                }
+            if (!out->placed.empty())
+                qInfo().noquote() << "timeline:" << out->placed.size() << "steps' faces kept by where they are too (either engine finds them)";
             self->m_arrived = out;
             self->m_buildTimer->start();
         }, Qt::QueuedConnection);
@@ -2434,19 +3168,28 @@ void Document::loadSome() {
         m_buildWhy = why;
         m_buildDone = true;
         qInfo().noquote() << "timeline: the opened file's design steps can't be built again:" << why;
+        if (!m_awaiting.empty())
+            endTranslation(why);
         emit buildChanged();
     };
     if (!a.why.isEmpty())
         return stop(a.why);
+    if (!a.matched && !m_awaiting.empty()) {
+        QString why;
+        if (!placeAwaiting(a, why))
+            return stop(why);
+    }
     if (!a.matched) {
         // The bodies it ended with are the file's own: matched by name and component, all of them.
         if (a.finalBodies.size() != m_bodies.size())
             return stop(QStringLiteral("it ended with %1 bodies, the file has %2").arg(a.finalBodies.size()).arg(m_bodies.size()));
+        std::set<int> taken;                 // GB-106: names can repeat (renamed): each body of the file once
         for (const auto &[id, named] : a.finalBodies) {
             int here = 0;
             for (const auto &[mine, n] : m_bodies)
-                if (n.name == named.name && n.component == named.component)
+                if (n.name == named.name && n.component == named.component && !taken.count(mine))
                     here = mine;
+            taken.insert(here);
             if (!here)
                 return stop(QStringLiteral("it made %1, which the file doesn't have").arg(named.name));
             a.toHere[id] = here;
@@ -2493,6 +3236,8 @@ void Document::loadSome() {
         mine.nextBody = b.nextBody;
         mine.nextComponent = b.nextComponent;
         mine.body = omamake::BodyId(map(int(b.body)));
+        for (const auto &[was, now] : b.records)
+            mine.records[a.recordRename.count(was) ? a.recordRename.at(was) : was] = map(now);
         const int count = first->first;
         m_built[count] = std::move(mine);
         a.states.erase(first);
@@ -2510,6 +3255,120 @@ void Document::loadSome() {
     }
     if (m_builtTo != was)
         emit buildChanged();
+}
+
+// A file the Lite engine saved, opened by the Heavy engine (m_awaiting): the window waits under the popup while the
+// background rebuild makes the bodies Lite made itself again, as exact solids (owner, 2026-11-26: translating "from
+// Lite into Heavy taking forever would equally suck", so it is the rebuild every opened file gets anyway, started at
+// once). No Stop: the design isn't whole until they are here.
+void Document::startTranslation(const QString &file, const QString &fromEngine) {
+    auto job = std::make_shared<FileJob>();
+    job->kind = QStringLiteral("open");
+    job->title = QStringLiteral("Opening ");
+    job->name = file;
+    job->target = m_filePath;
+    job->stage = QStringLiteral("Making %1 of its bodies exact from the design's steps").arg(m_awaiting.size());
+    job->count = int(m_awaiting.size());
+    job->started = std::chrono::steady_clock::now();
+    m_fileJob = job;
+    qInfo().noquote() << "open: translating" << file << "from the" << fromEngine << "engine:" << m_awaiting.size()
+                      << "bodies made again from the design's" << m_loaded << "steps";
+    if (m_buildDone) {      // nothing in the steps makes bodies: they can't come
+        endTranslation(QStringLiteral("its steps don't make those bodies"));
+        return;
+    }
+    emit fileJobChanged();
+}
+
+void Document::endTranslation(const QString &why) {
+    const auto job = m_fileJob;
+    const double seconds = job ? std::chrono::duration<double>(std::chrono::steady_clock::now() - job->started).count() : 0;
+    const int count = int(m_awaiting.size());
+    if (why.isEmpty()) {
+        m_awaiting.clear();
+        qInfo().noquote() << "open: translated in" << seconds << "s:" << (job ? job->count : 0) << "bodies made exact from the steps";
+    } else {
+        m_awaitingWhy = why;
+        qWarning().noquote() << "open: FAILED to translate" << (job ? job->name : QString()) << "after" << seconds << "s:" << why << "|"
+                             << count << "bodies Lite made aren't here; Save refuses so they aren't lost";
+    }
+    if (job && job->kind == QLatin1String("open")) {
+        m_fileJob.reset();
+        emit fileJobChanged();
+        emit fileJobFinished(QStringLiteral("open"), why, false, job->name, job->count, seconds);
+    }
+}
+
+// The rebuild's last bodies that the file's open bodies don't account for are the awaited ones (by name and
+// component); each is loaded here, put where it stood, and the steps' records follow it (-was -> its id here).
+bool Document::placeAwaiting(Arrived &a, QString &why) {
+    if (a.finalBodies.size() != m_bodies.size() + m_awaiting.size()) {
+        why = QStringLiteral("it ended with %1 bodies, the file has %2").arg(a.finalBodies.size()).arg(m_bodies.size() + m_awaiting.size());
+        return false;
+    }
+    std::set<int> taken;
+    std::vector<std::pair<int, std::size_t>> found;    // the rebuild's id -> m_awaiting's index
+    std::set<std::size_t> placed;
+    for (const auto &[id, named] : a.finalBodies) {
+        bool mine = false;
+        for (const auto &[here, n] : m_bodies)
+            if (n.name == named.name && n.component == named.component && !taken.count(here)) {
+                mine = true;
+                taken.insert(here);
+                break;
+            }
+        if (mine)
+            continue;
+        for (std::size_t k = 0; k < m_awaiting.size(); ++k)
+            if (!placed.count(k) && m_awaiting[k].name == named.name && m_awaiting[k].component == named.component) {
+                placed.insert(k);
+                found.emplace_back(id, k);
+                break;
+            }
+    }
+    if (found.size() != m_awaiting.size()) {
+        why = QStringLiteral("it made %1 of the %2 bodies Lite made").arg(found.size()).arg(m_awaiting.size());
+        return false;
+    }
+    // Put back where each stood in its component (position: among the bodies the file's open ones; the same place
+    // for two side by side, in the file's order), so the browser lists them as the file did.
+    std::sort(found.begin(), found.end(), [this](const auto &x, const auto &y) {
+        return std::make_pair(m_awaiting[x.second].position, x.second) < std::make_pair(m_awaiting[y.second].position, y.second);
+    });
+    std::map<int, int> rename, insertedIn;
+    for (const auto &[id, k] : found) {
+        const auto solid = a.finalSolids.find(id);
+        const omamake::BodyId here = solid == a.finalSolids.end() ? 0 : m_engine->loadBody(solid->second.bytes);
+        if (!here) {
+            why = QStringLiteral("%1, made again, couldn't be read back").arg(m_awaiting[k].name);
+            return false;
+        }
+        const Awaiting &w = m_awaiting[k];
+        m_bodies[int(here)] = {w.component, w.name, {}, {}, w.imported};
+        m_meshCache[int(here)] = std::move(solid->second.mesh);
+        rename[-w.was] = int(here);
+        a.recordRename[-w.was] = int(here);
+        if (w.hidden)
+            m_hidden.insert(QStringLiteral("b%1").arg(int(here)));
+        Component *c = component(w.component);
+        const std::size_t at = std::size_t(std::max(0, w.position) + insertedIn[c->id]++);
+        c->bodies.insert(c->bodies.begin() + std::min(at, c->bodies.size()), int(here));
+        qInfo().noquote() << "open:" << w.name << "made exact from the steps (file id" << w.was << ", here" << int(here) << ")";
+    }
+    QJsonArray actions;
+    for (const QJsonValue &v : m_actions) {
+        QJsonObject rec = v.toObject();
+        renumberRecord(rec, [&rename](int id) { return rename.count(id) ? rename.at(id) : id; });
+        actions.append(rec);
+    }
+    m_actions = actions;
+    if (!m_body && !m_bodies.empty())
+        m_body = omamake::BodyId(m_bodies.rbegin()->first);
+    endTranslation({});
+    refreshMesh();
+    emit changed();
+    emit structureChanged();
+    return true;
 }
 
 // The opened file's design as it was when the history was `count` long, if it's here and still the same.
@@ -2708,22 +3567,187 @@ void Document::setActiveComponent(int id) {
     }
 }
 
-int Document::newComponent() {
+QString Document::moveWhy(const QString &key, int to) const {
+    const auto has = [this](int id) { for (const Component &c : m_components) if (c.id == id) return true; return false; };
+    if (!has(to))
+        return QStringLiteral("That component isn't there.");
+    const int id = key.mid(1).toInt();
+    const QChar k = key.isEmpty() ? QChar() : key.at(0);
+    int now = -1;
+    if (k == QLatin1Char('b') && m_bodies.count(id))
+        now = m_bodies.at(id).component;
+    else if (k == QLatin1Char('s') && m_sketches.count(id))
+        now = m_sketches.at(id).component;
+    else if (k == QLatin1Char('p') && m_planes.count(id))
+        now = m_planes.at(id).component;
+    else if (k == QLatin1Char('c') && id != 0 && has(id)) {
+        for (int up = to; up >= 0;) {              // not into itself or anything inside it
+            if (up == id)
+                return QStringLiteral("A component can't go inside itself.");
+            int next = -1;
+            for (const Component &c : m_components)
+                if (c.id == up)
+                    next = c.parent;
+            up = next;
+        }
+        for (const Component &c : m_components)
+            if (c.id == id)
+                now = c.parent;
+    } else
+        return QStringLiteral("Only bodies, sketches, construction planes and components can be moved.");
+    if (now == to)
+        return QStringLiteral("It's already in there.");
+    return {};
+}
+
+bool Document::placeInto(const QString &key, int to, int index, int *from, int *fromIndex) {
+    const int id = key.mid(1).toInt();
+    const QChar k = key.at(0);
+    const auto take = [&](std::vector<int> &list) {
+        const auto at = std::find(list.begin(), list.end(), id);
+        if (fromIndex)
+            *fromIndex = at == list.end() ? -1 : int(at - list.begin());
+        if (at != list.end())
+            list.erase(at);
+    };
+    const auto put = [&](std::vector<int> &list) {
+        list.insert(index < 0 || index > int(list.size()) ? list.end() : list.begin() + index, id);
+    };
+    if (k == QLatin1Char('b') || k == QLatin1Char('s')) {
+        auto &named = k == QLatin1Char('b') ? m_bodies : m_sketches;
+        const auto found = named.find(id);
+        if (found == named.end())
+            return false;
+        Component *was = component(found->second.component);
+        if (from)
+            *from = was->id;
+        take(k == QLatin1Char('b') ? was->bodies : was->sketches);
+        found->second.component = to;
+        Component *into = component(to);
+        put(k == QLatin1Char('b') ? into->bodies : into->sketches);
+    } else if (k == QLatin1Char('p')) {
+        const auto found = m_planes.find(id);
+        if (found == m_planes.end())
+            return false;
+        if (from)
+            *from = found->second.component;
+        if (fromIndex)
+            *fromIndex = -1;
+        found->second.component = to;
+    } else if (k == QLatin1Char('c')) {
+        Component *c = component(id);
+        if (id == 0 || c->id != id)
+            return false;
+        if (from)
+            *from = c->parent;
+        take(component(c->parent)->components);
+        c->parent = to;
+        put(component(to)->components);
+    } else {
+        return false;
+    }
+    emit structureChanged();
+    return true;
+}
+
+QString Document::moveInto(const QString &key, int to) {
+    const QString why = moveWhy(key, to);
+    if (!why.isEmpty())
+        return why;
+    QString name;
+    const int id = key.mid(1).toInt();
+    if (key.startsWith(QLatin1Char('b')))
+        name = m_bodies.at(id).name;
+    else if (key.startsWith(QLatin1Char('s')))
+        name = m_sketches.at(id).name;
+    else if (key.startsWith(QLatin1Char('p')))
+        name = m_planes.at(id).name;
+    else
+        name = componentName(id);
+    int from = 0, fromIndex = -1;
+    placeInto(key, to, -1, &from, &fromIndex);
+    record({{QStringLiteral("type"), QStringLiteral("move")}, {QStringLiteral("key"), key}, {QStringLiteral("to"), to},
+            {QStringLiteral("from"), from}, {QStringLiteral("from_index"), fromIndex}},
+           QStringLiteral("Moved %1 into %2").arg(name, componentName(to)));
+    refreshMesh();                       // what is faded can change with it
+    emit changed();
+    return {};
+}
+
+bool Document::inActive(int id) const {
+    for (int up = id; up >= 0;) {
+        if (up == m_active)
+            return true;
+        int next = -1;
+        for (const Component &c : m_components)
+            if (c.id == up)
+                next = c.parent;
+        up = next;
+    }
+    return false;
+}
+
+bool Document::holdsActive(int id) const {
+    for (int up = m_active; up >= 0;) {
+        if (up == id)
+            return true;
+        int next = -1;
+        for (const Component &c : m_components)
+            if (c.id == up)
+                next = c.parent;
+        up = next;
+    }
+    return false;
+}
+
+bool Document::sketchInActive(int sketch) const {
+    const auto found = m_sketches.find(sketch);
+    return found == m_sketches.end() || inActive(found->second.component);
+}
+
+bool Document::bodyInActive(int body) const {
+    const auto found = m_bodies.find(body);
+    return found != m_bodies.end() && inActive(found->second.component);
+}
+
+int Document::newComponent(int parent, bool makeActive) {
+    if (parent < 0 || !component(parent))
+        parent = m_active;
     const int id = m_nextComponent++;
     Component c;
     c.id = id;
-    c.parent = m_active;
+    c.parent = parent;
     c.name = QStringLiteral("Component%1:1").arg(id);   // name:occurrence, as Fusion shows it
-    component(m_active)->components.push_back(id);
+    component(parent)->components.push_back(id);
     m_components.push_back(c);
     m_hidden.insert(QStringLiteral("c%1/origin").arg(id));   // origins start hidden, as in Fusion
     record({{QStringLiteral("type"), QStringLiteral("component")}, {QStringLiteral("id"), id},
             {QStringLiteral("name"), c.name}, {QStringLiteral("parent"), c.parent},
-            {QStringLiteral("previous_active"), m_active}},
-           QStringLiteral("New Component %1 inside %2, made active").arg(c.name, componentName(c.parent)));
-    m_active = id;
+            {QStringLiteral("previous_active"), m_active}, {QStringLiteral("made_active"), makeActive}},
+           QStringLiteral("New Component %1 inside %2%3").arg(c.name, componentName(c.parent), makeActive ? QStringLiteral(", made active") : QString()));
+    if (makeActive)
+        m_active = id;
     emit structureChanged();
     return id;
+}
+
+QVariantMap Document::visibleKeys() const {
+    static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only: how long each part takes
+    const auto t0 = std::chrono::steady_clock::now();
+    const QVariantMap tree = browser();
+    const auto t1 = std::chrono::steady_clock::now();
+    QVariantMap out;
+    const std::function<void(const QVariantMap &)> walk = [&](const QVariantMap &node) {
+        out.insert(node.value(QStringLiteral("key")).toString(), node.value(QStringLiteral("visible")));
+        for (const QVariant &child : node.value(QStringLiteral("children")).toList())
+            walk(child.toMap());
+    };
+    walk(tree);
+    if (say)
+        std::fprintf(stderr, "visible keys: tree %.1f ms, flattened %.1f ms, %lld keys\n",
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), (long long)out.size());
+    return out;
 }
 
 QVariantMap Document::browser() const {
@@ -2753,6 +3777,8 @@ std::set<QString> Document::futureKeys(int sketch) const {
                 opened = i;
         } else if (type == QLatin1String("component")) {
             born[QStringLiteral("c%1").arg(a.value(QStringLiteral("id")).toInt())] = i;
+        } else if (type == QLatin1String("construction_plane")) {
+            born[QStringLiteral("p%1").arg(a.value(QStringLiteral("id")).toInt())] = i;
         } else if (type == QLatin1String("extrude")) {
             for (const QJsonValue &b : a.value(QStringLiteral("created")).toArray())
                 born[QStringLiteral("b%1").arg(b.toInt())] = i;
@@ -2860,8 +3886,12 @@ QVariantMap Document::componentNode(const Component &c) const {
 
     // Folders show only once they hold something, as in Fusion.
     QVariantList bodies, sketches;
-    for (int id : c.bodies)
-        bodies << node(QStringLiteral("b%1").arg(id), "body", m_bodies.at(id).name);
+    for (int id : c.bodies) {
+        QVariantMap row = node(QStringLiteral("b%1").arg(id), "body", m_bodies.at(id).name);
+        if (m_bodies.at(id).imported)
+            row.insert(QStringLiteral("imported"), true);     // the Browser's arrow (GB-106)
+        bodies << row;
+    }
     for (int id : c.sketches) {
         QVariantList exports;           // Export DXF's rows, under the sketch they came from (double-click: again)
         for (int i = 0; i < m_dxfExports.size(); ++i) {
@@ -2875,6 +3905,16 @@ QVariantMap Document::componentNode(const Component &c) const {
         }
         sketches << node(QStringLiteral("s%1").arg(id), "sketch", m_sketches.at(id).name, exports);
     }
+    // Construction planes (owner, 2026-11-19): Fusion's Construction folder, above Bodies.
+    QVariantList planes;
+    for (const auto &[id, p] : m_planes)
+        if (p.component == c.id) {
+            QVariantMap row = node(QStringLiteral("p%1").arg(id), "cplane", p.name);
+            row.insert(QStringLiteral("id"), id);
+            planes << row;
+        }
+    if (!planes.isEmpty())
+        children << node(k + QStringLiteral("/construction"), "folder", QStringLiteral("Construction"), planes);
     if (!bodies.isEmpty())
         children << node(k + QStringLiteral("/bodies"), "folder", QStringLiteral("Bodies"), bodies);
     if (!sketches.isEmpty())
@@ -2903,6 +3943,13 @@ void Document::keepBefore(QJsonObject &entry) const {
 
 void Document::record(const QJsonObject &action, const QString &summary) {
     clearRedo();           // something new: what was taken back can't be put back any more
+    if (!m_edit.on && !m_replaying) {    // GB-102: a Timeline edit past here can't be taken back as one now
+        dropEditStates(m_editRedo, 0);
+        std::size_t keep = 0;
+        while (keep < m_editUndo.size() && m_editUndo[keep].at <= int(m_actions.size()))
+            ++keep;
+        dropEditStates(m_editUndo, keep);
+    }
     if (!m_future.empty())  // made while the marker is back: the steps behind it now need building again
         m_staleAt = m_staleAt ? std::min(m_staleAt, int(m_actions.size()) + 1) : int(m_actions.size()) + 1;
     m_textEditItem = -1;   // anything recorded ends the run of edits of one text (see editSketchText)
@@ -2960,6 +4007,22 @@ void Document::record(const QJsonObject &action, const QString &summary) {
         }
     }
     keepBefore(entry);
+    // GB-102: each model part a spec names, held by its body too (a Timeline edit finds it again after the
+    // bodies change); a sketch on a construction plane or a face notes which, to follow it.
+    if (type == QLatin1String("extrude") || type == QLatin1String("construction_plane"))
+        entry.insert(QStringLiteral("spec"), heldRefs(entry.value(QStringLiteral("spec")).toObject()));
+    if (type == QLatin1String("sketch")) {
+        const auto s = m_sketches.find(entry.value(QStringLiteral("id")).toInt());
+        if (s != m_sketches.end() && !entry.contains(QStringLiteral("follow"))) {
+            const QVariantMap &pl = s->second.plane;
+            if (pl.contains(QStringLiteral("cplane")))
+                entry.insert(QStringLiteral("follow"), QJsonObject{{QStringLiteral("kind"), QStringLiteral("cplane")},
+                                                                   {QStringLiteral("id"), pl.value(QStringLiteral("cplane")).toInt()}});
+            else if (pl.contains(QStringLiteral("face")))
+                entry.insert(QStringLiteral("follow"), heldRefs(QJsonObject{{QStringLiteral("kind"), QStringLiteral("face")},
+                                                                            {QStringLiteral("face"), pl.value(QStringLiteral("face")).toInt()}}));
+        }
+    }
     if (!m_background)
         qInfo().noquote() << "history:" << (entry.contains(QStringLiteral("in_sketch"))
                                             ? QStringLiteral("[in %1] %2").arg(m_sketches[m_openSketch].name, summary) : summary);
@@ -2991,12 +4054,24 @@ void Document::showBodies(const QVariantList &ids) {
     std::set<int> now;
     for (const QVariant &v : ids)
         now.insert(v.toInt());
+    if (m_replaying) {                   // a Timeline edit's rebuild numbers every body's parts: after it
+        m_shownWaiting = now;
+        m_shownAsked = true;
+        return;
+    }
     if (m_shownSet && now == m_shown)
         return;
     m_shown = now;
     m_shownSet = true;
+    static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+    const auto t0 = std::chrono::steady_clock::now();
     refreshMesh();
+    const auto t1 = std::chrono::steady_clock::now();
     emit changed();
+    if (say)
+        std::fprintf(stderr, "shown bodies: model mesh joined %.1f ms (%zu triangles), the interface told %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(), m_mesh.indices.size() / 3,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
 }
 
 int Document::bodyOfPart(const QString &kind, int index) const {
@@ -3012,7 +4087,9 @@ void Document::refreshMesh() {
     if (!m_bodies.count(int(m_body)))
         m_body = m_bodies.empty() ? 0 : omamake::BodyId(m_bodies.rbegin()->first);
     // Every shown body's mesh, joined end to end (faces, edges and corners numbered on through).
+    waitForPacking();                    // a worker may still be reading the one shown last
     m_mesh = omamake::Mesh{};
+    ++m_meshRevision;
     m_faceBody.clear();
     m_edgeBody.clear();
     m_pointBody.clear();
@@ -3021,6 +4098,8 @@ void Document::refreshMesh() {
         if (m_shownSet && !m_shown.count(entry.first))
             continue;
         auto cached = m_meshCache.find(entry.first);
+        if (cached == m_meshCache.end() && m_openMeshComing)
+            continue;                    // an opened file's body, on its way (meshOpenedLater)
         if (cached == m_meshCache.end())
             cached = m_meshCache.emplace(entry.first, m_engine->mesh(omamake::BodyId(entry.first))).first;
         const omamake::Mesh &one = cached->second;
@@ -3122,6 +4201,126 @@ void addTube(omamake::Mesh &m, const QVector3D &a, const QVector3D &b, float r, 
         const QVector3D n0 = x * std::cos(a0) + y * std::sin(a0), n1 = x * std::cos(a1) + y * std::sin(a1);
         addTriangle(m, a + n0 * r, b + n1 * r, b + n0 * r, n0, n1, n0);
         addTriangle(m, a + n0 * r, a + n1 * r, b + n1 * r, n0, n1, n1);
+    }
+}
+
+// Sketch curves sized to the screen (2026-11-25; the Lite engine in low-power mode only, omamake::liteLowPower in
+// cores.h). An arc, circle or curve is drawn from fewer of its points: only those needed to keep the drawn line within
+// `tol` of the curve (Douglas-Peucker; tol is a fraction of the line's own half width, which follows the zoom, so
+// zooming in draws again with more). A one-inch circle at the home view: 96 pieces down to about 16-24. Viewing and
+// editing only: the sketch itself, its areas and every body made from it keep every point, and an export will be
+// worked out again in full as a true solid with real curves (planned; see cores.h). Never with the Heavy engine or a
+// full-power machine. OMAMAKE_FRAME_TEST=oldcurves: every point, as before (A/B test).
+std::vector<QVector3D> screenSized(const std::vector<QVector3D> &at, float tol) {
+    static const bool old = qEnvironmentVariable("OMAMAKE_FRAME_TEST").contains(QLatin1String("oldcurves"));
+    if (!omamake::liteLowPower() || old || at.size() < 4 || tol <= 0)
+        return at;
+    std::vector<char> keep(at.size(), 0);
+    const auto simplify = [&](auto &&self, std::size_t a, std::size_t b) -> void {
+        keep[a] = keep[b] = 1;
+        if (b <= a + 1)
+            return;
+        const QVector3D p = at[a], d = at[b] - p;
+        const float len2 = d.lengthSquared();
+        float worst = -1;
+        std::size_t at_worst = a;
+        for (std::size_t i = a + 1; i < b; ++i) {
+            const QVector3D w = at[i] - p;
+            const float t = len2 > 0 ? std::clamp(QVector3D::dotProduct(w, d) / len2, 0.0f, 1.0f) : 0.0f;
+            const float gap = (w - d * t).length();
+            if (gap > worst) {
+                worst = gap;
+                at_worst = i;
+            }
+        }
+        if (worst > tol) {
+            self(self, a, at_worst);
+            self(self, at_worst, b);
+        }
+    };
+    // A closed path (a circle) has its ends on one point: split it at the point furthest from there first.
+    std::size_t far = 0;
+    float farthest = -1;
+    for (std::size_t i = 1; i + 1 < at.size(); ++i)
+        if (const float g = (at[i] - at[0]).length(); g > farthest) {
+            farthest = g;
+            far = i;
+        }
+    simplify(simplify, 0, far);
+    simplify(simplify, far, at.size() - 1);
+    std::vector<QVector3D> out;
+    for (std::size_t i = 0; i < at.size(); ++i)
+        if (keep[i])
+            out.push_back(at[i]);
+    return out;
+}
+
+// A sketch path (an arc, circle or curve: its points in order) as one tube whose neighbouring pieces share their ring
+// of points (2026-11-25): a ring of `sides` points at each point of the path, at right angles to the path there (the
+// mean of the two pieces' directions), turned along with the path (each ring's first direction is the last one's,
+// straightened onto the new ring), so one ring joins two pieces. The same tube as addTube on every piece, about 6x
+// fewer vertices: a 96-piece circle is 768, not 4,608. A sharp turn (over 30 degrees between pieces: a box's corner)
+// starts a new tube, as a ring there would pinch the line. A closed path (its last point on its first) joins its last
+// piece to the first ring. OMAMAKE_FRAME_TEST=oldtubes: a tube a piece, as before (A/B test).
+void addTubePath(omamake::Mesh &m, const std::vector<QVector3D> &at, float r, int sides = 8) {
+    static const bool old = qEnvironmentVariable("OMAMAKE_FRAME_TEST").contains(QLatin1String("oldtubes"));
+    if (at.size() < 2)
+        return;
+    if (old) {
+        for (std::size_t i = 1; i < at.size(); ++i)
+            addTube(m, at[i - 1], at[i], r, sides);
+        return;
+    }
+    const float sharp = std::cos(float(30 * M_PI / 180));
+    std::size_t start = 0;
+    while (start + 1 < at.size()) {
+        // One run: from `start` while each turn is gentle.
+        std::size_t end = start + 1;
+        while (end + 1 < at.size() &&
+               QVector3D::dotProduct((at[end] - at[end - 1]).normalized(), (at[end + 1] - at[end]).normalized()) >= sharp)
+            ++end;
+        const bool closed = start == 0 && end + 1 == at.size() && at.size() > 3 && (at.front() - at.back()).length() < 0.01f * r + 1e-4f &&
+                            QVector3D::dotProduct((at[end] - at[end - 1]).normalized(), (at[1] - at[0]).normalized()) >= sharp;
+        const std::size_t rings = closed ? end - start : end - start + 1;   // closed: the last point is the first ring
+        const auto along = [&](std::size_t i) {                             // the path's direction at point i
+            const std::size_t k = start + i;
+            const QVector3D in = k > start ? (at[k] - at[k - 1]).normalized() : closed ? (at[end] - at[end - 1]).normalized() : QVector3D();
+            const QVector3D out = k < end ? (at[k + 1] - at[k]).normalized() : QVector3D();
+            const QVector3D d = in + out;
+            return d.lengthSquared() > 1e-12f ? d.normalized() : (out.lengthSquared() > 0 ? out : in);
+        };
+        const std::uint32_t first = std::uint32_t(m.positions.size() / 3);
+        QVector3D x = sideways(along(0)).first;
+        for (std::size_t i = 0; i < rings; ++i) {
+            const QVector3D d = along(i);
+            x = (x - d * QVector3D::dotProduct(x, d));
+            if (x.lengthSquared() < 1e-12f)
+                x = sideways(d).first;
+            x.normalize();
+            const QVector3D y = QVector3D::crossProduct(d, x).normalized();
+            const QVector3D c = at[start + i];
+            for (int j = 0; j < sides; ++j) {
+                const float a = float(2 * M_PI * j / sides);
+                const QVector3D n = x * std::cos(a) + y * std::sin(a), v = c + n * r;
+                for (int q = 0; q < 3; ++q) {
+                    m.positions.push_back(v[q]);
+                    m.normals.push_back(n[q]);
+                    m.min[q] = std::min(m.min[q], v[q]);
+                    m.max[q] = std::max(m.max[q], v[q]);
+                }
+            }
+        }
+        const std::size_t pieces = end - start;
+        for (std::size_t i = 0; i < pieces; ++i) {
+            const std::uint32_t a = first + std::uint32_t(i * sides), b = first + std::uint32_t(((i + 1) % rings) * sides);
+            for (int j = 0; j < sides; ++j) {
+                const std::uint32_t j1 = std::uint32_t((j + 1) % sides);
+                // As addTube: (a0, b1, b0) and (a0, a1, b1).
+                m.indices.insert(m.indices.end(), {a + std::uint32_t(j), b + j1, b + std::uint32_t(j)});
+                m.indices.insert(m.indices.end(), {a + std::uint32_t(j), a + j1, b + j1});
+            }
+        }
+        start = end;
     }
 }
 
@@ -3354,7 +4553,7 @@ QVariantMap Document::sketchProfiles(int sketch, double gapMax) const {
     for (const auto &gp : found.gaps)
         gaps << QVariantMap{{QStringLiteral("a"), point(gp.a)}, {QStringLiteral("b"), point(gp.b)},
                             {QStringLiteral("size"), gp.size}};
-    return {{QStringLiteral("profiles"), shapes}, {QStringLiteral("gaps"), gaps}};
+    return {{QStringLiteral("profiles"), shapes}, {QStringLiteral("gaps"), gaps}, {QStringLiteral("onlyEnds"), found.onlyEnds}};
 }
 
 QVariantMap Document::findInWindow(const QString &key, QVector3D from, double halfAngle) const {
@@ -3863,7 +5062,7 @@ void Document::fillParts(MeshGeometry *target, const QVariantList &parts, float 
 
 // --- Drawing in sketches -------------------------------------------------------------
 
-QVector3D Document::onSketch(const Named &sketch, double u, double v) const {
+QVector3D Document::onSketch(const Named &sketch, double u, double v) {
     const QVariantMap &p = sketch.plane;
     return p.value(QStringLiteral("origin")).value<QVector3D>()
          + p.value(QStringLiteral("xAxis")).value<QVector3D>() * float(u)
@@ -6359,14 +7558,9 @@ int Document::sketchPartClass(int sketch, const QString &kind, int index) const 
 
 // Which points the model hides from the camera (see the header). A tree of the triangles makes
 // each test fast enough for thousands of points.
-QVariantList Document::hiddenFrom(const QVariantList &points, QVector3D eye, bool ortho) const {
-    QVariantList out;
+// The triangles' tree for ray tests (hiddenFrom, facesOnRays), made once per mesh.
+void Document::ensureBvh() const {
     const std::size_t tris = m_mesh.indices.size() / 3;
-    if (tris == 0 || m_mesh.positions.empty()) {
-        for (int i = 0; i < points.size(); ++i)
-            out << false;
-        return out;
-    }
     if (m_bvh.empty()) {
         m_bvhTriangles.resize(tris);
         for (std::size_t t = 0; t < tris; ++t)
@@ -6405,6 +7599,79 @@ QVariantList Document::hiddenFrom(const QVariantList &points, QVector3D eye, boo
         };
         build(0, int(tris));
     }
+}
+
+// Faces the rays hit (origins[i] along directions[i]): the first one each, or with `through` every one along it
+// (owner, 2026-11-20: a box with Select Through on takes what's behind too). For box select's grid.
+QVariantList Document::facesOnRays(const QVariantList &origins, const QVariantList &directions, bool through) const {
+    QVariantList out;
+    const std::size_t tris = m_mesh.indices.size() / 3;
+    if (tris == 0 || m_mesh.positions.empty())
+        return out;
+    ensureBvh();
+    std::set<int> faces;
+    for (int r = 0; r < origins.size() && r < directions.size(); ++r) {
+        const QVector3D o = origins[r].value<QVector3D>(), d = directions[r].value<QVector3D>().normalized();
+        const float inv[3] = {d.x() != 0 ? 1.0f / d.x() : INFINITY, d.y() != 0 ? 1.0f / d.y() : INFINITY,
+                              d.z() != 0 ? 1.0f / d.z() : INFINITY};
+        float nearest = INFINITY;
+        int first = -1;
+        int stack[64], top = 0;
+        stack[top++] = 0;
+        while (top > 0) {
+            const BvhNode &n = m_bvh[std::size_t(stack[--top])];
+            float t0 = 0, t1 = through ? INFINITY : nearest;
+            bool miss = false;
+            for (int k = 0; k < 3 && !miss; ++k) {
+                if (std::isinf(inv[k])) {
+                    miss = o[k] < n.lo[k] || o[k] > n.hi[k];
+                    continue;
+                }
+                float a = (n.lo[k] - o[k]) * inv[k], b = (n.hi[k] - o[k]) * inv[k];
+                if (a > b)
+                    std::swap(a, b);
+                t0 = std::max(t0, a);
+                t1 = std::min(t1, b);
+                miss = t0 > t1;
+            }
+            if (miss)
+                continue;
+            if (n.left < 0) {
+                for (int i = n.first; i < n.first + n.count; ++i) {
+                    const std::size_t t = std::size_t(m_bvhTriangles[std::size_t(i)]);
+                    const float h = rayTriangle(o, d, at(m_mesh.positions, m_mesh.indices[t * 3]), at(m_mesh.positions, m_mesh.indices[t * 3 + 1]),
+                                                at(m_mesh.positions, m_mesh.indices[t * 3 + 2]));
+                    if (!(h < INFINITY) || t >= m_mesh.triangleFace.size())
+                        continue;
+                    if (through)
+                        faces.insert(int(m_mesh.triangleFace[t]));
+                    else if (h < nearest) {
+                        nearest = h;
+                        first = int(m_mesh.triangleFace[t]);
+                    }
+                }
+            } else if (top + 2 <= 64) {
+                stack[top++] = n.left;
+                stack[top++] = n.right;
+            }
+        }
+        if (first >= 0)
+            faces.insert(first);
+    }
+    for (const int f : faces)
+        out << f;
+    return out;
+}
+
+QVariantList Document::hiddenFrom(const QVariantList &points, QVector3D eye, bool ortho) const {
+    QVariantList out;
+    const std::size_t tris = m_mesh.indices.size() / 3;
+    if (tris == 0 || m_mesh.positions.empty()) {
+        for (int i = 0; i < points.size(); ++i)
+            out << false;
+        return out;
+    }
+    ensureBvh();
     const float away = 0.03f;                      // off the point's own surface, in mm
     for (const QVariant &v : points) {
         const QVector3D p = v.value<QVector3D>();
@@ -7349,16 +8616,148 @@ void Document::fillSketches(MeshGeometry *target, MeshGeometry *fullTarget, Mesh
                             const QVariantList &sketches, float radius) const {
     if (!target || !fullTarget || !construction || !constructionFull || !projected || !projectedDashed)
         return;
-    omamake::Mesh free = emptyMesh(), full = emptyMesh(), dashed = emptyMesh(), dashedFull = emptyMesh(), fromModel = emptyMesh(),
-                  fromModelDashed = emptyMesh();
+    // Everything the lines below depend on: each sketch's shape (sketchStamp), what holds it (its constraints, for
+    // the fully-constrained colour), what's projected, its plane, then the line width and the two show options.
+    // Part way through a glide (m_tween) they're always made again.
+    std::size_t stamp = 0;
+    const auto mix = [&](std::size_t h) { stamp ^= h + 0x9e3779b97f4a7c15ULL + (stamp << 6) + (stamp >> 2); };
+    const auto real = [&](double d) { mix(std::hash<double>{}(d)); };
+    for (const QVariant &v : sketches) {
+        const auto found = m_sketches.find(v.toInt());
+        mix(std::size_t(v.toInt()));
+        if (found == m_sketches.end())
+            continue;
+        const SketchGeometry &g = found->second.geometry;
+        mix(sketchStamp(g));
+        for (const auto &[id, c] : g.constraints) {
+            mix(std::size_t(id)); mix(qHash(c.type)); mix(std::size_t(c.first)); mix(std::size_t(c.second));
+            mix(std::size_t(c.third)); mix(std::size_t(c.driven));
+        }
+        mix(g.projectedPoints.size());
+        for (const int id : g.projectedPoints)
+            mix(std::size_t(id));
+        for (const char *axis : {"origin", "xAxis", "yAxis"}) {
+            const QVector3D p = found->second.plane.value(QLatin1String(axis)).value<QVector3D>();
+            real(p.x()); real(p.y()); real(p.z());
+        }
+    }
+    real(radius);
+    mix(std::size_t(m_showPoints) * 2 + std::size_t(m_showProjected));
+    MeshGeometry *const now[6] = {target, fullTarget, construction, constructionFull, projected, projectedDashed};
+    DrawnSketches &drawn = m_drawnSketches[target];
+    const bool same = !m_tween && drawn.stamp == stamp
+                   && std::equal(std::begin(now), std::end(now), std::begin(drawn.targets),
+                                 [](MeshGeometry *a, const QPointer<MeshGeometry> &b) { return b && a == b.data(); });
+    static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+    if (same) {
+        if (say)
+            std::fprintf(stderr, "sketch lines: as drawn, kept\n");
+        return;
+    }
+    // Not editing a sketch (owner, 2026-11-25: opening a file drew one sketch of 22 circles in 51-114 ms on the
+    // window's thread): made in the background from a copy of the sketches, the lines as they were stay drawn until
+    // the new ones land. While a sketch is open, or part way through a glide, they're made here, at once, so a drag
+    // is drawn the same frame.
+    const std::uint64_t turn = ++drawn.turn;
+    const bool later = !m_tween && m_openSketch == 0;
+    if (later && drawn.coming == stamp
+        && std::equal(std::begin(now), std::end(now), std::begin(drawn.targets),
+                      [](MeshGeometry *a, const QPointer<MeshGeometry> &b) { return b && a == b.data(); })) {
+        --drawn.turn;                    // the one on its way is this very one
+        if (say)
+            std::fprintf(stderr, "sketch lines: on their way, kept\n");
+        return;
+    }
+    for (int i = 0; i < 6; ++i)
+        drawn.targets[i] = now[i];
+    if (later) {
+        auto copies = std::make_shared<std::vector<Named>>();
+        for (const QVariant &v : sketches)
+            if (const auto found = m_sketches.find(v.toInt()); found != m_sketches.end())
+                copies->push_back(found->second);
+        drawn.coming = stamp;
+        bool lines[6];
+        for (int i = 0; i < 6; ++i)
+            lines[i] = now[i]->lines();
+        const QPointer<Document> self(const_cast<Document *>(this));
+        const MeshGeometry *key = target;
+        const bool showPoints = m_showPoints, showProjected = m_showProjected;
+        const auto askedAt = std::chrono::steady_clock::now();
+        m_drawPool.start([self, copies, key, turn, stamp, radius, showPoints, showProjected, askedAt,
+                          l0 = lines[0], l1 = lines[1], l2 = lines[2], l3 = lines[3], l4 = lines[4], l5 = lines[5]] {
+            std::vector<LinesFrom> from;
+            for (const Named &n : *copies)
+                from.push_back({&n, &n.geometry, nullptr});
+            omamake::Mesh out[6];
+            makeSketchLines(from, showPoints, showProjected, radius, out);
+            const bool flags[6] = {l0, l1, l2, l3, l4, l5};
+            auto packed = std::make_shared<std::vector<MeshGeometry::Packed>>();
+            for (int i = 0; i < 6; ++i)
+                packed->push_back(MeshGeometry::pack(out[i], flags[i]));
+            const double workMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - askedAt).count();
+            if (self.isNull())
+                return;
+            QMetaObject::invokeMethod(self.data(), [self, key, turn, stamp, packed, workMs, askedAt] {
+                if (self.isNull())
+                    return;
+                const auto found = self->m_drawnSketches.find(key);
+                if (found == self->m_drawnSketches.end() || found->second.turn != turn)
+                    return;                  // drawn again since: that one counts
+                DrawnSketches &d = found->second;
+                const auto l = std::chrono::steady_clock::now();
+                for (int i = 0; i < 6; ++i)
+                    if (d.targets[i])
+                        d.targets[i]->setPacked((*packed)[std::size_t(i)]);
+                d.stamp = stamp;
+                d.coming = 0;
+                static const bool sayLanded = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+                if (sayLanded)
+                    std::fprintf(stderr, "sketch lines: made off the window's thread in %.1f ms, landed %.1f ms after, handed over %.1f ms\n",
+                                 workMs, std::chrono::duration<double, std::milli>(l - askedAt).count() - workMs,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l).count());
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
+    drawn.coming = 0;
+    const auto madeFrom = std::chrono::steady_clock::now();
+    std::vector<LinesFrom> from;
+    std::vector<std::set<int>> held;
+    held.reserve(std::size_t(sketches.size()));
     for (const QVariant &v : sketches) {
         const auto found = m_sketches.find(v.toInt());
         if (found == m_sketches.end())
             continue;
-        const Named &s = found->second;
         const bool between = m_tween && m_tween->sketch == found->first;
-        const std::set<int> held = between ? (m_tween->t < 0.5 ? m_tween->heldFrom : m_tween->heldTo) : s.geometry.fullyConstrained();
-        const SketchGeometry &g = shownGeometry(found->first, s.geometry);
+        held.push_back(between ? (m_tween->t < 0.5 ? m_tween->heldFrom : m_tween->heldTo) : found->second.geometry.fullyConstrained());
+        from.push_back({&found->second, &shownGeometry(found->first, found->second.geometry), &held.back()});
+    }
+    omamake::Mesh out[6];
+    makeSketchLines(from, m_showPoints, m_showProjected, radius, out);
+    for (int i = 0; i < 6; ++i)
+        now[i]->setMesh(out[i]);
+    drawn.stamp = m_tween ? 0 : stamp;     // a glide's in-between is never kept as drawn
+    if (say)
+        std::fprintf(stderr, "sketch lines: made in %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - madeFrom).count());
+}
+
+void Document::makeSketchLines(const std::vector<LinesFrom> &from, bool showPoints, bool showProjected, float radius,
+                               omamake::Mesh (&outs)[6]) {
+    for (omamake::Mesh &m : outs)
+        m = emptyMesh();
+    omamake::Mesh &free = outs[0], &full = outs[1], &dashed = outs[2], &dashedFull = outs[3], &fromModel = outs[4],
+                  &fromModelDashed = outs[5];
+    const auto lineHidden = [showProjected](const SketchGeometry &g, int a, int b) {
+        return !showProjected && g.projectedPoints.count(a) && g.projectedPoints.count(b);
+    };
+    const auto pointHidden = [showPoints, showProjected](const SketchGeometry &g, int id) {
+        return g.isHidden(id) || !showPoints || (!showProjected && g.projectedPoints.count(id));
+    };
+    for (const LinesFrom &one : from) {
+        const Named &s = *one.sketch;
+        const std::set<int> held = one.held ? *one.held : s.geometry.fullyConstrained();
+        const SketchGeometry &g = *one.shown;
         const auto solidIn = [&](bool isProjected, bool fully) -> omamake::Mesh & {
             return isProjected ? fromModel : fully ? full : free;
         };
@@ -7383,19 +8782,20 @@ void Document::fillSketches(MeshGeometry *target, MeshGeometry *fullTarget, Mesh
                 std::vector<QVector3D> at;
                 for (const auto &p : path)
                     at.push_back(onSketch(s, p.u, p.v));
+                // Lite in low-power mode only: no more points than the screen shows (within a third of the line's
+                // half width, about a third of a pixel at the view's centre). Viewing and editing only.
+                at = screenSized(at, radius * 0.35f);
                 if (isConstruction) {
                     addDashed(dashedIn(isProjected, fully), at, radius);
                 } else {
                     // Points closer than half the line's own width (under a pixel: radius follows the zoom,
                     // and zooming in draws again) go into one tube, so a sketch of a thousand small curves
                     // isn't a hundred thousand tubes nobody can see apart.
-                    std::size_t from = 0;
-                    for (std::size_t i = 1; i < at.size(); ++i) {
-                        if (i + 1 < at.size() && (at[i] - at[from]).length() < 0.5f * radius)
-                            continue;
-                        addTube(solidIn(isProjected, fully), at[from], at[i], radius);
-                        from = i;
-                    }
+                    std::vector<QVector3D> kept{at.front()};
+                    for (std::size_t i = 1; i < at.size(); ++i)
+                        if (i + 1 == at.size() || (at[i] - kept.back()).length() >= 0.5f * radius)
+                            kept.push_back(at[i]);
+                    addTubePath(solidIn(isProjected, fully), kept, radius);
                 }
             }
         };
@@ -7413,18 +8813,8 @@ void Document::fillSketches(MeshGeometry *target, MeshGeometry *fullTarget, Mesh
             if (!pointHidden(g, id))
                 addBall(solidIn(g.projectedPoints.count(id), held.count(id)), onSketch(s, p.u, p.v), radius * 2.2f);
     }
-    finish(free);
-    finish(full);
-    finish(dashed);
-    finish(dashedFull);
-    finish(fromModel);
-    finish(fromModelDashed);
-    projected->setMesh(fromModel);
-    projectedDashed->setMesh(fromModelDashed);
-    target->setMesh(free);
-    fullTarget->setMesh(full);
-    construction->setMesh(dashed);
-    constructionFull->setMesh(dashedFull);
+    for (omamake::Mesh &m : outs)
+        finish(m);
 }
 
 void Document::fillProfiles(MeshGeometry *target, const QVariantList &sketches) const {
@@ -7444,6 +8834,12 @@ void Document::fillProfiles(MeshGeometry *target, const QVariantList &sketches) 
             for (const profiles::Profile &p : profiles::find(paths, 0, 1e-4, groups).profiles)
                 addProfile(out, s, p);
             continue;
+        }
+        if (const auto coming = m_areasComing.find(found->first);
+            coming != m_areasComing.end() && coming->second == sketchStamp(s.geometry)) {
+            const auto known = m_profiles.find(found->first);
+            if (known == m_profiles.end() || known->second.stamp != coming->second)
+                continue;                // worked out in the background: drawn when they land (areasReady)
         }
         const auto &all = profilesOf(v.toInt(), s);
         auto &triangles = m_profiles.at(v.toInt()).triangles;
@@ -7498,8 +8894,10 @@ void Document::offUiThread(const QString &what, const std::function<void()> &wor
     m_workingWhat = what;
     emit workingChanged();
     QEventLoop wait;
-    QThread *worker = QThread::create([this, &work] {
+    const bool madeBefore = omamake::noTimeLimit();   // a step made again (stop.h): no time limit there either
+    QThread *worker = QThread::create([this, &work, madeBefore] {
         const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
+        const omamake::NoTimeLimitScope noLimit(madeBefore);
         std::lock_guard<std::mutex> turn(m_engineLock);
         work();
     });
@@ -7542,6 +8940,60 @@ QVariantList Document::profileSpots(int sketch) const {
             v += q.v / double(p.outer.size());
         }
         out << QVariantMap{{QStringLiteral("u"), u}, {QStringLiteral("v"), v}};
+    }
+    return out;
+}
+
+// Every profile of these sketches, for a box drag (owner, 2026-11-20: Box select should take profiles, "whether all
+// inclusive, or only whats fully in the box"): {kind "profile", sketch, index, u, v (a point inside it, as a click
+// would give), paths (its outline and its holes, in the model)}.
+QVariantList Document::profileOutlines(const QVariantList &sketches) const {
+    QVariantList out;
+    for (const QVariant &v : sketches) {
+        const int id = v.toInt();
+        const auto found = m_sketches.find(id);
+        if (found == m_sketches.end())
+            continue;
+        const Named &s = found->second;
+        const QVector3D o = s.plane.value(QStringLiteral("origin")).value<QVector3D>();
+        const QVector3D x = s.plane.value(QStringLiteral("xAxis")).value<QVector3D>();
+        const QVector3D y = s.plane.value(QStringLiteral("yAxis")).value<QVector3D>();
+        const auto &all = profilesOf(id, s);
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            const profiles::Profile &p = all[i];
+            if (p.outer.size() < 3)
+                continue;
+            QVariantList paths;
+            const auto add = [&](const profiles::Path &path) {
+                QVariantList run;
+                for (const auto &q : path)
+                    run << QVariant(o + x * float(q.u) + y * float(q.v));
+                if (!path.empty())
+                    run << QVariant(o + x * float(path.front().u) + y * float(path.front().v));   // closed
+                paths << QVariant(run);
+            };
+            add(p.outer);
+            for (const auto &h : p.holes)
+                add(h);
+            // A point inside: the middle when it is (most are), else the first of a fine grid over its box that is.
+            double u0 = 1e300, u1 = -1e300, v0 = 1e300, v1 = -1e300, mu = 0, mv = 0;
+            for (const auto &q : p.outer) {
+                u0 = std::min(u0, q.u), u1 = std::max(u1, q.u), v0 = std::min(v0, q.v), v1 = std::max(v1, q.v);
+                mu += q.u / double(p.outer.size()), mv += q.v / double(p.outer.size());
+            }
+            profiles::P in{mu, mv};
+            bool found = profiles::contains(p, in);
+            for (int a = 1; a < 40 && !found; ++a)
+                for (int b = 1; b < 40 && !found; ++b) {
+                    in = {u0 + (u1 - u0) * a / 40.0, v0 + (v1 - v0) * b / 40.0};
+                    found = profiles::contains(p, in) && profileAt(id, in.u, in.v) == int(i);
+                }
+            if (!found)
+                continue;
+            out << QVariantMap{{QStringLiteral("kind"), QStringLiteral("profile")}, {QStringLiteral("sketch"), id},
+                               {QStringLiteral("index"), int(i)}, {QStringLiteral("u"), in.u}, {QStringLiteral("v"), in.v},
+                               {QStringLiteral("paths"), paths}};
+        }
     }
     return out;
 }
@@ -8796,10 +10248,24 @@ QVariantMap Document::importParameters(const QString &path) const {
 // side; every side is New Body, New Component, Join or Cut (auto picks from what the pushed shape
 // meets). Bodies are only looked at by box first, so many bodies stay fast.
 
+std::shared_ptr<const omamake::Mesh> Document::sharedBodyMesh(int id) const {
+    bodyMesh(id);                        // made or read back if it isn't kept
+    return m_meshCache.at(id).p;
+}
+
 const omamake::Mesh &Document::bodyMesh(int id) const {
     auto found = m_meshCache.find(id);
-    if (found == m_meshCache.end())
-        found = m_meshCache.emplace(id, m_engine->mesh(omamake::BodyId(id))).first;
+    if (found == m_meshCache.end()) {
+        omamake::Mesh back;
+        if (!meshFromDisk(id, back)) {
+            // While an opened file's bodies are being meshed, its turn on the engine (meshOpenedLater) first.
+            std::unique_lock<std::mutex> turn(m_engineLock, std::defer_lock);
+            if (m_openMeshComing)
+                turn.lock();
+            back = m_engine->mesh(omamake::BodyId(id));
+        }
+        found = m_meshCache.emplace(id, std::move(back)).first;
+    }
     return found->second;
 }
 
@@ -9157,6 +10623,86 @@ std::shared_ptr<const Document::CurveIndex> Document::curveIndexOf(const SketchG
     return made;
 }
 
+void Document::meshOpenedLater() {
+    std::vector<int> need;
+    for (const auto &entry : m_bodies)
+        if (!m_meshCache.count(entry.first))
+            need.push_back(entry.first);
+    const int turn = ++m_openMeshTurn;
+    m_openMeshComing = !need.empty();
+    if (need.empty())
+        return;
+    const QPointer<Document> self(this);
+    const auto asked = std::chrono::steady_clock::now();
+    m_drawPool.start([self, this, need, turn, asked] {
+        auto made = std::make_shared<std::vector<std::pair<int, omamake::Mesh>>>();
+        double ms = 0;
+        {
+            std::lock_guard<std::mutex> hold(m_engineLock);
+            if (self.isNull() || m_openMeshTurn != turn)
+                return;
+            const auto from = std::chrono::steady_clock::now();
+            for (const int id : need)
+                made->emplace_back(id, m_engine->mesh(omamake::BodyId(id)));
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        }
+        QMetaObject::invokeMethod(self.data(), [self, made, turn, ms, asked] {
+            if (self.isNull() || self->m_openMeshTurn != turn)
+                return;
+            self->m_openMeshComing = false;
+            for (auto &[id, mesh] : *made)
+                if (self->m_bodies.count(id) && !self->m_meshCache.count(id))   // one made meanwhile is the same
+                    self->m_meshCache.emplace(id, std::move(mesh));
+            self->refreshMesh();
+            emit self->changed();
+            emit self->openMeshLanded();
+            std::fprintf(stderr, "open: bodies meshed off the window's thread in %.1f ms, drawn %.1f ms after opening\n", ms,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count());
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Document::workOutAreasLater() {
+    m_areasComing.clear();
+    const std::uint64_t turn = ++m_areasTurn;
+    const QPointer<Document> self(this);
+    for (const auto &[id, named] : m_sketches) {
+        if (named.geometry.points.empty())
+            continue;
+        const std::size_t stamp = sketchStamp(named.geometry);
+        m_areasComing[id] = stamp;
+        const Document *reader = this;   // workOutAreas and curveIndexOf read only the geometry given
+        m_drawPool.start([self, reader, id = id, g = named.geometry, turn] {
+            const auto from = std::chrono::steady_clock::now();
+            auto areas = std::make_shared<KeptProfiles>(reader->workOutAreas(g));   // shading too
+            std::shared_ptr<const CurveIndex> curves = reader->curveIndexOf(g, areas->stamp);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+            if (self.isNull())
+                return;
+            QMetaObject::invokeMethod(self.data(), [self, id, g, areas, curves, turn, ms] {
+                if (self.isNull() || self->m_areasTurn != turn)
+                    return;
+                const auto coming = self->m_areasComing.find(id);
+                if (coming == self->m_areasComing.end())
+                    return;
+                self->m_areasComing.erase(coming);
+                const auto now = self->m_sketches.find(id);
+                if (now == self->m_sketches.end())
+                    return;
+                // Kept only if the sketch is still as it was (keepWorkedOut checks the stamp); one worked out at
+                // once meanwhile is the same.
+                const auto known = self->m_profiles.find(id);
+                if (known == self->m_profiles.end() || known->second.stamp != areas->stamp)
+                    self->keepWorkedOut(id, now->second.geometry, std::move(*areas), curves);
+                static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+                if (say)
+                    std::fprintf(stderr, "areas: sketch %d worked out off the window's thread in %.1f ms\n", id, ms);
+                emit self->areasReady();
+            }, Qt::QueuedConnection);
+        });
+    }
+}
+
 void Document::keepWorkedOut(int sketch, const SketchGeometry &g, KeptProfiles &&areas, std::shared_ptr<const CurveIndex> curves) {
     const std::size_t stamp = sketchStamp(g);   // only if it is still that sketch
     if (areas.stamp == stamp)
@@ -9250,6 +10796,7 @@ void Document::exactCurves(int sketch, const SketchGeometry &g, omamake::Profile
 }
 
 bool Document::readExtrude(const QVariantMap &spec, ExtrudeJob &job, QString &why) const {
+    job.joinAll = spec.value(QStringLiteral("joinAll")).toBool();
     const QVariantList areas = spec.value(QStringLiteral("areas")).toList();
     if (areas.isEmpty()) {
         why = QStringLiteral("Pick a profile or a flat face first.");
@@ -9269,6 +10816,7 @@ bool Document::readExtrude(const QVariantMap &spec, ExtrudeJob &job, QString &wh
             }
             const int first = int(std::find(m_faceBody.begin(), m_faceBody.end(), body) - m_faceBody.begin());
             if (!m_engine->faceProfile(omamake::BodyId(body), face - first, place, profile)) {
+                // The engine says why in the log (a curved face, or an outline it couldn't read).
                 why = QStringLiteral("Only flat faces can be extruded.");
                 return false;
             }
@@ -9324,6 +10872,9 @@ bool Document::readExtrude(const QVariantMap &spec, ExtrudeJob &job, QString &wh
         job.profiles.push_back(profile);
         job.faces.push_back(source);
     }
+    // GB-098: a Revolve takes its areas exactly as read above; only its sides (an axis and an angle) differ.
+    if (spec.value(QStringLiteral("kind")).toString() == QLatin1String("revolve"))
+        return readRevolve(spec, job, why);
 
     const QString mode = spec.value(QStringLiteral("mode"), QStringLiteral("one")).toString();
     const double d1 = spec.value(QStringLiteral("d1")).toDouble();
@@ -9468,7 +11019,149 @@ bool Document::readExtrude(const QVariantMap &spec, ExtrudeJob &job, QString &wh
     return true;
 }
 
+// GB-098 Revolve (owner, 2026-11-18): the areas as Extrude reads them, turned about an axis: a sketch line (a
+// construction line is one too) or one of the origin's X, Y and Z axes. Spec: axis (the picked part), mode "one" or
+// "symmetric", amount "angle" (angle, degrees; negative = flipped) or "distance" (arc, mm, along the outer curve:
+// the arc at the profile's farthest point from the axis, so angle = arc / that radius), op1, skip1. Symmetric takes
+// the typed angle as the whole turn, half each way, so it never passes 360. The sides' from/to are degrees.
+bool Document::readRevolve(const QVariantMap &spec, ExtrudeJob &job, QString &why) const {
+    const QVariantMap axis = spec.value(QStringLiteral("axis")).toMap();
+    double a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
+    const QString kind = axis.value(QStringLiteral("kind")).toString();
+    if (kind == QLatin1String("origin") && axis.value(QStringLiteral("part")).toString() == QLatin1String("axis")) {
+        const QString name = axis.value(QStringLiteral("name")).toString();
+        b[0] = name == QLatin1String("X");
+        b[1] = name == QLatin1String("Y");
+        b[2] = name == QLatin1String("Z");
+        if (b[0] + b[1] + b[2] < 1) {
+            why = QStringLiteral("Pick an axis: a sketch line or the origin's X, Y or Z axis.");
+            return false;
+        }
+    } else if (kind == QLatin1String("sketch_line")) {
+        const auto found = m_sketches.find(axis.value(QStringLiteral("sketch")).toInt());
+        const int index = axis.value(QStringLiteral("index")).toInt();
+        if (found == m_sketches.end() || !found->second.geometry.lines.count(index)) {
+            why = QStringLiteral("That axis line isn't there any more.");
+            return false;
+        }
+        const SketchGeometry &g = found->second.geometry;
+        const auto &pa = g.points.at(g.lines.at(index).a), &pb = g.points.at(g.lines.at(index).b);
+        double o[3], x[3], y[3];
+        planeAxes(found->second.plane, o, x, y);
+        for (int k = 0; k < 3; ++k) {
+            a[k] = o[k] + x[k] * pa.u + y[k] * pa.v;
+            b[k] = o[k] + x[k] * pb.u + y[k] * pb.v;
+        }
+    } else {
+        why = QStringLiteral("Pick an axis: a sketch line or the origin's X, Y or Z axis.");
+        return false;
+    }
+    double d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};   // an origin axis: from the origin (a) along it
+    const double dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (dl < 1e-9) {
+        why = QStringLiteral("That axis line has no length.");
+        return false;
+    }
+    for (double &c : d)
+        c /= dl;
+    // The axis must lie in the profile's plane, and the profile all on one side of it (it may touch it).
+    const omamake::Placement &f = job.places.front();
+    double n[3] = {f.x[1] * f.y[2] - f.x[2] * f.y[1], f.x[2] * f.y[0] - f.x[0] * f.y[2], f.x[0] * f.y[1] - f.x[1] * f.y[0]};
+    {
+        const double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        for (double &c : n)
+            c /= l;
+    }
+    const double tilt = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+    const double off = (a[0] - f.origin[0]) * n[0] + (a[1] - f.origin[1]) * n[1] + (a[2] - f.origin[2]) * n[2];
+    if (std::abs(tilt) > 1e-6 || std::abs(off) > 1e-4) {
+        why = QStringLiteral("The axis must lie in the profile's plane.");
+        return false;
+    }
+    // Across the axis, in the plane: n x d. Positive turns head the way the plane faces (+n).
+    const double across[3] = {n[1] * d[2] - n[2] * d[1], n[2] * d[0] - n[0] * d[2], n[0] * d[1] - n[1] * d[0]};
+    double low = INFINITY, high = -INFINITY;
+    for (std::size_t i = 0; i < job.places.size(); ++i) {
+        const omamake::Placement &p = job.places[i];
+        for (const auto &loop : job.profiles[i].loops)
+            for (const auto &q : loop) {
+                double r = 0;
+                for (int k = 0; k < 3; ++k)
+                    r += (p.origin[k] + p.x[k] * q.x + p.y[k] * q.y - a[k]) * across[k];
+                low = std::min(low, r);
+                high = std::max(high, r);
+            }
+    }
+    if (low < -1e-6 && high > 1e-6) {
+        why = QStringLiteral("The profile crosses the axis. Pick an axis on its edge or beside it.");
+        return false;
+    }
+    if (high <= 1e-6)                       // the profile on the other side: turn the axis round, so it sits at r > 0
+        for (double &c : d)
+            c = -c;
+    job.outer = std::max(std::abs(low), std::abs(high));
+    job.inner = std::min(std::abs(low), std::abs(high));
+    if (job.outer < 1e-6) {
+        why = QStringLiteral("The profile lies along the axis.");
+        return false;
+    }
+    for (int k = 0; k < 3; ++k) {
+        job.axisPoint[k] = a[k];
+        job.axisDir[k] = d[k];
+    }
+    job.revolve = true;
+
+    double angle = spec.value(QStringLiteral("angle"), 360.0).toDouble();
+    if (spec.value(QStringLiteral("amount")).toString() == QLatin1String("distance"))
+        angle = spec.value(QStringLiteral("arc")).toDouble() / job.outer * 180 / M_PI;
+    if (std::abs(angle) < 1e-6) {
+        why = QStringLiteral("The angle can't be 0.");
+        return false;
+    }
+    if (std::abs(angle) > 360 + 1e-6) {
+        why = QStringLiteral("A revolve goes at most once round (360°).");
+        return false;
+    }
+    angle = std::clamp(angle, -360.0, 360.0);
+    // The start offset (owner, 2026-11-18): the whole turn moved round the axis, for a sketch that isn't on quite the
+    // right face. Degrees, or the arc along the outer curve; the amount, flip and symmetric are as they were.
+    double start = spec.value(QStringLiteral("start"), 0.0).toDouble();
+    if (spec.value(QStringLiteral("startAmount")).toString() == QLatin1String("distance"))
+        start = spec.value(QStringLiteral("startArc")).toDouble() / job.outer * 180 / M_PI;
+    if (!std::isfinite(start) || std::abs(start) > 360 + 1e-6) {
+        why = QStringLiteral("The start offset goes at most once round (360°).");
+        return false;
+    }
+    job.start = start;
+    ExtrudeSide side;
+    const QString op = spec.value(QStringLiteral("op1"), QStringLiteral("auto")).toString();
+    side.op = op.isEmpty() ? QStringLiteral("auto") : op;
+    for (const QVariant &v : spec.value(QStringLiteral("skip1")).toList())
+        side.skip.insert(v.toInt());
+    const bool symmetric = spec.value(QStringLiteral("mode")).toString() == QLatin1String("symmetric");
+    for (std::size_t i = 0; i < job.places.size(); ++i) {
+        side.from.push_back(start + (symmetric ? -std::abs(angle) / 2 : 0));
+        side.to.push_back(start + (symmetric ? std::abs(angle) / 2 : angle));
+    }
+    job.sides.push_back(side);
+    return true;
+}
+
+// GB-098: a point turned about the job's axis by `degrees` (right-handed about axisDir).
+static QVector3D turnedAbout(const double point[3], const double dir[3], const QVector3D &p, double degrees) {
+    const double t = degrees * M_PI / 180, c = std::cos(t), s = std::sin(t);
+    const double v[3] = {p.x() - point[0], p.y() - point[1], p.z() - point[2]};
+    const double dv = dir[0] * v[0] + dir[1] * v[1] + dir[2] * v[2];
+    const double cr[3] = {dir[1] * v[2] - dir[2] * v[1], dir[2] * v[0] - dir[0] * v[2], dir[0] * v[1] - dir[1] * v[0]};
+    double out[3];
+    for (int k = 0; k < 3; ++k)
+        out[k] = point[k] + v[k] * c + cr[k] * s + dir[k] * dv * (1 - c);
+    return QVector3D(float(out[0]), float(out[1]), float(out[2]));
+}
+
 omamake::BodyId Document::extrudeArea(const ExtrudeJob &job, std::size_t area, double from, double to, double taper) const {
+    if (job.revolve)       // GB-098: turned about the axis instead of pushed straight; all else is Extrude's
+        return m_engine->revolveOn(job.profiles[area], job.places[area], job.axisPoint, job.axisDir, from, to);
     const auto &[body, face] = job.faces[area];
     if (body && face >= 0)
         if (const omamake::BodyId t = m_engine->extrudeFace(omamake::BodyId(body), face, job.places[area], from, to, taper))
@@ -9574,6 +11267,44 @@ std::uint64_t meshContentKey(const omamake::Mesh &m) {
     return h ? h : 1;
 }
 
+// Points just outside a profile's sides (`gap` mm off, square to the side), at most `most` per loop: a body
+// there lies against the extrude's walls (a shaft drawn in its hole, a block beside a block) though nothing of it
+// is in front of or behind the profile. Taken at the loops' own points, which lie on the true curve (a chord's
+// middle sits inside an arc).
+std::vector<omamake::Point2> sideSpots(const omamake::Profile &profile, double gap, std::size_t most) {
+    std::vector<omamake::Point2> out;
+    const auto inside = [&](double u, double v) {
+        bool in = false;
+        for (const auto &loop : profile.loops)
+            for (std::size_t i = 0, k = loop.size() - 1; i < loop.size(); k = i++)
+                if ((loop[i].y > v) != (loop[k].y > v)
+                    && u < (loop[k].x - loop[i].x) * (v - loop[i].y) / (loop[k].y - loop[i].y) + loop[i].x)
+                    in = !in;
+        return in;
+    };
+    for (const auto &loop : profile.loops) {
+        const std::size_t n = loop.size();
+        if (n < 3)
+            continue;
+        const std::size_t step = std::max<std::size_t>(1, n / most);
+        for (std::size_t i = 0; i < n; i += step) {
+            const omamake::Point2 &p = loop[i], &a = loop[(i + n - 1) % n], &b = loop[(i + 1) % n];
+            // square to the side there (both neighbours' sides averaged), then which way is out of the profile
+            double nx = -(b.y - a.y), ny = b.x - a.x;
+            const double len = std::hypot(nx, ny);
+            if (len < 1e-12)
+                continue;
+            nx /= len, ny /= len;
+            if (inside(p.x + nx * gap, p.y + ny * gap))
+                nx = -nx, ny = -ny;
+            if (inside(p.x + nx * gap, p.y + ny * gap))
+                continue;   // a sliver: in both ways
+            out.push_back({p.x + nx * gap, p.y + ny * gap});
+        }
+    }
+    return out;
+}
+
 class MeshRays {
 public:
     explicit MeshRays(const omamake::Mesh &m) : m_mesh(m) {
@@ -9675,9 +11406,14 @@ std::shared_ptr<const MeshRays> raysFor(const void *doc, int id, const omamake::
 // body, and this runs again every time the distance changes.
 void Document::planExtrude(ExtrudeJob &job) {
     auto vec = [](const double *a) { return QVector3D(float(a[0]), float(a[1]), float(a[2])); };
+    std::vector<std::vector<omamake::Point2>> sides(job.profiles.size());
+    if (job.joinAll && !job.revolve)
+        for (std::size_t i = 0; i < job.profiles.size(); ++i)
+            sides[i] = sideSpots(job.profiles[i], 0.02, 24);
     std::map<int, std::shared_ptr<const MeshRays>> rays;   // each body's triangles as the ray sees them (kept: raysFor)
     for (ExtrudeSide &s : job.sides) {
         std::set<int> hit, touch;
+        QVector3D lo(INFINITY, INFINITY, INFINITY), hi(-INFINITY, -INFINITY, -INFINITY);   // the side's box (joinAll)
         for (std::size_t i = 0; i < job.places.size(); ++i) {
             const double from = s.from[i], to = s.to[i];
             if (std::abs(to - from) < 1e-9)
@@ -9686,10 +11422,37 @@ void Document::planExtrude(ExtrudeJob &job) {
             const QVector3D o = vec(pl.origin), x = vec(pl.x), y = vec(pl.y), n = QVector3D::crossProduct(x, y).normalized();
             const std::vector<omamake::Point2> spots = insidePoints(job.profiles[i]);
             const double way = to > from ? 1 : -1, length = std::abs(to - from);
-            const double behind = from - way * std::min(0.02, length * 0.1);
+            // GB-098: a revolve's from/to are degrees; "just behind its start" is still about 0.02 mm, at its outer curve.
+            const double behind = from - way * std::min(job.revolve ? 0.02 / job.outer * 180 / M_PI : 0.02, length * 0.1);
+            const auto along = [&](const QVector3D &flat, double t) {
+                return job.revolve ? turnedAbout(job.axisPoint, job.axisDir, flat, t) : flat + n * float(t);
+            };
+            // Where along the extrude its sides are looked beside (joinAll): spread along it, just inside both ends, and
+            // either side of the sketch's plane when the extrude crosses it (a symmetric one through a thin plate).
+            std::vector<double> levels;
+            if (job.joinAll && !job.revolve) {
+                for (const omamake::Point2 &p : job.profiles[i].loops.empty() ? std::vector<omamake::Point2>{} : job.profiles[i].loops.front())
+                    for (const double t : {from, to}) {
+                        const QVector3D q = along(o + x * float(p.x) + y * float(p.y), t);
+                        for (int k = 0; k < 3; ++k) {
+                            lo[k] = std::min(lo[k], q[k]);
+                            hi[k] = std::max(hi[k], q[k]);
+                        }
+                    }
+                const double e = std::min(0.05, length * 0.1);
+                for (const double f : {0.1, 0.25, 0.5, 0.75, 0.9})
+                    levels.push_back(from + (to - from) * f);
+                levels.push_back(from + way * e);
+                levels.push_back(to - way * e);
+                if (std::min(from, to) < -e && std::max(from, to) > e) {
+                    levels.push_back(e);
+                    levels.push_back(-e);
+                }
+            }
             for (const auto &[id, named] : m_bodies) {
                 Q_UNUSED(named)
-                if (m_hidden.count(QStringLiteral("b%1").arg(id)))
+                // Hidden, or outside the active component (owner, 2026-11-19): never cut or joined.
+                if (m_hidden.count(QStringLiteral("b%1").arg(id)) || !bodyInActive(id))
                     continue;
                 std::shared_ptr<const MeshRays> &body = rays[id];
                 if (!body)
@@ -9698,11 +11461,21 @@ void Document::planExtrude(ExtrudeJob &job) {
                 for (const omamake::Point2 &p : spots) {
                     const QVector3D flat = o + x * float(p.x) + y * float(p.y);
                     for (const double f : {0.02, 0.25, 0.5, 0.75, 0.98})
-                        in = in || body->inside(flat + n * float(from + (to - from) * f));
+                        in = in || body->inside(along(flat, from + (to - from) * f));
                     if (in)
                         break;
-                    against = against || body->inside(flat + n * float(behind));
+                    against = against || body->inside(along(flat, behind));
                 }
+                // A body beside the extrude, against its walls (joinAll steps): the shaft in its hole, the block beside
+                // a block. 0.02 mm out from the profile's sides, as far as the check behind its start looks.
+                if (!in && !against && job.joinAll && !job.revolve)
+                    for (const omamake::Point2 &p : sides[i]) {
+                        const QVector3D flat = o + x * float(p.x) + y * float(p.y);
+                        for (const double t : levels)
+                            against = against || body->inside(along(flat, t));
+                        if (against)
+                            break;
+                    }
                 if (in)
                     hit.insert(id);
                 else if (against)
@@ -9711,6 +11484,27 @@ void Document::planExtrude(ExtrudeJob &job) {
         }
         s.hits.assign(hit.begin(), hit.end());
         s.touches.assign(touch.begin(), touch.end());
+        // joinAll: the other bodies whose box meets the side's (0.01 mm slack): Join asks the engine whether each
+        // really touches or crosses the new solid (a shaft the spots slipped past).
+        s.nearby.clear();
+        if (job.joinAll && !job.revolve && lo[0] <= hi[0])
+            for (const auto &[id, named] : m_bodies) {
+                Q_UNUSED(named)
+                if (hit.count(id) || touch.count(id) || m_hidden.count(QStringLiteral("b%1").arg(id)) || !bodyInActive(id))
+                    continue;
+                const omamake::Mesh &m = bodyMesh(id);
+                bool apart = m.positions.size() < 3;
+                for (int k = 0; k < 3 && !apart; ++k) {
+                    float a = INFINITY, b = -INFINITY;
+                    for (std::size_t j = std::size_t(k); j < m.positions.size(); j += 3) {
+                        a = std::min(a, m.positions[j]);
+                        b = std::max(b, m.positions[j]);
+                    }
+                    apart = a > hi[k] + 0.01f || b < lo[k] - 0.01f;
+                }
+                if (!apart)
+                    s.nearby.push_back(id);
+            }
         s.resolved = s.op != QLatin1String("auto") ? s.op
                    : !hit.empty() ? QStringLiteral("cut")
                    : !touch.empty() ? QStringLiteral("join") : QStringLiteral("new");
@@ -9764,8 +11558,11 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
     for (const auto &[id, named] : m_bodies)
         was[id] = named.name;
     std::map<int, omamake::BodyId> current;      // body as it was -> the solid it is now
-    auto currentOf = [&](int id) { return current.count(id) ? current[id] : omamake::BodyId(id); };
+    std::map<int, int> into;                     // a body joined into another (joinAll) -> that body
+    auto home = [&](int id) { while (into.count(id)) id = into[id]; return id; };
+    auto currentOf = [&](int id) { id = home(id); return current.count(id) ? current[id] : omamake::BodyId(id); };
     auto replace = [&](int original, omamake::BodyId result) {
+        original = home(original);
         if (current.count(original))
             m_engine->release(current[original]);   // an in-between result
         current[original] = result;
@@ -9798,6 +11595,9 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
         return named.isEmpty() ? QStringLiteral("none") : named.join(QStringLiteral(", "));
     };
     step(QStringLiteral("extrude: %1 area(s), %2 side(s)").arg(job.places.size()).arg(job.sides.size()));
+    if (job.revolve)
+        step(QStringLiteral("revolve: about the axis through %1 along %2; outer radius %3 mm; spans below are degrees")
+                 .arg(xyz(job.axisPoint), xyz(job.axisDir)).arg(job.outer, 0, 'f', 6));
     step(job.fuzzy ? QStringLiteral("Fuzzy profile: on (if a body's cut, join or intersect can't be built exactly, tried again with points %1 mm apart taken as one)").arg(kFuzzyProfile)
                    : QStringLiteral("Fuzzy profile: off"));
     for (std::size_t i = 0; i < job.places.size(); ++i) {
@@ -9841,7 +11641,7 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
         for (std::size_t k = 0; k < tools.size(); ++k) {
             const std::size_t area = areas[k];
             // Face numbers are the body's as it was: only while nothing else has changed it.
-            if (now == omamake::BodyId(id) && job.faces[area].first == id && job.faces[area].second >= 0
+            if (!job.revolve && now == omamake::BodyId(id) && job.faces[area].first == id && job.faces[area].second >= 0
                 && std::abs(s.taper) < 1e-9 && std::abs(s.from[area]) < 1e-9) {
                 std::string why;
                 if (const omamake::BodyId moved = m_engine->pushFace(now, job.faces[area].second, job.places[area], s.to[area], why)) {
@@ -9866,6 +11666,17 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
         return r;
     };
 
+    // joinAll, Join picked with nothing found by the spots: any nearby body the new solid really touches.
+    auto touchesNearby = [&](const ExtrudeSide &s, const std::vector<omamake::BodyId> &tools) {
+        if (!job.joinAll)
+            return false;
+        for (const int id : s.nearby)
+            if (!s.skip.count(id))
+                for (const omamake::BodyId t : tools)
+                    if (m_engine->gap(currentOf(id), t, 1e-3) < 1e-6)
+                        return true;
+        return false;
+    };
     for (std::size_t si = 0; si < job.sides.size(); ++si) {
         const ExtrudeSide &s = job.sides[si];
         std::vector<std::size_t> areas;
@@ -9876,7 +11687,10 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
         // A taper's walls lean, and a body's own face pushed as it is (extrudeFace) has no profile: both stay exact.
         ExtrudeJob cleared;
         const ExtrudeJob *use = &job;
-        if (s.resolved == QLatin1String("cut") && std::abs(s.taper) < 1e-9) {
+        // GB-098: a revolve's walls turn about its axis, not straight pushes, so (as a taper's) they stay exact.
+        if (s.resolved == QLatin1String("cut") && job.revolve)
+            step(QStringLiteral("side %1: wall clearance: not used for a revolve (its walls turn about the axis)").arg(si));
+        if (s.resolved == QLatin1String("cut") && std::abs(s.taper) < 1e-9 && !job.revolve) {
             std::vector<omamake::BodyId> targets;
             for (const int id : s.hits)
                 if (!s.skip.count(id))
@@ -9884,8 +11698,11 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
             if (!targets.empty()) {
                 cleared = job;
                 QStringList said;
+                // A face is pushed as it is by the Heavy engine (extrudeFace: no profile to move); the Lite engine has
+                // no such push and builds it from the face's outline (faceProfile), so there it is cleared as well.
+                const bool facesPushed = m_engine->name().rfind("Lite", 0) != 0;
                 for (std::size_t i = 0; i < cleared.places.size(); ++i) {
-                    if ((job.faces[i].first && job.faces[i].second >= 0) || std::abs(s.to[i] - s.from[i]) < 1e-9)
+                    if ((facesPushed && job.faces[i].first && job.faces[i].second >= 0) || std::abs(s.to[i] - s.from[i]) < 1e-9)
                         continue;
                     const std::string r = m_engine->clearWalls(cleared.profiles[i], cleared.places[i], s.from[i], s.to[i], targets, kWallClearance);
                     if (!r.empty())
@@ -10006,20 +11823,64 @@ Document::ExtrudeResult Document::computeExtrude(const ExtrudeJob &job) const {
                 spent.push_back({QStringLiteral("side %1, tool %2 (area %3)").arg(si).arg(k).arg(k < areas.size() ? int(areas[k]) : -1), tools[k]});
             continue;
         }
-        if (op == QLatin1String("join") && (!s.touches.empty() || !s.hits.empty())) {
-            const int target = !s.touches.empty() ? s.touches.front() : s.hits.front();
+        if (op == QLatin1String("join") && (!s.touches.empty() || !s.hits.empty() || touchesNearby(s, tools))) {
+            // joinAll: every body it touches or reaches, each once (one already joined into another counts as that one)
+            std::vector<int> targets;
+            for (const std::vector<int> *list : {&s.touches, &s.hits})
+                for (const int id : *list)
+                    if (std::find(targets.begin(), targets.end(), home(id)) == targets.end())
+                        targets.push_back(home(id));
+            if (!job.joinAll)
+                targets.resize(1);
+            else
+                for (const int id : s.nearby) {
+                    if (s.skip.count(id) || std::find(targets.begin(), targets.end(), home(id)) != targets.end())
+                        continue;
+                    for (const omamake::BodyId t : tools)
+                        if (m_engine->gap(currentOf(id), t, 1e-3) < 1e-6) {
+                            step(QStringLiteral("side %1: %2 (body %3) touches it too (its box met the extrude's)").arg(si).arg(was[id]).arg(id));
+                            targets.push_back(home(id));
+                            break;
+                        }
+                }
+            const int target = targets.front();
             if (const omamake::BodyId fused = applyAll(s, target, tools, areas, omamake::Combine::Join)) {
                 reached.insert(target);
                 step(QStringLiteral("side %1: join to %2 (body %3): done, now solid %4").arg(si).arg(was[target]).arg(target).arg(fused));
                 replace(target, fused);
+                if (targets.size() > 1) {
+                    // The others joined in too, in one Boolean, and gone as bodies of their own (owner, 2026-11-21:
+                    // "if it's a selection of 21 bodies it should join the new body with all of those").
+                    std::vector<omamake::BodyId> others;
+                    for (std::size_t k = 1; k < targets.size(); ++k)
+                        others.push_back(currentOf(targets[k]));
+                    if (const omamake::BodyId all = m_engine->combine(fused, others, omamake::Combine::Join, job.fuzzy ? kFuzzyProfile : 0)) {
+                        step(QStringLiteral("side %1: and %2 more bodies joined in: done, now solid %3").arg(si).arg(others.size()).arg(all));
+                        replace(target, all);
+                        for (std::size_t k = 1; k < targets.size(); ++k) {
+                            const int t = targets[k];
+                            reached.insert(t);
+                            if (current.count(t)) {      // an in-between result of this extrude's: let go
+                                spent.push_back({QStringLiteral("side %1, %2 before it was joined in").arg(si).arg(was[t]), current[t]});
+                                current.erase(t);
+                            }
+                            into[t] = target;
+                            out.absorbed.push_back({t, target});
+                        }
+                    } else {
+                        failedOn(targets[1]);
+                        out.notes << QStringLiteral("It was joined to %1, but the other bodies it touches couldn't be joined in.").arg(was[target]);
+                    }
+                }
             } else
                 failedOn(target);
             sayFailed("join");
             for (std::size_t k = 0; k < tools.size(); ++k)
                 spent.push_back({QStringLiteral("side %1, tool %2 (area %3)").arg(si).arg(k).arg(k < areas.size() ? int(areas[k]) : -1), tools[k]});
-            if (s.touches.size() + s.hits.size() > 1)
+            if (!job.joinAll && s.touches.size() + s.hits.size() > 1)
                 out.notes << QStringLiteral("It touches more than one body; it was joined to %1 only.").arg(was[target]);
-            out.summary << QStringLiteral("join %1").arg(was[target]);
+            out.summary << (targets.size() > 1 && !out.absorbed.empty() ? QStringLiteral("join %1 and %2 more").arg(was[target]).arg(targets.size() - 1)
+                                                                       : QStringLiteral("join %1").arg(was[target]));
             continue;
         }
         if (op == QLatin1String("join"))
@@ -10290,6 +12151,30 @@ QVariantMap Document::applyExtrude(ExtrudeResult &&r, const QVariantMap &spec) {
         m_meshCache[id] = std::move(mesh);
     for (const auto &[original, now] : r.swaps)
         swapBody(original, omamake::BodyId(now));
+    // Bodies joined into another (joinAll): out of the Browser, their solids kept for Ctrl+Z (as a swap's old solid
+    // is, the pair (body, 0) in m_extrudeKeep); what they were called and where, in the step's record.
+    QJsonArray absorbed;
+    for (const auto &[id, target] : r.absorbed) {
+        const auto named = m_bodies.find(id);
+        if (named == m_bodies.end())
+            continue;
+        const QString key = QStringLiteral("b%1").arg(id);
+        int at = 0;
+        for (const Component &c : m_components)
+            if (c.id == named->second.component)
+                at = int(std::find(c.bodies.begin(), c.bodies.end(), id) - c.bodies.begin());
+        absorbed.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("into"), target}, {QStringLiteral("name"), named->second.name},
+                                    {QStringLiteral("component"), named->second.component}, {QStringLiteral("at"), at},
+                                    {QStringLiteral("hidden"), bool(m_hidden.count(key))}, {QStringLiteral("imported"), named->second.imported}});
+        for (Component &c : m_components)
+            c.bodies.erase(std::remove(c.bodies.begin(), c.bodies.end(), id), c.bodies.end());
+        m_bodies.erase(named);
+        m_hidden.erase(key);
+        if (int(m_body) == id)
+            m_body = m_bodies.empty() ? 0 : omamake::BodyId(m_bodies.rbegin()->first);
+    }
+    if (!absorbed.isEmpty())
+        emit structureChanged();
     for (const auto &[component, groups] : r.made) {
         int into = m_active;
         if (component) {
@@ -10337,6 +12222,8 @@ QVariantMap Document::applyExtrude(ExtrudeResult &&r, const QVariantMap &spec) {
     }
     const int token = m_extrudeToken++;
     m_extrudeKeep[token] = r.swaps;
+    for (const QJsonValue &v : absorbed)
+        m_extrudeKeep[token].push_back({v.toObject().value(QStringLiteral("id")).toInt(), 0});
 
     QJsonObject action{{QStringLiteral("type"), QStringLiteral("extrude")}, {QStringLiteral("token"), token},
                        {QStringLiteral("created"), created}, {QStringLiteral("components"), components},
@@ -10348,7 +12235,10 @@ QVariantMap Document::applyExtrude(ExtrudeResult &&r, const QVariantMap &spec) {
     for (const auto &[was, now] : r.swaps)
         swaps.append(QJsonArray{was, now});
     action.insert(QStringLiteral("swaps"), swaps);
-    record(action, QStringLiteral("Extrude: %1").arg(r.summary.join(QStringLiteral("; "))));
+    if (!absorbed.isEmpty())
+        action.insert(QStringLiteral("absorbed"), absorbed);
+    record(action, (spec.value(QStringLiteral("kind")).toString() == QLatin1String("revolve") ? QStringLiteral("Revolve: %1") : QStringLiteral("Extrude: %1"))
+                       .arg(r.summary.join(QStringLiteral("; "))));
     refreshMesh();
     emit changed();
     emit structureChanged();
@@ -10390,13 +12280,17 @@ QVariantMap Document::extrudeInBackground(const QVariantMap &spec) {
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), QStringLiteral("Still working on the last one.")}};
     ExtrudeJob job;
     QString why;
-    if (!readExtrude(spec, job, why))
+    if (!readExtrude(spec, job, why)) {
+        // Never only on the status line: the reason and everything asked, in the log too (owner, 2026-11-26).
+        qInfo().noquote() << QStringLiteral("extrude: refused before it started: %1 | asked: %2")
+                                 .arg(why, QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(spec)).toJson(QJsonDocument::Compact)));
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), why}};
+    }
     for (const auto &body : m_bodies)   // the bodies' meshes are kept here, so the worker only reads them
         if (!m_hidden.count(QStringLiteral("b%1").arg(body.first)))
             bodyMesh(body.first);
     m_working = true;
-    m_workingWhat = QStringLiteral("Extruding");
+    m_workingWhat = job.revolve ? QStringLiteral("Revolving") : QStringLiteral("Extruding");
     emit workingChanged();
     QThread *worker = QThread::create([this, job = std::move(job), spec]() mutable {
         const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
@@ -10412,6 +12306,8 @@ QVariantMap Document::extrudeInBackground(const QVariantMap &spec) {
             emit workingChanged();
             QVariantMap result = applyExtrude(std::move(r), spec);
             result.insert(QStringLiteral("seconds"), seconds);
+            if (spec.value(QStringLiteral("kind")).toString() == QLatin1String("revolve"))
+                result.insert(QStringLiteral("revolve"), true);   // GB-098: RevolveTool's, not ExtrudeTool's
             emit extrudeFinished(result);
         }, Qt::QueuedConnection);
     });
@@ -10932,7 +12828,7 @@ void appendMesh(omamake::Mesh &out, const omamake::Mesh &m) {
 // Which straight prism a side's solid is (GB-088): 0 when it isn't one (a taper, areas on different planes or
 // with different lengths, no length), else a number naming its shape and its way (not its length).
 std::uint64_t Document::prismKey(const ExtrudeJob &job, int side, QVector3D &o, QVector3D &n, double &from, double &to) {
-    if (side < 0 || std::size_t(side) >= job.sides.size() || job.places.empty())
+    if (side < 0 || std::size_t(side) >= job.sides.size() || job.places.empty() || job.revolve)   // GB-098: no prism
         return 0;
     const ExtrudeSide &s = job.sides[std::size_t(side)];
     if (std::abs(s.taper) > 1e-9 || s.from.size() < job.places.size() || s.to.size() < job.places.size())
@@ -11365,6 +13261,182 @@ QVariantMap Document::extrudeFrame(const QVariantMap &spec) {
             {QStringLiteral("reach1"), reach1}, {QStringLiteral("reach2"), reach2}};
 }
 
+QVariantMap Document::revolveFrame(const QVariantMap &spec) {
+    ExtrudeJob job;
+    QString why;
+    if (!readExtrude(spec, job, why) || !job.revolve)
+        return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), why.isEmpty() ? QStringLiteral("Not a revolve.") : why}};
+    // The axis drawn over the profile's reach along it (a little past each end), the profile's middle, and the
+    // turn as worked out: its angle and the arc it makes on the outer curve.
+    double lo = INFINITY, hi = -INFINITY, mid[3] = {0, 0, 0};
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < job.places.size(); ++i) {
+        const omamake::Placement &p = job.places[i];
+        for (const auto &q : job.profiles[i].loops.front()) {
+            double t = 0;
+            for (int k = 0; k < 3; ++k) {
+                const double w = p.origin[k] + p.x[k] * q.x + p.y[k] * q.y;
+                t += (w - job.axisPoint[k]) * job.axisDir[k];
+                mid[k] += w;
+            }
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+            ++count;
+        }
+    }
+    const double pad = 0.15 * std::max(hi - lo, job.outer);
+    QVector3D ends[2], middle;
+    for (int e = 0; e < 2; ++e) {
+        const double t = e ? hi + pad : lo - pad;
+        ends[e] = QVector3D(float(job.axisPoint[0] + job.axisDir[0] * t), float(job.axisPoint[1] + job.axisDir[1] * t),
+                            float(job.axisPoint[2] + job.axisDir[2] * t));
+    }
+    middle = QVector3D(float(mid[0] / double(count)), float(mid[1] / double(count)), float(mid[2] / double(count)));
+    const ExtrudeSide &s = job.sides.front();
+    const double angle = s.to.front() - s.from.front();
+    const omamake::Placement &f = job.places.front();
+    const QVector3D normal = QVector3D::crossProduct(QVector3D(float(f.x[0]), float(f.x[1]), float(f.x[2])),
+                                                     QVector3D(float(f.y[0]), float(f.y[1]), float(f.y[2]))).normalized();
+    // The start handle (owner, 2026-11-18): on the outer curve, at the profile's farthest point from the axis turned
+    // by the start offset, pointing the way a positive offset turns; and the axis itself, for the tool's drag.
+    const QVector3D ap(float(job.axisPoint[0]), float(job.axisPoint[1]), float(job.axisPoint[2])),
+        ad(float(job.axisDir[0]), float(job.axisDir[1]), float(job.axisDir[2]));
+    QVector3D far = middle;
+    double farR = -1;
+    for (std::size_t i = 0; i < job.places.size(); ++i) {
+        const omamake::Placement &p = job.places[i];
+        for (const auto &loop : job.profiles[i].loops)
+            for (const auto &q : loop) {
+                const QVector3D w(float(p.origin[0] + p.x[0] * q.x + p.y[0] * q.y), float(p.origin[1] + p.x[1] * q.x + p.y[1] * q.y),
+                                  float(p.origin[2] + p.x[2] * q.x + p.y[2] * q.y));
+                const QVector3D v = w - ap;
+                const double r = (v - ad * QVector3D::dotProduct(v, ad)).length();
+                if (r > farR + 1e-9) {
+                    farR = r;
+                    far = w;
+                }
+            }
+    }
+    const QVector3D handle = turnedAbout(job.axisPoint, job.axisDir, far, job.start);
+    const QVector3D foot = ap + ad * QVector3D::dotProduct(handle - ap, ad);
+    const QVector3D tangent = QVector3D::crossProduct(ad, handle - foot).normalized();
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("outer"), job.outer}, {QStringLiteral("angle"), angle},
+            {QStringLiteral("arc"), angle * M_PI / 180 * job.outer}, {QStringLiteral("axisFrom"), ends[0]},
+            {QStringLiteral("axisTo"), ends[1]}, {QStringLiteral("middle"), middle}, {QStringLiteral("normal"), normal},
+            {QStringLiteral("start"), job.start}, {QStringLiteral("startArc"), job.start * M_PI / 180 * job.outer},
+            {QStringLiteral("handle"), handle}, {QStringLiteral("handleFoot"), foot}, {QStringLiteral("tangent"), tangent},
+            {QStringLiteral("axisPoint"), ap}, {QStringLiteral("axisDir"), ad}};
+}
+
+// Revolve's own axis pick (owner, 2026-11-19). First, a line by itself in a profile's sketch: a normal,
+// construction or projected line touching and crossing nothing else drawn there (no shared end, no other line, arc
+// or curve within a hair of it) is there to be turned about. Else the origin axis the profile is drawn against (in
+// its plane, the profile touching it). Only when exactly one of the kind fits, and it makes a revolve; else none, and
+// the user picks. The 360° and the ✕ to take it back are the tool's.
+namespace {
+using Flat2 = SketchGeometry::Point;
+double toSegment(const Flat2 &p, const Flat2 &a, const Flat2 &b) {
+    const double dx = b.u - a.u, dy = b.v - a.v, l2 = dx * dx + dy * dy;
+    const double t = l2 > 0 ? std::clamp(((p.u - a.u) * dx + (p.v - a.v) * dy) / l2, 0.0, 1.0) : 0;
+    return std::hypot(p.u - a.u - dx * t, p.v - a.v - dy * t);
+}
+double segmentGap(const Flat2 &a, const Flat2 &b, const Flat2 &c, const Flat2 &d) {
+    const auto side = [](const Flat2 &p, const Flat2 &q, const Flat2 &r) { return (q.u - p.u) * (r.v - p.v) - (q.v - p.v) * (r.u - p.u); };
+    const double d1 = side(a, b, c), d2 = side(a, b, d), d3 = side(c, d, a), d4 = side(c, d, b);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
+        return 0;                                           // they cross
+    return std::min({toSegment(a, c, d), toSegment(b, c, d), toSegment(c, a, b), toSegment(d, a, b)});
+}
+// The sketch's lines that stand alone (helpers left out).
+std::vector<int> loneLines(const SketchGeometry &g) {
+    std::vector<std::pair<int, std::vector<Flat2>>> parts;     // line id (0: not a line) and its chain
+    for (const auto &[id, l] : g.lines)
+        if (!g.helperLines.count(id) && g.points.count(l.a) && g.points.count(l.b))
+            parts.push_back({id, {g.points.at(l.a), g.points.at(l.b)}});
+    for (const auto &[id, a] : g.arcs)
+        if (!g.helperArcs.count(id))
+            for (const auto &chain : g.arcPath(id))
+                parts.push_back({0, chain});
+    for (const auto &[id, k] : g.curves) {
+        Q_UNUSED(k)
+        for (const auto &chain : g.curvePath(id))
+            parts.push_back({0, chain});
+    }
+    std::vector<int> out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (!parts[i].first)
+            continue;
+        const Flat2 &a = parts[i].second[0], &b = parts[i].second[1];
+        const double tol = 1e-4 + 1e-7 * std::hypot(b.u - a.u, b.v - a.v);
+        bool alone = true;
+        for (std::size_t j = 0; j < parts.size() && alone; ++j) {
+            if (j == i)
+                continue;
+            const auto &c = parts[j].second;
+            for (std::size_t k = 0; k + 1 < c.size() && alone; ++k)
+                alone = segmentGap(a, b, c[k], c[k + 1]) > tol;
+            if (c.size() == 1)
+                alone = alone && toSegment(c[0], a, b) > tol;
+        }
+        if (alone)
+            out.push_back(parts[i].first);
+    }
+    return out;
+}
+}
+
+QVariantMap Document::revolveAutoAxis(const QVariantMap &spec) {
+    const auto works = [&](const QVariantMap &axis, double *inner) {
+        QVariantMap s = spec;
+        s.insert(QStringLiteral("kind"), QStringLiteral("revolve"));
+        s.insert(QStringLiteral("axis"), axis);
+        s.insert(QStringLiteral("amount"), QStringLiteral("angle"));
+        s.insert(QStringLiteral("angle"), 360.0);
+        s.insert(QStringLiteral("start"), 0.0);
+        s.remove(QStringLiteral("startAmount"));
+        ExtrudeJob job;
+        QString why;
+        if (!readExtrude(s, job, why) || !job.revolve)
+            return false;
+        if (inner)
+            *inner = job.inner;
+        return true;
+    };
+    std::set<int> sketches;
+    for (const QVariant &v : spec.value(QStringLiteral("areas")).toList()) {
+        const QVariantMap a = v.toMap();
+        if (a.value(QStringLiteral("kind")).toString() == QLatin1String("sketch"))
+            sketches.insert(a.value(QStringLiteral("sketch")).toInt());
+    }
+    QVariantList lines;
+    for (const int id : sketches) {
+        const auto found = m_sketches.find(id);
+        if (found == m_sketches.end())
+            continue;
+        for (const int line : loneLines(found->second.geometry)) {
+            const QVariantMap axis{{QStringLiteral("kind"), QStringLiteral("sketch_line")}, {QStringLiteral("sketch"), id},
+                                   {QStringLiteral("index"), line}};
+            if (works(axis, nullptr))
+                lines.push_back(axis);
+        }
+    }
+    if (lines.size() == 1)
+        return {{QStringLiteral("axis"), lines.front()}, {QStringLiteral("why"), QStringLiteral("line")}};
+    if (lines.size() > 1)
+        return {{QStringLiteral("why"), QStringLiteral("several lines")}};
+    QVariantList against;
+    for (const char *name : {"X", "Y", "Z"}) {
+        const QVariantMap axis{{QStringLiteral("kind"), QStringLiteral("origin")}, {QStringLiteral("name"), QString::fromLatin1(name)},
+                               {QStringLiteral("part"), QStringLiteral("axis")}, {QStringLiteral("index"), -1}};
+        double inner = 1;
+        if (works(axis, &inner) && inner < 1e-4)
+            against.push_back(axis);
+    }
+    if (against.size() == 1)
+        return {{QStringLiteral("axis"), against.front()}, {QStringLiteral("why"), QStringLiteral("origin")}};
+    return {{QStringLiteral("why"), against.isEmpty() ? QStringLiteral("none") : QStringLiteral("several origin axes")}};
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Model Chamfer (owner, 2026-11-08): Fusion's whole Chamfer (selection sets, Equal Distance, Two Distances,
 // Distance and Angle, edges, faces or features, Flip, Tangent Chain, Corner Type Chamfer/Miter/Blend), and where
@@ -11510,7 +13582,73 @@ int Document::findEdge(int body, int edge, const QVariantList &at) const {
     return best;
 }
 
+// Thread (Hole/Thread phase 2, owner 2026-11-20): a step of the same make as Chamfer (its sets' faces followed
+// the same way through edits, undo and reopening), each set one thread on the round faces it names: the
+// thread's outline (one pitch of what to cut, x from the axis, y along it, mm), pitch, starts, hand, span from
+// the open end, the size the face is made first, and a clearance bore.
+static bool readThread(const QVariantMap &spec, std::map<int, std::vector<omamake::ThreadCut>> &out, int &faces, int &lost,
+                       const std::function<bool(int)> &have, QString &why) {
+    for (const QVariant &sv : spec.value(QStringLiteral("sets")).toList()) {
+        const QVariantMap set = sv.toMap();
+        omamake::ThreadCut c;
+        c.pitch = set.value(QStringLiteral("pitch")).toDouble();
+        c.starts = std::max(1, set.value(QStringLiteral("starts"), 1).toInt());
+        c.leftHand = set.value(QStringLiteral("left")).toBool();
+        c.from = set.value(QStringLiteral("from")).toDouble();
+        c.to = set.value(QStringLiteral("to")).toDouble();
+        c.radiusTo = set.value(QStringLiteral("radiusTo")).toDouble();
+        c.boreRadius = set.value(QStringLiteral("boreRadius")).toDouble();
+        c.boreTopRadius = set.value(QStringLiteral("boreTopRadius")).toDouble();
+        c.headTo = set.value(QStringLiteral("headTo")).toDouble();
+        c.clearRadius = set.value(QStringLiteral("clearRadius")).toDouble();
+        c.chamfer = set.value(QStringLiteral("chamfer")).toBool();
+        c.ends = set.value(QStringLiteral("ends")).toBool();
+        c.chamferSize = set.value(QStringLiteral("chamferSize")).toDouble();
+        c.headJoin = set.value(QStringLiteral("headJoin")).toInt();
+        c.joinSize = set.value(QStringLiteral("joinSize")).toDouble();
+        c.runoutDepth = set.value(QStringLiteral("runoutDepth")).toDouble();
+        c.runoutWidth = set.value(QStringLiteral("runoutWidth")).toDouble();
+        for (const QVariant &p : set.value(QStringLiteral("profile")).toList()) {
+            const QVariantList xy = p.toList();
+            if (xy.size() == 2)
+                c.profile.push_back({xy[0].toDouble(), xy[1].toDouble()});
+        }
+        if (!(c.pitch > 0) || c.profile.size() < 3) {
+            why = QStringLiteral("A thread needs its size picked.");
+            return false;
+        }
+        for (const QVariant &v : set.value(QStringLiteral("faces")).toList()) {
+            const QVariantMap ref = v.toMap();
+            const int body = ref.value(QStringLiteral("body")).toInt();
+            if (!have(body)) {
+                ++lost;
+                continue;
+            }
+            omamake::ThreadCut one = c;
+            one.face = ref.value(QStringLiteral("face"), -1).toInt();
+            one.fromEnd = ref.value(QStringLiteral("fromEnd")).toBool();
+            out[body].push_back(one);
+            ++faces;
+        }
+    }
+    if (out.empty()) {
+        why = lost ? QStringLiteral("The picked holes and shafts aren't on the model any more.") : QStringLiteral("Pick the holes or shafts to thread.");
+        return false;
+    }
+    return true;
+}
+
 bool Document::readChamfer(const QVariantMap &spec, ChamferJob &job, QString &why) const {
+    if (spec.value(QStringLiteral("thread")).toBool()) {
+        job.thread = true;
+        if (!readThread(spec, job.threads, job.faces, job.lost, [this](int b) { return m_bodies.count(b) > 0; }, why))
+            return false;
+        for (const auto &[body, list] : job.threads) {
+            job.perBody[body];                       // the bodies it works on (the rewind and the counts read these)
+            job.names[body] = m_bodies.count(body) ? m_bodies.at(body).name : QStringLiteral("a body");
+        }
+        return true;
+    }
     const QString corner = spec.value(QStringLiteral("corner")).toString();
     job.corner = corner == QLatin1String("miter") ? omamake::ChamferCorner::Miter
                : corner == QLatin1String("blend") ? omamake::ChamferCorner::Blend : omamake::ChamferCorner::Chamfer;
@@ -11629,6 +13767,26 @@ bool Document::readChamfer(const QVariantMap &spec, ChamferJob &job, QString &wh
 
 Document::ChamferResult Document::computeChamfer(const ChamferJob &job) const {
     ChamferResult r;
+    if (job.thread) {
+        for (const auto &[body, cuts] : job.threads) {
+            r.edges += int(cuts.size());
+            std::string why;
+            const auto t0 = std::chrono::steady_clock::now();
+            const omamake::BodyId made = m_engine->thread(omamake::BodyId(body), cuts, why);
+            const auto t1 = std::chrono::steady_clock::now();
+            const QString name = job.names.count(body) ? job.names.at(body) : QStringLiteral("a body");
+            if (!made) {
+                r.skipped << name;
+                r.notes << QStringLiteral("%1 couldn't be threaded: %2.").arg(name, QString::fromStdString(why));
+                continue;
+            }
+            r.swaps.push_back({body, int(made)});
+            r.meshes[int(made)] = m_engine->mesh(made);
+            std::fprintf(stderr, "done: threaded %.2f s, meshed %.2f s (%zu triangles)\n", std::chrono::duration<double>(t1 - t0).count(),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count(), r.meshes[int(made)].indices.size() / 3);
+        }
+        return r;
+    }
     for (const auto &[body, edges] : job.perBody) {
         for (const auto &e : edges)
             ++(e.point >= 0 ? r.points : r.edges);
@@ -11663,27 +13821,99 @@ Document::ChamferResult Document::computeChamfer(const ChamferJob &job) const {
     return r;
 }
 
-QVariantMap Document::applyChamfer(ChamferResult &&r, const QVariantMap &spec, int lost) {
+// The same reason for many bodies said once, with the bodies named up to three ("Body1, Body2, Body3 and 19 more
+// couldn't be threaded: ..."), and two reasons at most: one line a toast can be read in (owner, 2026-11-20: "a
+// hugely long toast message about it I couldn't read fast enough"). The whole list stays in the log.
+static QString shortNotes(const QStringList &notes) {
+    for (const QString &n : notes)
+        qInfo().noquote() << "note:" << n;
+    QStringList order;
+    std::map<QString, std::pair<QString, QStringList>> byWhy;   // the reason: (how it's put, the names)
+    for (const QString &n : notes) {
+        static const QRegularExpression named(QStringLiteral("^(.+?) (couldn't be (?:threaded|filleted|chamfered)): (.*)$"));
+        const QRegularExpressionMatch m = named.match(n);
+        const QString key = m.hasMatch() ? m.captured(2) + QStringLiteral(": ") + m.captured(3) : n;
+        if (!byWhy.count(key))
+            order << key;
+        auto &[put, names] = byWhy[key];
+        put = m.hasMatch() ? key : n;
+        if (m.hasMatch())
+            names << m.captured(1);
+    }
+    QStringList out;
+    for (int i = 0; i < order.size() && i < 2; ++i) {
+        const auto &[put, names] = byWhy.at(order[i]);
+        QString said = put;
+        if (said.size() > 160)
+            said = said.left(157).trimmed() + QStringLiteral("...");
+        if (!names.isEmpty()) {
+            QString who = names.mid(0, 3).join(QStringLiteral(", "));
+            if (names.size() > 3)
+                who += QStringLiteral(" and %1 more").arg(names.size() - 3);
+            said = who + QLatin1Char(' ') + said;
+        }
+        out << said;
+    }
+    if (order.size() > 2)
+        out << QStringLiteral("(%1 more reasons in the log.)").arg(order.size() - 2);
+    return out.join(QLatin1Char(' '));
+}
+
+QVariantMap Document::applyChamfer(ChamferResult &&r, const QVariantMap &given, int lost) {
+    // Each face it works on kept by where it is too (faceWhere), from the body before it changes: so either engine
+    // finds them again when the design is rebuilt (replayChamfer), whichever numbered them.
+    QVariantMap spec = given;
+    {
+        QVariantList sets;
+        for (const QVariant &sv : spec.value(QStringLiteral("sets")).toList()) {
+            QVariantMap set = sv.toMap();
+            QVariantList faces;
+            for (const QVariant &fv : set.value(QStringLiteral("faces")).toList()) {
+                QVariantMap ref = fv.toMap();
+                const QJsonObject where = faceWhere(ref.value(QStringLiteral("body")).toInt(), ref.value(QStringLiteral("face"), -1).toInt());
+                if (!where.isEmpty())
+                    ref.insert(QStringLiteral("where"), where.toVariantMap());
+                faces << ref;
+            }
+            set.insert(QStringLiteral("faces"), faces);
+            sets << set;
+        }
+        spec.insert(QStringLiteral("sets"), sets);
+    }
     const bool round = filletSpec(spec);
+    const bool threads = spec.value(QStringLiteral("thread")).toBool();
     QString issue;
-    if (!r.skipped.isEmpty())
+    if (threads && !r.skipped.isEmpty())
+        issue = QStringLiteral("Not threaded: %1.").arg(r.skipped.join(QStringLiteral("; ")));
+    else if (!r.skipped.isEmpty())
         issue = QStringLiteral("Left sharp (couldn't be built even running through): %1.").arg(r.skipped.join(QStringLiteral("; ")));
     if (lost)
         issue += (issue.isEmpty() ? QString() : QStringLiteral(" ")) + QStringLiteral("%1 picked part(s) weren't on the model any more.").arg(lost);
     if (r.swaps.empty()) {
-        QString why = r.notes.isEmpty() ? (round ? QStringLiteral("Nothing could be filleted.") : QStringLiteral("Nothing could be chamfered.")) : r.notes.join(QLatin1Char(' '));
+        QString why = r.notes.isEmpty() ? (threads ? QStringLiteral("Nothing could be threaded.") : round ? QStringLiteral("Nothing could be filleted.") : QStringLiteral("Nothing could be chamfered.")) : shortNotes(r.notes);
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), why + QStringLiteral(" Nothing was changed.")}};
     }
+    // OMAMAKE_THREAD_STAGES (test only): each part of putting it in the design, on the window's thread, timed.
+    static const bool sayStages = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;
+    auto lap = std::chrono::steady_clock::now();
+    const auto stage = [&](const char *what) {
+        if (!sayStages)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "done stage %s %.1f ms\n", what, std::chrono::duration<double, std::milli>(now - lap).count());
+        lap = now;
+    };
     for (auto &[id, mesh] : r.meshes)
         m_meshCache[id] = std::move(mesh);
     for (const auto &[was, now] : r.swaps)
-        swapBody(was, omamake::BodyId(now));
+        swapBody(was, omamake::BodyId(now), true);   // said once, below
+    stage("bodies swapped");
     const int token = m_extrudeToken++;
     m_extrudeKeep[token] = r.swaps;
     QJsonArray swaps;
     for (const auto &[was, now] : r.swaps)
         swaps.append(QJsonArray{was, now});
-    QJsonObject action{{QStringLiteral("type"), round ? QStringLiteral("fillet") : QStringLiteral("chamfer")}, {QStringLiteral("token"), token},
+    QJsonObject action{{QStringLiteral("type"), threads ? QStringLiteral("thread") : round ? QStringLiteral("fillet") : QStringLiteral("chamfer")}, {QStringLiteral("token"), token},
                        {QStringLiteral("created"), QJsonArray{}}, {QStringLiteral("components"), QJsonArray{}},
                        {QStringLiteral("swaps"), swaps}, {QStringLiteral("body"), r.swaps.front().second},
                        {QStringLiteral("spec"), QJsonObject::fromVariantMap(spec)}};
@@ -11709,19 +13939,44 @@ QVariantMap Document::applyChamfer(ChamferResult &&r, const QVariantMap &spec, i
     if (r.points)
         what = (r.edges ? what + QStringLiteral(" and ") : QString()) + QStringLiteral("%1 point%2").arg(r.points).arg(r.points == 1 ? "" : "s");
     QString summary = (round ? QStringLiteral("Fillet: %1, %2") : QStringLiteral("Chamfer: %1, %2")).arg(what, parts.join(QStringLiteral("; ")));
-    if (corner == QLatin1String("miter") || corner == QLatin1String("blend"))
+    if (threads) {          // "Thread: 2 holes, M6x1" (each set's name, as the list shows it)
+        QStringList names;
+        int holes = 0, shafts = 0;
+        for (const QVariant &v : sets) {
+            const QVariantMap s = v.toMap();
+            names << s.value(QStringLiteral("name")).toString();
+            for (const QVariant &f : s.value(QStringLiteral("faces")).toList())
+                ++(f.toMap().value(QStringLiteral("shaft")).toBool() ? shafts : holes);
+        }
+        QStringList count;
+        if (holes)
+            count << QStringLiteral("%1 hole%2").arg(holes).arg(holes == 1 ? "" : "s");
+        if (shafts)
+            count << QStringLiteral("%1 shaft%2").arg(shafts).arg(shafts == 1 ? "" : "s");
+        summary = QStringLiteral("Thread: %1, %2").arg(count.join(QStringLiteral(" and ")), names.join(QStringLiteral("; ")));
+    } else if (corner == QLatin1String("miter") || corner == QLatin1String("blend"))
         summary += corner == QLatin1String("miter") ? QStringLiteral(", Miter corners") : QStringLiteral(", Blend corners");
     record(action, summary);
+    stage("history recorded");
     refreshMesh();
+    stage("model mesh made again");
     emit changed();
+    stage("changed (interface)");
     emit structureChanged();
+    stage("structure changed (interface)");
     QStringList note;
     if (!r.ranThrough.isEmpty())
         note << (round ? QStringLiteral("Too big for the faces beside them, so the round runs on through: %1.")
                        : QStringLiteral("Too big for the faces beside them, so the slope runs on through: %1.")).arg(r.ranThrough.join(QStringLiteral("; ")));
-    if (!issue.isEmpty())
-        note << issue;
-    note << r.notes;
+    if (threads && !r.notes.isEmpty()) {   // the reasons, said short (shortNotes); the full list stays on the step
+        if (lost)
+            note << QStringLiteral("%1 picked part(s) weren't on the model any more.").arg(lost);
+        note << shortNotes(r.notes);
+    } else {
+        if (!issue.isEmpty())
+            note << issue;
+        note << r.notes;
+    }
     return {{QStringLiteral("ok"), true}, {QStringLiteral("note"), note.join(QLatin1Char(' '))},
             {QStringLiteral("warn"), !issue.isEmpty()}};
 }
@@ -11733,7 +13988,14 @@ QVariantMap Document::chamfer(const QVariantMap &spec) {
     QString why;
     if (!readChamfer(spec, job, why))
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), why}};
-    return applyChamfer(computeChamfer(job), spec, job.lost);
+    ChamferResult r;
+    {
+        // GB-089 here too: a test's straight call (the window's thread) went round the guard, a runaway thread cut
+        // took the system's memory and the desktop session with it (2026-11-20).
+        const omamake::HeavyScope heavy;
+        r = computeChamfer(job);
+    }
+    return applyChamfer(std::move(r), spec, job.lost);
 }
 
 QVariantMap Document::chamferInBackground(const QVariantMap &spec) {
@@ -11743,27 +14005,114 @@ QVariantMap Document::chamferInBackground(const QVariantMap &spec) {
     QString why;
     if (!readChamfer(spec, job, why))
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), why}};
-    ++m_previewGen;                     // a preview still running is no use now
+    // Made ahead, from this very preview and spec, its bodies still as they were: taken (or waited for).
+    if (job.thread && m_doneAhead.gen == m_previewGen && m_doneAhead.key == QJsonDocument(QJsonObject::fromVariantMap(spec)).toJson(QJsonDocument::Compact) &&
+        !m_doneAhead.failed && std::all_of(job.threads.begin(), job.threads.end(), [this](const auto &t) { return m_bodies.count(t.first) > 0; })) {
+        m_working = true;
+        m_workingWhat = QStringLiteral("Working");
+        emit workingChanged();
+        if (m_doneAhead.ready) {
+            std::fprintf(stderr, "done: made ahead, taken\n");
+            finishAhead(spec);
+        } else {
+            std::fprintf(stderr, "done: being made ahead, waited for\n");
+            m_doneWaiting = true;
+            m_doneWaitingSpec = spec;
+        }
+        return {{QStringLiteral("ok"), true}};
+    }
+    ++m_previewGen;                     // a preview still running is no use now: stopped, its cores free for this
+    if (m_previewCancel)
+        *m_previewCancel = true;
+    m_previewCancel.reset();
+    m_doneAhead = {};
     m_working = true;
     m_workingWhat = QStringLiteral("Working");
     emit workingChanged();
-    QThread *worker = QThread::create([this, job = std::move(job), spec] {
-        const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
-        QElapsedTimer clock;
-        clock.start();
-        ChamferResult r = computeChamfer(job);
-        const double seconds = clock.elapsed() / 1000.0;
-        QMetaObject::invokeMethod(this, [this, r = std::move(r), spec, seconds, lost = job.lost]() mutable {
+    runChamfer(std::move(job), spec);
+    return {{QStringLiteral("ok"), true}};
+}
+
+void Document::finishAhead(const QVariantMap &spec) {
+    ++m_previewGen;
+    m_previewCancel.reset();
+    DoneAhead ahead = std::move(m_doneAhead);
+    m_doneAhead = {};
+    m_doneWaiting = false;
+    const auto clicked = std::chrono::steady_clock::now();
+    QThread *worker = QThread::create([this, ahead = std::move(ahead), spec, clicked]() mutable {
+        const omamake::HeavyScope heavy;   // GB-089
+        ChamferResult r = std::move(ahead.result);
+        std::vector<int> bodies;
+        for (const auto &[body, bytes] : ahead.solids)
+            bodies.push_back(body);
+        for (const auto &[body, same] : ahead.shared)
+            bodies.push_back(body);
+        for (const int body : bodies) {
+            const omamake::BodyId made = ahead.shared.count(body) ? m_engine->takeShared(ahead.shared.at(body)) : m_engine->loadBody(ahead.solids.at(body));
+            if (!made) {
+                r.skipped << QStringLiteral("a body");
+                r.notes << QStringLiteral("The threaded body couldn't be taken over.");
+                r.meshes.erase(body);
+                continue;
+            }
+            r.swaps.push_back({body, int(made)});
+            r.meshes[int(made)] = std::move(r.meshes[body]);
+            r.meshes.erase(body);
+        }
+        std::fprintf(stderr, "done: made ahead in %.2f s, taken over in %.2f s\n", ahead.seconds,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - clicked).count());
+        QMetaObject::invokeMethod(this, [this, r = std::move(r), spec, seconds = ahead.seconds, clicked, lost = ahead.lost]() mutable {
             m_working = false;
             emit workingChanged();
             QVariantMap result = applyChamfer(std::move(r), spec, lost);
+            std::fprintf(stderr, "done: put in the design %.2f s from taking it\n",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - clicked).count());
             result.insert(QStringLiteral("seconds"), seconds);
+            const auto f0 = std::chrono::steady_clock::now();
             emit chamferFinished(result);
+            if (std::getenv("OMAMAKE_THREAD_STAGES"))
+                std::fprintf(stderr, "done stage finished (the tool's handlers) %.1f ms\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count());
+            giveBackOffUiThread("Done");
         }, Qt::QueuedConnection);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
-    return {{QStringLiteral("ok"), true}};
+}
+
+// Freed memory handed back once Done is in (the preview, the made-ahead copy and the step's scratch all let go by
+// then; owner, 2026-11-24: every step of Thread, holes too), on a worker of its own: a trim of a few GB can take
+// 50 ms, never on the window's thread (no hitch as the Timeline slides).
+static void giveBackOffUiThread(const char *after) {
+    QThreadPool::globalInstance()->start([after] { omamake::giveMemoryBack(after); });
+}
+
+void Document::runChamfer(ChamferJob job, const QVariantMap &spec) {
+    const auto clicked = std::chrono::steady_clock::now();
+    QThread *worker = QThread::create([this, job = std::move(job), spec, clicked] {
+        const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
+        QElapsedTimer clock;
+        clock.start();
+        const double started = std::chrono::duration<double>(std::chrono::steady_clock::now() - clicked).count();
+        ChamferResult r = computeChamfer(job);
+        const double seconds = clock.elapsed() / 1000.0;
+        std::fprintf(stderr, "done: the engine's work %.2f s (started %.2f s after the click)\n", seconds, started);
+        QMetaObject::invokeMethod(this, [this, r = std::move(r), spec, seconds, lost = job.lost, clicked]() mutable {
+            const auto back = std::chrono::steady_clock::now();
+            m_working = false;
+            emit workingChanged();
+            QVariantMap result = applyChamfer(std::move(r), spec, lost);
+            std::fprintf(stderr, "done: put in the design (meshed, history) %.2f s; %.2f s from the click\n",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - back).count(),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - clicked).count());
+            result.insert(QStringLiteral("seconds"), seconds);
+            emit chamferFinished(result);
+            giveBackOffUiThread("Done");
+        }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
 }
 
 QVariantList Document::chamferPicked(const QVariantMap &spec) const {
@@ -11871,6 +14220,7 @@ QVariantList Document::featureEdgeRefs(int step) const {
     for (const auto &[body, named] : m_bodies) {
         const omamake::Mesh &m = bodyMesh(body);
         for (const auto &[was, now] : pairs)
+            if (now)                         // (body, 0): joined into another (joinAll), no solid of its own after
             for (const int e : m_engine->featureEdges(omamake::BodyId(body), omamake::BodyId(was), omamake::BodyId(now)))
                 if (std::size_t(e) < m.edges.size() && seen.insert({body, e}).second)
                     out << QVariantMap{{QStringLiteral("body"), body}, {QStringLiteral("edge"), e},
@@ -11879,68 +14229,337 @@ QVariantList Document::featureEdgeRefs(int step) const {
     return out;
 }
 
+void Document::setPreviewPieces(const QVariantList &geometries) {
+    m_previewPieces.clear();
+    for (const QVariant &v : geometries)
+        m_previewPieces.emplace_back(qobject_cast<MeshGeometry *>(v.value<QObject *>()));
+}
+
+void Document::previewPiecesShown(int set) {
+    m_previewShownSet = set;
+    PreviewWaiting w = std::move(m_previewWaiting);
+    m_previewWaiting = {};
+    if (w.set != set || w.gen != m_previewGen || w.hand != m_previewHandGen)
+        return;                          // a newer one came meanwhile: it's announced when shown
+    if (w.putEdges)
+        w.putEdges();
+    // The other set let go of (its memory; never shown again before it's filled anew).
+    const int other = set == 0 ? 1 : 0;
+    for (int i = 0; i < kPreviewPieces; ++i)
+        if (const QPointer<MeshGeometry> &g = m_previewPieces[std::size_t(other * kPreviewPieces + i)])
+            g->setPacked(MeshGeometry::Packed{});
+    m_chamferLook = std::move(*w.looks);
+    m_previewExact = w.exact;
+    emit chamferPreviewReady(w.any, w.notes);
+}
+
 void Document::chamferPreview(const QVariantMap &spec, MeshGeometry *faces, MeshGeometry *edges) {
+    if (m_doneWaiting) {          // Done is waiting for the one made ahead: left to finish
+        emit chamferPreviewReady(false, QString());
+        return;
+    }
     const int gen = ++m_previewGen;
+    // The one still working is out of date now: stopped, so this one goes first (and its memory is freed).
+    if (m_previewCancel)
+        *m_previewCancel = true;
+    m_previewCancel = std::make_shared<std::atomic_bool>(false);
+    const omamake::CancelFlag cancel = m_previewCancel;
+    m_doneAhead = {};
+    m_doneAhead.gen = gen;
+    m_doneAhead.key = QJsonDocument(QJsonObject::fromVariantMap(spec)).toJson(QJsonDocument::Compact);
     ChamferJob job;
     QString why;
     if (m_working || m_importing || !readChamfer(spec, job, why)) {
+        m_doneAhead.failed = true;
         emit chamferPreviewReady(false, why);           // the last preview (and its look) stay up
         return;
     }
-    // Its own engine, so the window's stays free: the bodies go across as their exact solids (the same
-    // numbering of edges and faces), and only what the chamfer leaves comes back, as meshes.
-    std::map<int, std::string> solids;
-    for (const auto &[body, list] : job.perBody)
-        solids[body] = m_engine->saveBody(omamake::BodyId(body));
-    const bool lite = m_engine->name().rfind("Lite", 0) == 0;
-    QPointer<Document> self(this);
-    QPointer<MeshGeometry> f(faces), e(edges);
-    QThread *worker = QThread::create([self, gen, lite, job = std::move(job), solids = std::move(solids), f, e] {
-        const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
-        auto engine = lite ? omamake::makeLiteEngine() : omamake::makeHeavyEngine();
+    // Holes threaded show at once (owner, 2026-11-20: a hole added or taken away on screen in under 0.25 s): the
+    // bodies as drawn, each picked wall swapped for a low poly threaded insert (the engine's, made once a size);
+    // the exact preview follows from the worker below.
+    bool instant = false;
+    const auto lap0 = std::chrono::steady_clock::now();
+    const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (job.thread && !job.threads.empty()) {
         std::map<int, ChamferLook> made;
-        QStringList notes;
-        bool any = false;
-        for (const auto &[body, list] : job.perBody) {
-            const omamake::BodyId here = engine->loadBody(solids.at(body));
-            if (!here)
-                continue;
-            engine->mesh(here);
-            omamake::ChamferReport rep;
-            const omamake::BodyId c = engine->chamfer(here, list, job.corner, rep);
-            if (c) {
-                made[body] = lookOf(engine->mesh(c));
-                any = true;
-            } else if (!engine->whyNot().empty()) {
-                notes << QString::fromStdString(engine->whyNot());
+        instant = true;
+        for (const auto &[body, cuts] : job.threads) {
+            omamake::Mesh shown;
+            if (!m_bodies.count(body) || !m_engine->threadInstant(omamake::BodyId(body), cuts, bodyMesh(body), shown)) {
+                instant = false;
+                break;
             }
-            if (!rep.skipped.empty())
-                notes << QStringLiteral("%1 edge(s) on %2 would be left sharp").arg(rep.skipped.size()).arg(job.names.count(body) ? job.names.at(body) : QString());
-            if (!rep.ranThrough.empty())
-                notes << QStringLiteral("%1 edge(s) on %2 run on through").arg(rep.ranThrough.size()).arg(job.names.count(body) ? job.names.at(body) : QString());
+            made[body] = lookOf(std::move(shown));
         }
-        if (self.isNull())
-            return;
-        QMetaObject::invokeMethod(self.data(), [self, gen, made = std::move(made), notes, any, f, e]() mutable {
-            if (self.isNull() || self->m_previewGen != gen)
-                return;
-            if (!any) {
-                // Nothing could be built (the bevels would take the whole body, say): the last preview stays up,
-                // with why (owner, 2026-11-09).
-                emit self->chamferPreviewReady(false, notes.join(QStringLiteral("; ")));
-                return;
-            }
-            // The whole model as it would be: the chamfered bodies' meshes in place of their own.
+        if (instant) {
+            const auto lap1 = std::chrono::steady_clock::now();
             std::map<int, omamake::Mesh> instead;
             for (const auto &[body, look] : made)
                 instead[body] = look.mesh;
-            const omamake::Mesh out = self->modelWith(instead);
-            if (f)
-                f->setMesh(out);
-            if (e)
-                e->setMesh(out);
-            self->m_chamferLook = std::move(made);
-            emit self->chamferPreviewReady(any, notes.join(QStringLiteral("; ")));
+            const omamake::Mesh out = modelWith(instead);
+            const auto lap2 = std::chrono::steady_clock::now();
+            if (faces)
+                faces->setMesh(out);
+            if (edges)
+                edges->setMesh(out);
+            m_previewWaiting = {};
+            m_previewShownSet = -1;
+            emit previewSingle();
+            const auto lap3 = std::chrono::steady_clock::now();
+            m_chamferLook = std::move(made);
+            m_previewExact = false;
+            emit chamferPreviewReady(true, QString());
+            std::fprintf(stderr, "thread: instant shown: engine + look %.1f ms, model %.1f ms, handed to the view %.1f ms, signal %.1f ms\n",
+                         ms(lap0, lap1), ms(lap1, lap2), ms(lap2, lap3), ms(lap3, std::chrono::steady_clock::now()));
+        }
+    }
+    // Its own engine, so the window's stays free: the bodies go across as their exact solids (the same
+    // numbering of edges and faces), and only what the chamfer leaves comes back, as meshes.
+    // Lite: the bodies themselves, shared (shareBody): the geometry shown, nothing saved or copied.
+    std::map<int, std::string> solids;
+    std::map<int, std::shared_ptr<const void>> shared;
+    const auto lap4 = std::chrono::steady_clock::now();
+    for (const auto &[body, list] : job.perBody)
+        if (auto same = m_engine->shareBody(omamake::BodyId(body)))
+            shared[body] = std::move(same);
+        else
+            solids[body] = m_engine->saveBody(omamake::BodyId(body));
+    if (instant)
+        std::fprintf(stderr, "thread: instant: the exact one's bodies saved in %.1f ms\n", ms(lap4, std::chrono::steady_clock::now()));
+    const bool lite = m_engine->name().rfind("Lite", 0) == 0;
+    QPointer<Document> self(this);
+    QPointer<MeshGeometry> f(faces), e(edges);
+    QThread *worker = QThread::create([self, gen, lite, instant, job = std::move(job), solids = std::move(solids), shared = std::move(shared), f, e, cancel] {
+        const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
+        const omamake::CancelScope dropped(cancel);
+        auto engine = lite ? omamake::makeLiteEngine() : omamake::makeHeavyEngine();
+        const auto post = [self, gen, f, e](std::map<int, ChamferLook> made, QStringList notes, bool any, bool exact) {
+            if (self.isNull())
+                return;
+            QMetaObject::invokeMethod(self.data(), [self, gen, made = std::move(made), notes, any, f, e, exact]() mutable {
+                if (self.isNull() || self->m_previewGen != gen)
+                    return;
+                if (!any) {
+                    // Nothing could be built (the bevels would take the whole body, say): the last preview stays up,
+                    // with why (owner, 2026-11-09).
+                    emit self->chamferPreviewReady(false, notes.join(QStringLiteral("; ")));
+                    return;
+                }
+                // The whole model as it would be: the chamfered bodies' meshes in place of their own. Joined and packed
+                // for the screen on a pool thread (owner, 2026-11-24: on 22 shafts this held the window about 200 ms
+                // as the preview came in): the worker holds every part jointly (SharedMesh, the looks moved into its
+                // own copy), so nothing it reads can go away; the window keeps drawing the last preview meanwhile.
+                auto looks = std::make_shared<std::map<int, ChamferLook>>(std::move(made));
+                std::vector<std::shared_ptr<const omamake::Mesh>> held;
+                std::vector<const omamake::Mesh *> parts;
+                for (const auto &[body, named] : self->m_bodies) {
+                    if (self->m_shownSet && !self->m_shown.count(body))
+                        continue;
+                    if (const auto mine = looks->find(body); mine != looks->end()) {
+                        parts.push_back(&mine->second.mesh);
+                    } else {
+                        held.push_back(self->sharedBodyMesh(body));
+                        parts.push_back(held.back().get());
+                    }
+                }
+                const std::uint64_t hand = ++self->m_previewHandGen;
+                const bool facesLines = f && f->lines(), edgesLines = e && e->lines();
+                const bool canPieces = self->m_previewPieces.size() == std::size_t(2 * kPreviewPieces) && !facesLines;
+                const auto h0 = std::chrono::steady_clock::now();
+                QThreadPool::globalInstance()->start([self, gen, hand, looks, held = std::move(held), parts = std::move(parts),
+                                                      facesLines, edgesLines, canPieces, f, e, notes, any, exact, h0] {
+                    const omamake::Mesh out = Document::joinParts(parts);
+                    // Over about 4 MB: in pieces of about 3 MB, at most kPreviewPieces (bigger pieces past that).
+                    constexpr std::size_t kPiece = 3u << 20;
+                    const std::size_t bytes = out.positions.size() * 8 + out.indices.size() * 4;
+                    auto pieces = std::make_shared<std::vector<MeshGeometry::Packed>>();
+                    std::shared_ptr<MeshGeometry::Packed> packedFaces;
+                    if (canPieces && bytes > 4u << 20)
+                        *pieces = MeshGeometry::packPieces(out, std::max(kPiece, bytes / kPreviewPieces + 1));
+                    else
+                        packedFaces = std::make_shared<MeshGeometry::Packed>(MeshGeometry::pack(out, facesLines));
+                    auto packedEdges = std::make_shared<MeshGeometry::Packed>(MeshGeometry::pack(out, edgesLines));
+                    const double workMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+                    const std::size_t triangles = out.indices.size() / 3;
+                    if (std::getenv("OMAMAKE_THREAD_STAGES"))   // test only
+                        std::fprintf(stderr, "preview hand-over: %zu corners for %zu triangles, %.1f MB to the graphics card, %zu piece(s)\n",
+                                     out.positions.size() / 3, triangles, double(bytes + packedEdges->vertices.size()) / 1048576.0,
+                                     packedFaces ? std::size_t(1) : pieces->size());
+                    if (self.isNull())
+                        return;
+                    QMetaObject::invokeMethod(self.data(), [self, gen, hand, looks, pieces, packedFaces, packedEdges, f, e, notes, any, exact,
+                                                            workMs, triangles, h0] {
+                        if (self.isNull() || self->m_previewGen != gen || self->m_previewHandGen != hand)
+                            return;          // asked again, cleared, or a newer one is on its way
+                        const auto l0 = std::chrono::steady_clock::now();
+                        static const bool say = std::getenv("OMAMAKE_THREAD_STAGES") != nullptr;   // test only
+                        if (say)
+                            std::fprintf(stderr, "preview hand-over: joined and packed off the window's thread in %.1f ms, landed %.1f ms "
+                                                 "after (%zu triangles)\n", workMs,
+                                         std::chrono::duration<double, std::milli>(l0 - h0).count() - workMs, triangles);
+                        if (!packedFaces) {
+                            // Into the set not shown; announced when Main.qml has shown it (previewPiecesShown).
+                            const int set = self->m_previewShownSet == 0 ? 1 : 0;
+                            for (int i = 0; i < kPreviewPieces; ++i)
+                                if (const QPointer<MeshGeometry> &g = self->m_previewPieces[std::size_t(set * kPreviewPieces + i)])
+                                    g->setPacked(std::size_t(i) < pieces->size() ? (*pieces)[std::size_t(i)] : MeshGeometry::Packed{});
+                            self->m_previewWaiting = {gen, hand, set, looks,
+                                                      [packedEdges, e] { if (e) e->setPacked(*packedEdges); },
+                                                      notes.join(QStringLiteral("; ")), any, exact};
+                            emit self->previewPiecesReady(set, int(pieces->size()));
+                            return;
+                        }
+                        self->m_previewWaiting = {};
+                        if (f)
+                            f->setPacked(*packedFaces);
+                        if (e)
+                            e->setPacked(*packedEdges);
+                        self->m_previewShownSet = -1;
+                        emit self->previewSingle();
+                        self->m_chamferLook = std::move(*looks);
+                        self->m_previewExact = exact;
+                        emit self->chamferPreviewReady(any, notes.join(QStringLiteral("; ")));
+                    }, Qt::QueuedConnection);
+                });
+            }, Qt::QueuedConnection);
+        };
+        // A thread previewed twice (owner, 2026-11-20: a first hole in under a second, "Manifold to be very fast
+        // previews"): quick first, what has no exact piece yet cut from triangles, shown at once; then the exact
+        // pieces made and shown in its place (and kept, so Done and the next preview start from them).
+        std::map<int, omamake::BodyId> loaded;
+        // Every body's look; true when some of it was quick.
+        const auto build = [&](bool quick, std::map<int, ChamferLook> &made, QStringList &notes, bool &any) {
+            bool wasQuick = false;
+            for (const auto &[body, list] : job.perBody) {
+                if (!loaded.count(body)) {
+                    loaded[body] = shared.count(body) ? engine->takeShared(shared.at(body)) : engine->loadBody(solids.at(body));
+                    if (loaded[body])
+                        engine->mesh(loaded[body]);
+                }
+                const omamake::BodyId here = loaded[body];
+                if (!here)
+                    continue;
+                omamake::ChamferReport rep;
+                std::string whyThread;
+                if (job.thread) {
+                    // Drawn from the engine's threaded pieces where it can (owner, 2026-11-20: adding a hole should
+                    // preview "basically instantly"); Done puts the body together.
+                    omamake::Mesh shown;
+                    bool exact = true;
+                    if (engine->threadPreview(here, job.threads.at(body), shown, whyThread, quick, &exact)) {
+                        made[body] = lookOf(std::move(shown));
+                        any = true;
+                        if (!exact)
+                            wasQuick = true;
+                    } else if (!whyThread.empty()) {
+                        notes << QString::fromStdString(whyThread);
+                    } else if (!engine->whyNot().empty()) {
+                        notes << QString::fromStdString(engine->whyNot());
+                    }
+                    continue;
+                }
+                const omamake::BodyId c = engine->chamfer(here, list, job.corner, rep);
+                if (c) {
+                    made[body] = lookOf(engine->mesh(c));
+                    any = true;
+                } else if (!engine->whyNot().empty()) {
+                    notes << QString::fromStdString(engine->whyNot());
+                }
+                if (!rep.skipped.empty())
+                    notes << QStringLiteral("%1 edge(s) on %2 would be left sharp").arg(rep.skipped.size()).arg(job.names.count(body) ? job.names.at(body) : QString());
+                if (!rep.ranThrough.empty())
+                    notes << QStringLiteral("%1 edge(s) on %2 run on through").arg(rep.ranThrough.size()).arg(job.names.count(body) ? job.names.at(body) : QString());
+            }
+            return wasQuick;
+        };
+        std::map<int, ChamferLook> made;
+        QStringList notes;
+        bool any = false;
+        if (job.thread) {
+            // Threads (owner, 2026-11-20: "previewing doesn't really need the preview to be all resolution ... only
+            // have this background processing to be essentially prepping in the background and not displaying"): the
+            // low poly preview stays up (the instant one, or the quick one made here), no exact one is drawn; the
+            // worker goes on to make Done (below). The exact preview's 2 M triangles and its pass are gone.
+            if (instant) {
+                any = true;
+            } else {
+                const bool quick = build(true, made, notes, any);
+                post(made, notes, any, !quick);
+            }
+        } else {
+            build(false, made, notes, any);
+            post(made, notes, any, true);
+        }
+        // Done made ahead, while the preview shows (threads only: the exact preview's pieces are Done's, kept).
+        // Not made (stopped, nothing to thread): said, so a Done waiting for it makes its own.
+        const auto giveUp = [self, gen]() {
+            if (self.isNull())
+                return;
+            QMetaObject::invokeMethod(self.data(), [self, gen]() {
+                if (self.isNull() || self->m_doneAhead.gen != gen)
+                    return;
+                self->m_doneAhead.failed = true;
+                if (!self->m_doneWaiting)
+                    return;
+                std::fprintf(stderr, "done: not made ahead after all; made now\n");
+                self->m_doneWaiting = false;
+                ChamferJob again;
+                QString why;
+                if (self->readChamfer(self->m_doneWaitingSpec, again, why)) {
+                    ++self->m_previewGen;
+                    self->runChamfer(std::move(again), self->m_doneWaitingSpec);
+                } else {
+                    self->m_working = false;
+                    emit self->workingChanged();
+                    emit self->chamferFinished({{QStringLiteral("ok"), false}, {QStringLiteral("why"), why}});
+                }
+            }, Qt::QueuedConnection);
+        };
+        if (!job.thread || !any || omamake::stopAsked())
+            return giveUp();
+        const auto a0 = std::chrono::steady_clock::now();
+        auto ahead = std::make_shared<DoneAhead>();
+        ahead->lost = job.lost;
+        for (const auto &[body, cuts] : job.threads) {
+            if (omamake::stopAsked())
+                return giveUp();
+            if (!loaded.count(body))   // the instant preview made nothing here: the body brought over now
+                loaded[body] = shared.count(body) ? engine->takeShared(shared.at(body)) : engine->loadBody(solids.at(body));
+            const omamake::BodyId here = loaded[body];
+            std::string whyThread;
+            const omamake::BodyId threaded = here ? engine->thread(here, cuts, whyThread) : omamake::BodyId(0);
+            ahead->result.edges += int(cuts.size());
+            if (omamake::stopAsked())
+                return giveUp();
+            if (!threaded) {   // as Done's own: the body left as it is, why noted
+                const QString name = job.names.count(body) ? job.names.at(body) : QStringLiteral("a body");
+                ahead->result.skipped << name;
+                ahead->result.notes << QStringLiteral("%1 couldn't be threaded: %2.").arg(name, QString::fromStdString(whyThread));
+                continue;
+            }
+            if (auto same = engine->shareBody(threaded))
+                ahead->shared[body] = std::move(same);
+            else
+                ahead->solids[body] = engine->saveBody(threaded);
+            ahead->result.meshes[body] = engine->mesh(threaded);
+        }
+        ahead->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - a0).count();
+        std::fprintf(stderr, "done ahead: made in %.2f s\n", ahead->seconds);
+        omamake::giveMemoryBack("Done made ahead");
+        if (self.isNull())
+            return;
+        QMetaObject::invokeMethod(self.data(), [self, gen, ahead]() {
+            if (self.isNull() || self->m_doneAhead.gen != gen)
+                return;
+            const QByteArray key = self->m_doneAhead.key;
+            self->m_doneAhead = std::move(*ahead);
+            self->m_doneAhead.gen = gen;
+            self->m_doneAhead.key = key;
+            self->m_doneAhead.ready = true;
+            if (self->m_doneWaiting)
+                self->finishAhead(self->m_doneWaitingSpec);
         }, Qt::QueuedConnection);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -11948,13 +14567,39 @@ void Document::chamferPreview(const QVariantMap &spec, MeshGeometry *faces, Mesh
     worker->start();
 }
 
-void Document::dropChamferPreview() {
+QVariantMap Document::threadSite(int body, int face, bool fromEnd) const {
+    omamake::ThreadSite s;
+    if (!m_bodies.count(body) || !m_engine->threadSite(omamake::BodyId(body), face, fromEnd, s))
+        return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), QStringLiteral("Not a whole round hole or shaft.")}};
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("internal"), s.internal}, {QStringLiteral("diameter"), 2 * s.radius},
+            {QStringLiteral("length"), s.length}, {QStringLiteral("openStart"), s.openStart}, {QStringLiteral("openEnd"), s.openEnd},
+            {QStringLiteral("axisDir"), QVariantList{s.axisDir[0], s.axisDir[1], s.axisDir[2]}}};   // start to end (engine)
+}
+
+void Document::stopChamferPreview() {
+    if (m_doneWaiting)            // Done is waiting for the one made ahead: left to finish
+        return;
     ++m_previewGen;
+    if (m_previewCancel)
+        *m_previewCancel = true;
+    m_previewCancel.reset();
+}
+
+void Document::dropChamferPreview() {
+    if (m_doneWaiting) {          // Done is waiting for the one made ahead: left to finish
+        m_chamferLook.clear();
+        return;
+    }
+    ++m_previewGen;
+    if (m_previewCancel)
+        *m_previewCancel = true;
+    m_previewCancel.reset();
     m_chamferLook.clear();
+    m_doneAhead = {};             // its memory freed: the tool closed without it
+    giveBackOffUiThread("the tool closed");
 }
 
 omamake::Mesh Document::modelWith(const std::map<int, omamake::Mesh> &instead, const omamake::Mesh *extra) const {
-    omamake::Mesh out = emptyMesh();
     std::vector<const omamake::Mesh *> parts;
     for (const auto &[body, named] : m_bodies) {
         if (m_shownSet && !m_shown.count(body))
@@ -11964,6 +14609,11 @@ omamake::Mesh Document::modelWith(const std::map<int, omamake::Mesh> &instead, c
     }
     if (extra)
         parts.push_back(extra);
+    return joinParts(parts);
+}
+
+omamake::Mesh Document::joinParts(const std::vector<const omamake::Mesh *> &parts) {
+    omamake::Mesh out = emptyMesh();
     for (const omamake::Mesh *p : parts) {
         const omamake::Mesh &one = *p;
         const auto base = std::uint32_t(out.positions.size() / 3);
@@ -12001,7 +14651,7 @@ bool Document::rewindFramesBegin(int actions) {
     const QJsonObject last = after.action.toObject();
     const QString type = last.value(QStringLiteral("type")).toString();
     const bool extrude = type == QLatin1String("extrude");
-    if (!extrude && !edgeStep(type))
+    if (!extrude && (!edgeStep(type) || type == QLatin1String("thread")))     // a thread has no grow-in frames yet
         return false;
     const QString key = QString::number(m_actions.size()) + QLatin1Char('/') + QString::number(actions) + QLatin1Char('/')
                         + QString::fromUtf8(QJsonDocument(last).toJson(QJsonDocument::Compact));
@@ -12022,6 +14672,8 @@ bool Document::rewindFramesBegin(int actions) {
     std::vector<int> was, now;                    // Extrude: the bodies it changed, before and after
     omamake::Placement place;
     double u0 = -1e5, u1 = 1e5, v0 = -1e5, v1 = 1e5, low = 0, high = 0;
+    bool turn = false;                            // GB-098: a revolve, its frames a wedge about this axis
+    double turnPoint[3] = {0, 0, 0}, turnDir[3] = {0, 0, 1}, turnStart = 0;
     if (extrude) {
         for (const auto &entry : m_bodies)
             if (!after.bodies.count(entry.first))
@@ -12029,31 +14681,63 @@ bool Document::rewindFramesBegin(int actions) {
         for (const auto &entry : after.bodies)
             if (!m_bodies.count(entry.first))
                 now.push_back(entry.first);
-        const QVariantMap st = rewindStep(actions);
+        const QVariantMap spec = last.value(QStringLiteral("spec")).toObject().toVariantMap();
+        turn = spec.value(QStringLiteral("kind")).toString() == QLatin1String("revolve");
+        const QVariantMap st = turn ? QVariantMap() : rewindStep(actions);
         if (now.empty() && was.empty())
             return false;
-        if (!st.contains(QStringLiteral("axis")) || !(st.value(QStringLiteral("high")).toDouble() > st.value(QStringLiteral("low")).toDouble())) {
+        if (turn) {
+            // GB-098: what it has filled is a wedge about its axis: a half plane beside the axis (on the profile's
+            // side, along the axis both ways, far past any body) turned from its start to f of its angle.
+            ExtrudeJob rj;
+            QString why;
+            if (!readExtrude(spec, rj, why)) {
+                qInfo().noquote() << "rewind: the revolve can't be worked out again:" << why;
+                return false;
+            }
+            const omamake::Placement &p0 = rj.places.front();
+            const double n[3] = {p0.x[1] * p0.y[2] - p0.x[2] * p0.y[1], p0.x[2] * p0.y[0] - p0.x[0] * p0.y[2], p0.x[0] * p0.y[1] - p0.x[1] * p0.y[0]};
+            const double *d = rj.axisDir;
+            double across[3] = {n[1] * d[2] - n[2] * d[1], n[2] * d[0] - n[0] * d[2], n[0] * d[1] - n[1] * d[0]};
+            const double al = std::sqrt(across[0] * across[0] + across[1] * across[1] + across[2] * across[2]);
+            for (int k = 0; k < 3; ++k) {
+                turnPoint[k] = rj.axisPoint[k];
+                turnDir[k] = d[k];
+                place.origin[k] = rj.axisPoint[k];
+                place.x[k] = d[k];
+                place.y[k] = across[k] / al;
+            }
+            u0 = -1e4; u1 = 1e4; v0 = 0; v1 = 1e4;
+            turnStart = rj.start;                 // the frames grow from the start offset, as the turn does
+            for (const ExtrudeSide &side : rj.sides)
+                for (std::size_t i = 0; i < side.from.size() && i < side.to.size(); ++i) {
+                    low = std::min({low, side.from[i] - turnStart, side.to[i] - turnStart});
+                    high = std::max({high, side.from[i] - turnStart, side.to[i] - turnStart});
+                }
+        } else if (!st.contains(QStringLiteral("axis")) || !(st.value(QStringLiteral("high")).toDouble() > st.value(QStringLiteral("low")).toDouble())) {
             qInfo().noquote() << "rewind: the extrude's direction and length can't be told";
             return false;
         }
-        const QVector3D o = st.value(QStringLiteral("origin")).value<QVector3D>(), n = st.value(QStringLiteral("axis")).value<QVector3D>();
-        QVector3D x, y;
-        if (st.contains(QStringLiteral("box"))) {
-            x = st.value(QStringLiteral("xAxis")).value<QVector3D>();
-            y = st.value(QStringLiteral("yAxis")).value<QVector3D>();
-            const QVariantList b = st.value(QStringLiteral("box")).toList();
-            u0 = b[0].toDouble(); u1 = b[1].toDouble(); v0 = b[2].toDouble(); v1 = b[3].toDouble();
-        } else {
-            x = QVector3D::crossProduct(n, std::abs(n.z()) < 0.9f ? QVector3D(0, 0, 1) : QVector3D(1, 0, 0)).normalized();
-            y = QVector3D::crossProduct(n, x).normalized();
+        if (!turn) {
+            const QVector3D o = st.value(QStringLiteral("origin")).value<QVector3D>(), n = st.value(QStringLiteral("axis")).value<QVector3D>();
+            QVector3D x, y;
+            if (st.contains(QStringLiteral("box"))) {
+                x = st.value(QStringLiteral("xAxis")).value<QVector3D>();
+                y = st.value(QStringLiteral("yAxis")).value<QVector3D>();
+                const QVariantList b = st.value(QStringLiteral("box")).toList();
+                u0 = b[0].toDouble(); u1 = b[1].toDouble(); v0 = b[2].toDouble(); v1 = b[3].toDouble();
+            } else {
+                x = QVector3D::crossProduct(n, std::abs(n.z()) < 0.9f ? QVector3D(0, 0, 1) : QVector3D(1, 0, 0)).normalized();
+                y = QVector3D::crossProduct(n, x).normalized();
+            }
+            for (int k = 0; k < 3; ++k) {
+                place.origin[k] = o[k];
+                place.x[k] = x[k];
+                place.y[k] = y[k];
+            }
+            low = st.value(QStringLiteral("low")).toDouble();
+            high = st.value(QStringLiteral("high")).toDouble();
         }
-        for (int k = 0; k < 3; ++k) {
-            place.origin[k] = o[k];
-            place.x[k] = x[k];
-            place.y[k] = y[k];
-        }
-        low = st.value(QStringLiteral("low")).toDouble();
-        high = st.value(QStringLiteral("high")).toDouble();
         for (const int id : was)
             solids[id] = m_engine->saveBody(omamake::BodyId(id));
         for (const int id : now)
@@ -12131,19 +14815,27 @@ bool Document::rewindFramesBegin(int actions) {
             // The slab it has filled: over its areas' box, from its plane out to f of its span (each way). On the
             // side that starts at the plane it reaches a little back past it, where before and after are alike,
             // so no face of the slab lies in a face of the body.
-            const double m = 0.05 * std::max(1.0, high - low);
-            const double from = low < 0 ? f * low : -m, to = high > 0 ? f * high : m;
+            // A revolve's (GB-098): the same in degrees, a wedge about its axis, never more than once round.
+            const double m = turn ? 1.0 : 0.05 * std::max(1.0, high - low);
+            double from = low < 0 ? f * low : -m, to = high > 0 ? f * high : m;
+            if (turn && to - from > 360)
+                from = to - 360;
             omamake::Profile rect;
             rect.loops.push_back({{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}});
-            const omamake::BodyId slab = engine->extrudeOn(rect, place, from, to, 0);
+            const omamake::BodyId slab = turn ? engine->revolveOn(rect, place, turnPoint, turnDir, from + turnStart, to + turnStart)
+                                              : engine->extrudeOn(rect, place, from, to, 0);
             if (!slab)
                 return false;
             std::vector<omamake::BodyId> pieces;
             for (const int id : now)
                 if (const omamake::BodyId p = engine->combine(here.at(id), {slab}, omamake::Combine::Intersect))
                     pieces.push_back(p);
+            // A revolve's wedge a whole turn round leaves nothing of what was there before (GB-098).
+            const bool fullTurn = turn && to - from >= 360 - 1e-9;
             for (const int id : was)
-                if (const omamake::BodyId p = engine->combine(here.at(id), {slab}, omamake::Combine::Cut))
+                if (fullTurn)
+                    continue;
+                else if (const omamake::BodyId p = engine->combine(here.at(id), {slab}, omamake::Combine::Cut))
                     pieces.push_back(p);
             engine->release(slab);
             for (const int id : was)
@@ -12271,4 +14963,34 @@ QVariantMap Document::featureAt(const QString &kind, int index) const {
                     {QStringLiteral("summary"), a.value(QStringLiteral("summary")).toString()}, {QStringLiteral("edges"), refs}};
     }
     return no;
+}
+
+QVariantMap Document::systemPlace() const
+{
+    const QTimeZone zone = QTimeZone::systemTimeZone();
+    QLocale::Territory t = zone.territory();
+    if (t == QLocale::AnyTerritory) {
+        // An old alias (US/Eastern, GB, ...) has no country of its own in Qt: follow tzdata's link to the zone it
+        // stands for ("L America/New_York US/Eastern").
+        QFile zi(QStringLiteral("/usr/share/zoneinfo/tzdata.zi"));
+        const QByteArray suffix = ' ' + zone.id();
+        if (zi.open(QIODevice::ReadOnly | QIODevice::Text))
+            while (!zi.atEnd()) {
+                const QByteArray line = zi.readLine().trimmed();
+                if (line.startsWith("L ") && line.endsWith(suffix)) {
+                    t = QTimeZone(line.mid(2, line.size() - 2 - suffix.size())).territory();
+                    break;
+                }
+            }
+    }
+    if (t == QLocale::AnyTerritory)
+        t = QLocale::system().territory();
+    QString code = QLocale::territoryToCode(t);
+    const QString forced = qEnvironmentVariable("OMAMAKE_COUNTRY").trimmed().toUpper();
+    if (!forced.isEmpty()) {
+        code = forced;
+        t = QLocale::codeToTerritory(forced);
+    }
+    return {{QStringLiteral("zone"), QString::fromUtf8(zone.id())}, {QStringLiteral("country"), code},
+            {QStringLiteral("name"), QLocale::territoryToString(t)}};
 }

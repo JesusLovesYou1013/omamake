@@ -1,5 +1,6 @@
 #include "document/recovery.h"
 #include "document/document.h"
+#include "document/pack.h"
 #include "engine/stop.h"
 
 #include <QCoreApplication>
@@ -22,9 +23,12 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <malloc.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 extern char **environ;
 
@@ -65,6 +69,57 @@ bool readSmall(const char *path, char *buffer, std::size_t size) {
     return true;
 }
 
+// The window's own memory limit (cgroup v2 memory.max, the tightest of its group and the groups round it), when it
+// has one: e.g. a window started in a scope with MemoryMax, as test windows are. The system then still has memory to
+// spare when the window hits its limit and the kernel kills it outright (2026-11-20: a 2.4 GB window, 88 threaded
+// holes, gone with no popup and no recovery note), so the guard measures against that limit as well.
+struct GroupLimit {
+    std::string max, current, stat;   // /sys/fs/cgroup/<group>/memory.max, .current, .stat (made at start)
+};
+std::vector<GroupLimit> groupLimits() {
+    std::vector<GroupLimit> out;
+    char text[1024];
+    if (!readSmall("/proc/self/cgroup", text, sizeof text))
+        return out;
+    const char *at = std::strstr(text, "0::");
+    if (!at)
+        return out;
+    std::string group(at + 3);
+    group = group.substr(0, group.find('\n'));
+    for (;;) {
+        char max[64];
+        const std::string dir = "/sys/fs/cgroup" + group;
+        if (readSmall((dir + "/memory.max").c_str(), max, sizeof max) && std::strncmp(max, "max", 3) != 0)
+            out.push_back({dir + "/memory.max", dir + "/memory.current", dir + "/memory.stat"});
+        if (group.empty() || group == "/")
+            break;
+        group = group.substr(0, group.rfind('/'));
+    }
+    return out;
+}
+
+// The memory left under those limits, kB (the limit and what's free under it, the tightest), or {-1, -1} for none.
+// Reclaimable file cache (inactive_file) counts as free, as MemAvailable counts it.
+std::pair<long, long> groupRoom(const std::vector<GroupLimit> &limits) {
+    long limitKb = -1, roomKb = -1;
+    char text[4096];
+    for (const GroupLimit &g : limits) {
+        char max[64], current[64];
+        if (!readSmall(g.max.c_str(), max, sizeof max) || !readSmall(g.current.c_str(), current, sizeof current))
+            continue;
+        const long maxKb = std::strtol(max, nullptr, 10) / 1024, usedKb = std::strtol(current, nullptr, 10) / 1024;
+        long cache = 0;
+        if (readSmall(g.stat.c_str(), text, sizeof text))
+            cache = std::max(0L, kbOf(text, "\ninactive_file ")) / 1024;   // memory.stat counts bytes
+        const long room = maxKb - std::max(0L, usedKb - cache);
+        if (roomKb < 0 || room < roomKb) {
+            roomKb = room;
+            limitKb = maxKb;
+        }
+    }
+    return {limitKb, roomKb};
+}
+
 void say(const char *text) { (void)!::write(2, text, std::strlen(text)); }
 
 QString escaped(const QString &text) {   // as a JSON string's inside
@@ -82,6 +137,16 @@ bool alive(int pid) {
 }
 
 } // namespace
+
+long Recovery::limitKb() {
+    char text[4096];
+    long total = readSmall("/proc/meminfo", text, sizeof text) ? kbOf(text, "MemTotal:") : -1;
+    const auto [limit, room] = groupRoom(groupLimits());
+    (void)room;
+    if (limit > 0 && (total <= 0 || limit < total))
+        total = limit;
+    return total;
+}
 
 QString Recovery::folder() {
     QString state = qEnvironmentVariable("XDG_STATE_HOME");
@@ -136,6 +201,7 @@ Recovery::~Recovery() {
 void Recovery::watch() {
     char text[4096];
     std::chrono::steady_clock::time_point stoppedAt;
+    const std::vector<GroupLimit> limits = groupLimits();   // made once, at start: nothing allocated when memory is short
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(m_wake);
@@ -146,18 +212,62 @@ void Recovery::watch() {
             continue;
         if (!readSmall("/proc/meminfo", text, sizeof text))
             continue;
-        const long total = kbOf(text, "MemTotal:");
+        long total = kbOf(text, "MemTotal:");
         long avail = kbOf(text, "MemAvailable:");
         const long fake = m_fakeAvailKb.load();
         if (fake >= 0)
             avail = fake;
         if (total <= 0 || avail < 0)
             continue;
+        if (fake < 0 && !limits.empty()) {   // the window's own limit, when tighter than the system's
+            const auto [limitKb, roomKb] = groupRoom(limits);
+            if (limitKb > 0 && limitKb < total) {
+                avail = std::min(avail, roomKb);
+                total = limitKb;
+            }
+        }
         if (m_stopped) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stoppedAt).count();
             if (avail < total * kHardPercent / 100) {
                 say("memory guard: memory still falling; closing OmaMake now\n");
                 ::_exit(0);
+            }
+            if (!m_closing) {
+                // Owner, 2026-11-21: the operation stopped, OmaMake left open, when that gives the memory back. The
+                // stopped jobs end on their own (their Booleans break); then the engine's caches go, and memory read again.
+                if (omamake::heavyCount() == 0) {
+                    omamake::dropEngineCaches();
+                    ::malloc_trim(0);
+                    long availNow = avail;
+                    if (fake < 0 && readSmall("/proc/meminfo", text, sizeof text)) {
+                        availNow = kbOf(text, "MemAvailable:");
+                        if (!limits.empty()) {
+                            const auto [limitKb, roomKb] = groupRoom(limits);
+                            if (limitKb > 0 && limitKb < kbOf(text, "MemTotal:"))
+                                availNow = std::min(availNow, roomKb);
+                        }
+                    }
+                    if (availNow >= total * m_percent / 100) {
+                        char line[160];
+                        std::snprintf(line, sizeof line, "memory guard: the operation stopped; %ld MB free again, OmaMake stays open\n", availNow / 1024);
+                        say(line);
+                        ::unlink(m_notePath);
+                        m_stopped = false;
+                        omamake::clearMemoryStop();
+                        QMetaObject::invokeMethod(this, [this] {
+                            emit memoryAborted(QStringLiteral("Memory ran out: operation aborted"),
+                                               QStringLiteral("It was stopped before it finished, to protect the system. Nothing was changed."));
+                        }, Qt::QueuedConnection);
+                        continue;
+                    }
+                }
+                if (ms > kCloseMs) {   // the jobs didn't end, or memory didn't come back: closed, as before
+                    say("memory guard: memory didn't come back; closing OmaMake\n");
+                    m_closing = true;
+                    stoppedAt = std::chrono::steady_clock::now();
+                    closeAfterStop();
+                }
+                continue;
             }
             if (!m_acked && ms > kFallbackMs) {
                 // The window's thread didn't show the popup in time: the desktop's own notice, then close.
@@ -188,6 +298,8 @@ void Recovery::watch() {
                 continue;
         }
         stoppedAt = std::chrono::steady_clock::now();
+        m_closing = false;
+        m_acked = false;
         stopNow(avail, total);
     }
 }
@@ -198,9 +310,10 @@ void Recovery::stopNow(long availKb, long totalKb) {
     m_stopped = true;
     omamake::requestMemoryStop();
     char line[256];
-    std::snprintf(line, sizeof line, "memory guard: MemAvailable %ld MB of %ld MB (under %.0f %%): stopping and closing OmaMake\n",
+    std::snprintf(line, sizeof line, "memory guard: MemAvailable %ld MB of %ld MB (under %.0f %%): stopping the operation\n",
                   availKb / 1024, totalKb / 1024, m_percent);
     say(line);
+    QMetaObject::invokeMethod(m_doc, [doc = m_doc] { doc->logMemory(QStringLiteral("memory stop")); }, Qt::QueuedConnection);
     char body[4096];
     int n;
     {
@@ -217,6 +330,10 @@ void Recovery::stopNow(long availKb, long totalKb) {
         ::fsync(fd);
         ::close(fd);
     }
+}
+
+// The stop didn't give the memory back: the window shows "closing to protect system" and closes (GB-089 as it was).
+void Recovery::closeAfterStop() {
     QMetaObject::invokeMethod(this, [this] {
         emit memoryLow(QString::fromUtf8(kMessage),
                        m_snapSteps >= 0 ? QStringLiteral("Your design was saved for recovery. OmaMake will offer it the next time it opens.")
@@ -236,8 +353,14 @@ void Recovery::snapshotSoon() {
 
 // Every file of a set: "<stem>.json" (what it is), "<stem>.s<steps>.omamake" (the design after that many history steps),
 // "<stem>.stop.json" (a memory stop's note, once pending).
+// A window's recovery files: its states, its note and its "<stem>.blobs" folder (each big text once, fast-save).
 static QStringList filesOf(const QDir &dir, const QString &stem) {
-    return dir.entryList({stem + QStringLiteral(".*")}, QDir::Files);
+    return dir.entryList({stem + QStringLiteral(".*")}, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
+}
+
+static bool removeName(QDir &dir, const QString &name) {
+    const QString path = dir.filePath(name);
+    return QFileInfo(path).isDir() ? QDir(path).removeRecursively() : dir.remove(name);
 }
 
 static int stepsOfFile(const QString &name) {   // "<stem>.s<steps>.omamake" -> steps (-1: not one)
@@ -264,13 +387,14 @@ void Recovery::snapshot() {
     if (m_doc->historyLength() == 0 && m_doc->filePath().isEmpty()) {   // nothing to recover
         QDir dir(m_dir);
         for (const QString &name : filesOf(dir, m_stem))
-            dir.remove(name);
+            removeName(dir, name);
         return;
     }
     QElapsedTimer clock;
     clock.start();
     std::vector<Document::LaterSolid> later;
-    QJsonObject state = m_doc->recoveryState(later);
+    std::map<quint64, QByteArray> blobs;   // the big texts the state uses (shared with the document, not copied)
+    QJsonObject state = m_doc->recoveryState(later, blobs);
     if (state.isEmpty()) {
         m_soon->start(500);
         return;
@@ -287,10 +411,30 @@ void Recovery::snapshot() {
     if (m_writer.joinable())
         m_writer.join();
     const QString dir = m_dir, stem = m_stem;
-    m_writer = std::thread([this, state, later = std::move(later), readMs, steps, rewindTo, rowsAt, filePath, name, dir, stem]() mutable {
+    m_writer = std::thread([this, state, later = std::move(later), blobs = std::move(blobs), readMs, steps, rewindTo, rowsAt, filePath, name, dir, stem]() mutable {
         QElapsedTimer clock;
         clock.start();
-        // The solids new since the last time (the step's new body), written here, kept by the document for next time.
+        // fast-save (2026-11-26): each big text (a solid, an imported mesh or file) is a file of its own in
+        // "<stem>.blobs", written once; the state file holds only its key, so a step writes the small design text and
+        // the new body alone, never the whole design again.
+        QDir folder(dir);
+        const QString blobDir = folder.filePath(stem + QStringLiteral(".blobs"));
+        QDir().mkpath(blobDir);
+        bool blobsOk = true;
+        const auto writeBlob = [&](quint64 key, const QByteArray &text) {
+            if (m_blobsWritten.count(key))
+                return;
+            QSaveFile f(QDir(blobDir).filePath(QString::number(key)));
+            if (f.open(QIODevice::WriteOnly) && f.write(text) == text.size() && f.commit()) {
+                m_blobsWritten.insert(key);
+                qInfo().noquote() << QStringLiteral("recovery: kept a big text once, %1 bytes").arg(text.size());
+            }
+            else
+                blobsOk = false;
+        };
+        for (const auto &[key, text] : blobs)
+            writeBlob(key, text);
+        // The solids new since the last time (the step's new body), made into text here, kept by the document for next time.
         if (!later.empty()) {
             QJsonArray solids = state.value(QStringLiteral("solids")).toArray();
             QJsonArray sources = state.value(QStringLiteral("sources")).toArray();
@@ -298,29 +442,33 @@ void Recovery::snapshot() {
                 const std::string raw = one.write();
                 if (raw.empty())
                     continue;
-                const QString file = QString::fromLatin1(qCompress(QByteArray::fromRawData(raw.data(), qsizetype(raw.size()))).toBase64());
+                const QByteArray file = omamake::packBytes(QByteArray::fromRawData(raw.data(), qsizetype(raw.size()))).toBase64();
+                const quint64 key = Document::newBlobKey();
+                writeBlob(key, file);
                 const QString source = QString::fromStdString(m_doc->engineSourceOf(raw));
-                QJsonObject entry{{QStringLiteral("id"), one.body}, {QStringLiteral("file"), file}};
+                QJsonObject entry{{QStringLiteral("id"), one.body}, {QStringLiteral("file"), Document::blobMarker(key)}};
                 if (!source.isEmpty()) {
                     entry.insert(QStringLiteral("source"), source);
                     if (std::none_of(sources.begin(), sources.end(), [&](const QJsonValue &v) { return v.toObject().value(QStringLiteral("name")).toString() == source; })) {
                         const std::string mesh = m_doc->engineSourceBytes(source.toStdString());
-                        sources.append(QJsonObject{{QStringLiteral("name"), source},
-                                                   {QStringLiteral("mesh"), QString::fromLatin1(qCompress(QByteArray::fromRawData(mesh.data(), qsizetype(mesh.size()))).toBase64())}});
+                        const QByteArray text = omamake::packBytes(QByteArray::fromRawData(mesh.data(), qsizetype(mesh.size()))).toBase64();
+                        const quint64 meshKey = Document::newBlobKey();
+                        writeBlob(meshKey, text);
+                        sources.append(QJsonObject{{QStringLiteral("name"), source}, {QStringLiteral("mesh"), Document::blobMarker(meshKey)}});
+                        QMetaObject::invokeMethod(m_doc, [doc = m_doc, name = source.toStdString(), text, meshKey] { doc->keepSourceText(name, text, meshKey); }, Qt::QueuedConnection);
                     }
                 }
                 solids.append(entry);
-                QMetaObject::invokeMethod(m_doc, [doc = m_doc, body = one.body, file, source] { doc->keepSolidText(body, file, source); }, Qt::QueuedConnection);
+                QMetaObject::invokeMethod(m_doc, [doc = m_doc, body = one.body, file, key, source] { doc->keepSolidText(body, file, key, source); }, Qt::QueuedConnection);
             }
             state.insert(QStringLiteral("solids"), solids);
             if (!sources.isEmpty())
                 state.insert(QStringLiteral("sources"), sources);
         }
         const QByteArray bytes = QJsonDocument(state).toJson(QJsonDocument::Compact);
-        QDir folder(dir);
         const QString mine = QStringLiteral("%1.s%2.omamake").arg(stem).arg(steps);
         QSaveFile file(folder.filePath(mine));
-        bool ok = file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
+        bool ok = blobsOk && file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
         if (ok) {
             // Kept: this one, and back to the state 2 items before it (the newest at or before rewindTo); undone
             // states (more steps than now) and older ones go.
@@ -329,6 +477,9 @@ void Recovery::snapshot() {
                 if (const int s = stepsOfFile(n); s >= 0 && s <= rewindTo)
                     floor = std::max(floor, s);
             QJsonArray states;
+            std::set<quint64> used;
+            for (const quint64 key : Document::blobKeysIn(bytes))
+                used.insert(key);
             for (const QString &n : filesOf(folder, stem)) {
                 const int s = stepsOfFile(n);
                 if (s < 0)
@@ -337,8 +488,24 @@ void Recovery::snapshot() {
                     folder.remove(n);
                     continue;
                 }
+                if (n != mine) {   // the big texts the kept states use (each state file is small)
+                    QFile kept(folder.filePath(n));
+                    if (kept.open(QIODevice::ReadOnly))
+                        for (const quint64 key : Document::blobKeysIn(kept.readAll()))
+                            used.insert(key);
+                }
                 states.append(QJsonObject{{QStringLiteral("steps"), s}, {QStringLiteral("file"), n},
                                           {QStringLiteral("rows"), rowsAt.count(s) ? rowsAt.at(s) : -1}});
+            }
+            // Big texts no kept state uses any more go (a body undone or replaced, older than the kept states).
+            QDir blobFolder(blobDir);
+            for (const QString &n : blobFolder.entryList(QDir::Files)) {
+                bool number = false;
+                const quint64 key = n.toULongLong(&number);
+                if (number && !used.count(key)) {
+                    blobFolder.remove(n);
+                    m_blobsWritten.erase(key);
+                }
             }
             QSaveFile meta(folder.filePath(stem + QStringLiteral(".json")));
             const QJsonObject about{{QStringLiteral("app"), QStringLiteral("omamake")},
@@ -364,6 +531,8 @@ void Recovery::snapshot() {
 void Recovery::writeDone(qint64 readMs, qint64 ms, qint64 bytes, int steps, int rewindTo, const QString &filePath, const QString &name) {
     m_writing = false;
     if (bytes >= 0) {
+        qInfo().noquote() << QStringLiteral("recovery: wrote %1 bytes in %2 ms (design read on the window's thread %3 ms), %4 steps")
+                                 .arg(bytes).arg(ms).arg(readMs).arg(steps);
         ++m_writes;
         m_lastMs = ms;
         m_lastReadMs = readMs;
@@ -419,9 +588,9 @@ void Recovery::findPending() {
     for (const QString &noteName : dir.entryList({QStringLiteral("memory-stop-*.json")}, QDir::Files))
         if (!alive(noteName.mid(12, noteName.size() - 17).toInt()))
             dir.remove(noteName);                        // a stop with nothing saved yet: nothing to offer
-    for (const QString &n : dir.entryList({QStringLiteral("window-*.omamake")}, QDir::Files))
+    for (const QString &n : dir.entryList({QStringLiteral("window-*.omamake"), QStringLiteral("window-*.blobs")}, QDir::Files | QDir::Dirs))
         if (!alive(n.section(QLatin1Char('.'), 0, 0).mid(7).toInt()))
-            dir.remove(n);                               // a design file whose note never got written
+            removeName(dir, n);                          // a design file (or its big texts) whose note never got written
     // Pending ones an earlier start found and nobody answered (that window closed first) are offered again.
     for (const QString &metaName : dir.entryList({QStringLiteral("pending-*.json")}, QDir::Files)) {
         if (metaName.endsWith(QLatin1String(".stop.json")))
@@ -441,7 +610,7 @@ void Recovery::findPending() {
         const bool there = dir.exists(QStringLiteral("%1.s%2.omamake").arg(it->stem).arg(it->meta.value(QStringLiteral("steps")).toInt(-1)));
         if (!there)
             for (const QString &n : filesOf(dir, it->stem))
-                dir.remove(n);
+                removeName(dir, n);
         it = there ? std::next(it) : found.erase(it);
     }
     if (found.empty())
@@ -527,7 +696,7 @@ void Recovery::setAside(const QString &stem, const QString &into) {
     sets.erase(std::remove_if(sets.begin(), sets.end(), [](const QString &n) { return n.endsWith(QLatin1String(".stop.json")); }), sets.end());
     for (int i = kKeep; i < sets.size(); ++i)
         for (const QString &name : filesOf(kept, sets[i].chopped(5)))
-            kept.remove(name);
+            removeName(kept, name);
 }
 
 void Recovery::removeOwn() {
@@ -542,7 +711,7 @@ void Recovery::removeOwn() {
         m_writer.join();
     QDir dir(m_dir);
     for (const QString &name : filesOf(dir, m_stem))
-        dir.remove(name);
+        removeName(dir, name);
 }
 
 void Recovery::testSqueeze(int availMb) {

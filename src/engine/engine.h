@@ -10,9 +10,11 @@
 // Units: millimetres everywhere inside the engine. Inches are a display matter.
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace omamake {
@@ -128,6 +130,58 @@ struct ChamferEdge {
                             // d1 (chord: d1 the diameter of the circle it touches the faces in)
 };
 enum class ChamferCorner { Chamfer, Miter, Blend };
+// Thread (Hole/Thread phase 2, owner 2026-11-20): a round face of a body (a hole or a shaft) as a thread sees it.
+// Its axis runs from its START end (axisPoint) into the face (axisDir): the start is the open end (a hole's mouth,
+// a shaft's free end); with both ends open the face's own first end, with `fromEnd` the other one.
+struct ThreadSite {
+    bool internal = false;          // a hole (the face looks in at its axis); false: a shaft
+    double axisPoint[3] = {0, 0, 0}, axisDir[3] = {0, 0, 1};
+    double seamDir[3] = {1, 0, 0};  // where the face's own seam is (its angle 0), square to the axis
+    double radius = 0;              // mm
+    double length = 0;              // along the axis, start to end (mm)
+    bool openStart = false, openEnd = false;   // open air just past that end, beside the wall
+};
+// One thread cut into a round face. The thread's shape is `profile`: the solid to take away, as a closed outline
+// in the half plane through the axis, x the distance from the axis, y along the axis (mm), one pitch of it at
+// the thread's start; swept along a right-hand (or left-hand) helix of lead pitch * starts, from `from` to `to`
+// along the axis (mm from the start end), each start one pitch further. First the face is made `radiusTo` (0:
+// as it is); a hole gets a bore of `boreRadius` from its mouth to `from` (0: none): the clearance bore or a
+// counterbore, or with `boreTopRadius` a countersink, a cone from that radius at the mouth to `boreRadius` at `from`
+// (owner, 2026-11-21).
+struct ThreadCut {
+    int face = -1;
+    bool fromEnd = false;
+    double radiusTo = 0;
+    std::vector<Point2> profile;
+    double pitch = 1;
+    int starts = 1;
+    bool leftHand = false;
+    double from = 0, to = 0;
+    double boreRadius = 0;
+    double boreTopRadius = 0;   // > 0: the bore is a countersink cone
+    // Where the counterbore / countersink ends (owner, 2026-11-21: Start of thread is the thread's own start, from the
+    // head's floor): the head (`boreRadius`, `boreTopRadius` as above) runs from the mouth to `headTo`, then a clearance
+    // bore of `clearRadius` (0: none, plain drilled hole) on down to `from`. 0: as before, the head runs to `from`.
+    double headTo = 0;
+    double clearRadius = 0;
+    double headEnd() const { return headTo > 0 ? std::min(headTo, from) : from; }
+    // The thread starts on the floor of a bore wider than it (only air above): the head reaching `from`, or the
+    // clearance bore under it.
+    bool boredToStart() const { return boreRadius > 0 && from > 1e-7 && (headEnd() >= from - 1e-7 || clearRadius > 0); }
+    // A shaft's Start end chamfered at 45 degrees, from the thread's root (the profile's smallest radius) at the end
+    // face out past the thread's outside, so the thread runs out onto it (owner, 2026-11-21). Open Start only.
+    bool chamfer = false;
+    // A shaft's ends (owner, 2026-11-21, second round; `ends` set by specs from then, older files as they were):
+    // each open end the thread runs out to chamfered 45 degrees, `chamferSize` along the shaft (0: from the thread's
+    // root); an end the thread runs up to a head (the body wider there) joined by `headJoin` 1, a 45 degree bevel
+    // of metal added in the corner, `joinSize` out past the thread's outside, or 2, a runout groove cut into the shaft
+    // beside the head, `runoutDepth` below the thread's root, `runoutWidth` along the shaft; a thread stopping short
+    // of a head fades out over its last turn.
+    bool ends = false;
+    double chamferSize = 0;
+    int headJoin = 0;
+    double joinSize = 0, runoutDepth = 0, runoutWidth = 0;
+};
 struct ChamferReport {
     std::vector<int> ranThrough;    // too big for the faces beside them: carried on through what lies there
     std::vector<int> skipped;       // left sharp
@@ -148,10 +202,18 @@ public:
     // from < to or the other way). `taper` in degrees, Fusion's way round: positive widens the shape
     // as it goes, negative narrows it. 0 if it can't be made (the Lite engine makes no taper).
     virtual BodyId extrudeOn(const Profile &profile, const Placement &place, double from, double to, double taper) = 0;
+    // Revolve (GB-098): the profile on `place` (the same face extrudeOn pushes) turned about the axis through
+    // `axisPoint` along `axisDir` (a unit vector lying in the profile's plane), from `from` to `to` degrees,
+    // right-handed about `axisDir`. 0 if it can't be made; the Lite engine makes none.
+    virtual BodyId revolveOn(const Profile &profile, const Placement &place, const double axisPoint[3], const double axisDir[3],
+                             double from, double to) {
+        (void)profile; (void)place; (void)axisPoint; (void)axisDir; (void)from; (void)to;
+        return 0;
+    }
     // A flat face of a body (its number in the body's mesh, as faceProfile) pushed exactly as it is: its
     // own edges and curves, nothing sampled, so the extrude meets the body edge for edge. `place` is the
     // one faceProfile gives; `from`, `to` and `taper` as extrudeOn. 0 if it can't be made (the Lite
-    // engine has no faces; the caller then pushes the face's outline).
+    // engine can't push a face as it is; the caller then pushes the face's outline).
     virtual BodyId extrudeFace(BodyId body, int face, const Placement &place, double from, double to, double taper) = 0;
     // A body's own flat face (numbered as faceProfile) moved `distance` along `place`'s normal, its
     // neighbouring faces carried on along their own surfaces to meet it: the body itself pulled out or
@@ -203,7 +265,7 @@ public:
     virtual double gap(BodyId a, BodyId b, double search) const = 0;
     // A flat face of a body (by its number in the body's mesh) as the sheet it lies on, its normal
     // pointing out of the body, and its outline in that sheet (the first loop the outside, the rest holes).
-    // False if the face is curved or there is no such face (the Lite engine has no faces to give).
+    // False if the face is curved or there is no such face (the Lite engine: its outline read off its triangles).
     virtual bool faceProfile(BodyId body, int face, Placement &place, Profile &profile) const = 0;
     // A face's exact plane (a point on it and its outward normal), when it is a true plane. False
     // otherwise, or when the engine only has triangles.
@@ -249,6 +311,24 @@ public:
     // Chain); and a feature's edges: those of `now` on faces lying where `after` has a face `before` hadn't
     // (before 0: all of after's).
     virtual std::vector<int> faceEdges(BodyId body, int face) const { (void)body; (void)face; return {}; }
+    // Construction planes (owner, 2026-11-19). A face's own surface nearest `near` (mm): the point on it, its
+    // normal there (out of the body), its two surface directions (u, v: the surface's own parameter directions,
+    // unit length, v made square to u in the face's tangent plane); `kind` 0 flat, 1 cylinder, 2 cone, 3 other;
+    // for a cylinder or cone also its axis (a point on it and its direction) and its radius at the point found.
+    struct SurfaceAt {
+        double point[3] = {0, 0, 0}, normal[3] = {0, 0, 1}, u[3] = {1, 0, 0}, v[3] = {0, 1, 0};
+        int kind = 3;
+        double axisPoint[3] = {0, 0, 0}, axisDir[3] = {0, 0, 1};
+        double radius = 0;
+    };
+    virtual bool surfaceAt(BodyId body, int face, const double near[3], SurfaceAt &out) const {
+        (void)body; (void)face; (void)near; (void)out; return false;
+    }
+    // An edge (numbered as in the body's mesh) `along` mm from its start (beyond its ends: carried on straight
+    // along its end direction): the point there and the unit direction it runs, and its whole length.
+    virtual bool edgeAt(BodyId body, int edge, double along, double point[3], double tangent[3], double &length) const {
+        (void)body; (void)edge; (void)along; (void)point; (void)tangent; (void)length; return false;
+    }
     virtual std::vector<int> tangentChain(BodyId body, const std::vector<int> &edges) const { (void)body; return edges; }
     virtual std::vector<int> featureEdges(BodyId now, BodyId before, BodyId after) const { (void)now; (void)before; (void)after; return {}; }
     // Where each edge's chamfer lies halfway along it: 9 numbers (the edge's point, the bevel's end on d1's face,
@@ -256,6 +336,37 @@ public:
     virtual std::vector<std::vector<double>> chamferSections(BodyId body, const std::vector<ChamferEdge> &edges) const {
         (void)body;
         return std::vector<std::vector<double>>(edges.size());
+    }
+    // Thread: a round face as threadSite says above (false: not a whole round face, or the Lite engine); and the
+    // body with these threads cut, a new body, or 0 and why. The Lite engine has no threads.
+    virtual bool threadSite(BodyId body, int face, bool fromEnd, ThreadSite &site) const {
+        (void)body; (void)face; (void)fromEnd; (void)site; return false;
+    }
+    // Thread's instant preview (owner, 2026-11-20: a hole added or taken away on screen in under 0.25 s, 54 holes in
+    // under 1 s): `shown` (the body as drawn) with each picked hole's wall taken out and a low poly threaded insert
+    // in its place, made once a size and moved to each hole. False: not this way (a shaft, a bore past the hole's
+    // own size, the Lite engine); the preview is worked out as below then.
+    virtual bool threadInstant(BodyId body, const std::vector<ThreadCut> &cuts, const Mesh &shown, Mesh &out) {
+        (void)body; (void)cuts; (void)shown; (void)out; return false;
+    }
+    // Thread's preview as triangles (the engine may draw it without putting the body together); false: nothing.
+    // `quick`: what isn't made yet may be drawn from triangles (`exact` false then; ask again without it).
+    virtual bool threadPreview(BodyId body, const std::vector<ThreadCut> &cuts, Mesh &out, std::string &why, bool quick = false,
+                               bool *exact = nullptr) {
+        if (exact)
+            *exact = true;
+        (void)quick;
+        const BodyId made = thread(body, cuts, why);
+        if (!made)
+            return false;
+        out = mesh(made);
+        release(made);
+        return true;
+    }
+    virtual BodyId thread(BodyId body, const std::vector<ThreadCut> &cuts, std::string &why) {
+        (void)body; (void)cuts;
+        why = "Threads need the exact engine";
+        return 0;
     }
     virtual BodyId translate(BodyId body, double x, double y, double z) = 0;
     // Read a STEP file, in its own position and sized in mm whatever its units. 0 and why if it
@@ -281,6 +392,18 @@ public:
     // now (a body's solid never changes), written when the function runs. Empty: this engine can't save.
     virtual std::function<std::string()> saveBodyLater(BodyId body) const { (void)body; return {}; }
     virtual BodyId loadBody(const std::string &bytes) = 0;
+    // The exact solid a Lite body came from (owner, 2026-11-26: "we would really be saving into 'Solid' geometry that
+    // Open Cascade would directly know"): the Heavy engine's saveBody bytes of a solid Lite opened or imported and has
+    // not changed since (a Heavy-saved body, an imported STEP file's solid). Lite's saveBody carries them after its
+    // triangles (withExact), so a Lite design file keeps them; the Heavy engine's loadBody reads them straight back,
+    // and Lite's loadBody keeps them with the body again. Empty: the body has none (Heavy: saveBody is the exact solid).
+    virtual std::string exactOf(BodyId body) const { (void)body; return {}; }
+    // A body handed as it is to another engine of the same kind in this program (a preview's or Done's own engine on
+    // a worker; owner, 2026-11-25: the tools work on the geometry shown, nothing saved or copied for it): the Lite
+    // engine shares the body itself (Manifold's bodies are safe to share between threads), so it is the same
+    // triangles, in the same order, with the same face numbers. Empty / 0: not this way (Heavy: saveBody / loadBody).
+    virtual std::shared_ptr<const void> shareBody(BodyId body) const { (void)body; return {}; }
+    virtual BodyId takeShared(const std::shared_ptr<const void> &body) { (void)body; return 0; }
     // The triangles an imported mesh came in as travel with its saved bytes: a body loaded from
     // bytes a mesh's body was saved as fits from that mesh again, not from its own flats meshed
     // anew (that gave a different fit after undo/redo or reopening). sourceOf names the mesh behind
@@ -294,9 +417,49 @@ public:
 
     virtual Mesh mesh(BodyId body) const = 0;
     virtual void release(BodyId body) = 0;
+    // Memory stop (owner, 2026-11-21): a body nothing shows right now (kept for undo, redo or the Timeline) written to
+    // `path` and let go of here; it comes back from that file by itself, under the same id, the moment anything asks
+    // for it. writeBody: the file's size in bytes (0: can't). parkOnDisk: let go of, once written (false: can't).
+    virtual std::size_t writeBody(BodyId body, const std::string &path) const { (void)body; (void)path; return 0; }
+    virtual bool parkOnDisk(BodyId body, const std::string &path) { (void)body; (void)path; return false; }
+    virtual std::size_t bodiesHeld() const { return 0; }        // in memory (the memory report)
+    virtual bool bodyOnDisk(BodyId body) const { (void)body; return false; }
+    virtual std::size_t bodiesOnDisk() const { return 0; }
 };
 
 std::unique_ptr<GeometryEngine> makeLiteEngine();
 std::unique_ptr<GeometryEngine> makeHeavyEngine();
+// A Lite body's bytes whose triangles are all an imported file's (Import Mesh in Lite; owner, 2026-11-26: "work with
+// Lite's triangles, the Lite's triangles are solely a performance boost"), as points and corners (3 a triangle,
+// anticlockwise from outside), for the Heavy engine to make its solid from as its own Import Mesh does (read only as
+// an Import Mesh step's own solid: an opened body without an exact solid is made from the steps). False: not
+// Lite's bytes, or Lite made some of it itself (that comes from the design's steps). Defined in liteengine.cpp.
+bool liteImportedTriangles(const std::string &bytes, std::vector<double> &points, std::vector<std::uint64_t> &corners);
+
+// The exact solid carried at the end of a Lite body's bytes (see GeometryEngine::exactOf): ...triangles, the exact
+// bytes, their length (8 bytes), "OMEXACT1". Empty: none carried.
+inline constexpr char kExactMagic[8] = {'O', 'M', 'E', 'X', 'A', 'C', 'T', '1'};
+inline std::string_view exactInside(const std::string &bytes) {
+    if (bytes.size() < 16 || bytes.compare(bytes.size() - 8, 8, kExactMagic, 8) != 0)
+        return {};
+    std::uint64_t size = 0;
+    std::memcpy(&size, bytes.data() + bytes.size() - 16, sizeof size);
+    if (size == 0 || size > bytes.size() - 16)
+        return {};
+    return std::string_view(bytes).substr(bytes.size() - 16 - size, size);
+}
+// A Lite body's bytes without what exactInside finds (its own triangles only).
+inline std::string_view withoutExact(const std::string &bytes) {
+    const std::string_view exact = exactInside(bytes);
+    return std::string_view(bytes).substr(0, exact.empty() ? bytes.size() : bytes.size() - 16 - exact.size());
+}
+inline void appendExact(std::string &bytes, const std::string &exact) {
+    if (exact.empty())
+        return;
+    const std::uint64_t size = exact.size();
+    bytes += exact;
+    bytes.append(reinterpret_cast<const char *>(&size), sizeof size);
+    bytes.append(kExactMagic, sizeof kExactMagic);
+}
 
 } // namespace omamake

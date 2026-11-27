@@ -28,6 +28,9 @@ Item {
     // While gaps are ringed the stepper takes the guide's place (the guide waits under it).
     readonly property bool stepperOn: gaps && gapCount > 0
     signal toggleConstruction()
+    // Another pick waiting for a click (New Component's parent, owner 2026-11-19): its words in the bar, Cancel sends this.
+    property string pickText: ""
+    signal pickCancelled()
     signal findGaps()
 
     // Which of the two it shows, kept while fading out so it never flips on the way.
@@ -37,6 +40,7 @@ Item {
         function onActiveChanged() { if (bar.sketch.active) bar.asSketch = true }
         function onPickingChanged() { if (bar.sketch.picking) bar.asSketch = false }
     }
+    onPickTextChanged: if (pickText) asSketch = false
 
     // The tool's name and the guide's words, kept while their pills fade out.
     property string shownTool: ""
@@ -64,7 +68,7 @@ Item {
         radius: height / 2
         color: Qt.rgba(bar.theme.panelBg.r, bar.theme.panelBg.g, bar.theme.panelBg.b, 0.92)
         border.color: bar.asSketch ? bar.theme.success : bar.theme.borderStrong
-        opacity: bar.sketch.active || bar.sketch.picking ? 1 : 0
+        opacity: bar.sketch.active || bar.sketch.picking || bar.pickText ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 150 } }
 
@@ -244,7 +248,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             visible: !bar.asSketch
             elide: Text.ElideRight
-            text: "Click a plane or a flat face"
+            text: bar.pickText || "Click a plane or a flat face"
             color: bar.theme.textSecondary
             font.pixelSize: 13
         }
@@ -273,7 +277,7 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: bar.asSketch ? bar.sketch.finish() : bar.sketch.picking = false
+                onClicked: bar.asSketch ? bar.sketch.finish() : bar.pickText ? bar.pickCancelled() : bar.sketch.picking = false
             }
         }
     }

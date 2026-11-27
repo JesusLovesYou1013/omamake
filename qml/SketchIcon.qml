@@ -6,7 +6,7 @@ import QtQuick
 // shape with the points you give it as dots): line, rectangles (2-point, 3-point, centre),
 // circles (centre, 2-point, 3-point, 2-tangent, 3-tangent), arcs, polygons, slots, splines,
 // conic, point, ellipse, text, mirror, patterns, fillet, chamfers, offset, trim, extend, break,
-// scale, blend, move/copy, delete, construction, project, create sketch; and in the model, extrude.
+// scale, blend, move/copy, delete, construction, project, new sketch (a set square and pencil); and in the model, extrude.
 // Drawn here so it looks the same in every font. `kind` is a constraint type (any type the solver
 // knows is mapped by `kindFor`), `ink` the colour. Size 18 by default (the glyph is drawn in 16); any other size
 // paints the glyph at that size (GB-059), so it stays sharp.
@@ -52,7 +52,7 @@ Canvas {
         c.scale(s, s)
         const kind = icon.kind
         // (Extrude's block spans 2..14 x 1.6..13.5: 1.3 about its own middle fills the box the same.)
-        const k = !icon.full || kind === "chamfermodel" || kind === "filletmodel" ? 1 : kind === "extrude" ? 1.3 : 1.22
+        const k = !icon.full || kind === "chamfermodel" || kind === "filletmodel" || kind === "threadmodel" || kind === "sketch" ? 1 : kind === "extrude" ? 1.3 : 1.22
         const my = kind === "extrude" ? 7.6 : 8
         if (k !== 1) { c.translate(8, 8); c.scale(k, k); c.translate(-8, -my) }
         c.strokeStyle = ink
@@ -139,6 +139,38 @@ Canvas {
             c.globalAlpha = 0.45; c.fill(); c.globalAlpha = 1; c.stroke()
             line(8, 11, 8, 3.8); tip(8, 1.6, 0, -1, 3.4); return
         }
+        // Revolve (GB-098): the profile (filled, Extrude's weight) on one side of its dashed axis, the solid it
+        // sweeps out drawn faint as Extrude's block is (top ellipse and sides), and the turn as a bold arrow round
+        // the front of the axis at the foot. OmaMake's own drawing, after what Fusion's icon shows.
+        // Construction planes (owner, 2026-11-19): OmaMake's own drawings. A plane is a slanted square seen at an
+        // angle, filled faintly; what it's made from is drawn bold (a face, a line, points, a round face, a path).
+        if (kind.startsWith("plane")) {
+            const quad = (x, y, w, h, s) => [[x + s, y], [x + w + s, y], [x + w, y + h], [x, y + h], [x + s, y]]
+            const sheet = (pts, alpha) => { c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.globalAlpha = alpha; c.fill(); c.globalAlpha = 1; c.stroke() }
+            if (kind === "planeoffset") { thin(); c.globalAlpha = 0.6; sheet(quad(1.5, 10.5, 9, 4, 4), 0.2); c.globalAlpha = 1; bold(); sheet(quad(1.5, 2, 9, 4, 4), 0.4); thin(); line(8, 9.6, 8, 6.8); tip(8, 6.2, 0, -1, 2.6); return }
+            if (kind === "planeangle") { thin(); sheet(quad(1.5, 10, 9, 4.5, 4), 0.15); bold(); line(1.5, 14.5, 10.5, 14.5); sheet([[1.5, 14.5], [10.5, 14.5], [14.5, 4], [5.5, 4], [1.5, 14.5]], 0.4); thin(); arcAt(10.5, 14.5, 4.2, -PI * 0.42, -PI * 0.08); return }
+            if (kind === "planetangent") { bold(); ring(6, 10, 4.2); c.globalAlpha = 0.25; dot(6, 10, 4.2); c.globalAlpha = 1; sheet(quad(1, 2.6, 10, 3.2, 4), 0.4); dot(6, 5.8, 1.3); return }
+            if (kind === "planemid") { thin(); sheet(quad(1.5, 1.5, 9, 3.4, 4), 0.15); sheet(quad(1.5, 11.1, 9, 3.4, 4), 0.15); bold(); sheet(quad(1.5, 6.3, 9, 3.4, 4), 0.45); return }
+            if (kind === "planeperp") { thin(); sheet(quad(1, 10.5, 10, 4, 4), 0.15); bold(); sheet([[5, 12.5], [11, 12.5], [11, 2], [5, 2], [5, 12.5]], 0.4); return }
+            if (kind === "planeedges") { thin(); sheet(quad(1.5, 4, 9, 8, 4), 0.25); bold(); line(4.2, 6, 2.4, 11); line(12.8, 6, 11, 11); return }
+            if (kind === "plane3pt") { thin(); sheet(quad(1.5, 4, 9, 8, 4), 0.25); bold(); dot(6.5, 6, 1.6); dot(12, 7.5, 1.6); dot(4.5, 10.5, 1.6); return }
+            if (kind === "planetanpoint") { bold(); c.beginPath(); c.moveTo(1.5, 14.5); c.quadraticCurveTo(8, 4, 14.5, 14.5); c.stroke(); thin(); sheet(quad(1, 4.5, 10, 4, 4), 0.35); bold(); dot(8, 9.2, 1.7); return }
+            if (kind === "planepath") { bold(); c.beginPath(); c.moveTo(1.5, 13.5); c.bezierCurveTo(5, 13.5, 6, 3, 14.5, 3); c.stroke(); thin(); sheet([[5, 13], [9.5, 11], [9.5, 2.5], [5, 4.5], [5, 13]], 0.35); dot(7.4, 8.3, 1.5); return }
+        }
+        if (kind === "revolve") {
+            const ell = (cx, cy, rx, ry, a0, a1) => { const pts = []; for (let i = 0; i <= 24; i++) { const t = a0 + (a1 - a0) * i / 24; pts.push([cx + rx * Math.cos(t), cy + ry * Math.sin(t)]) } path(pts) }
+            thin(); c.globalAlpha = 0.5
+            ell(8, 3.4, 6, 1.7, 0, 2 * PI); line(2, 3.4, 2, 11.4); line(14, 3.4, 14, 11.4)
+            c.globalAlpha = 1
+            bold(); c.beginPath(); c.rect(8.9, 3.4, 5.1, 8); c.globalAlpha = 0.45; c.fill(); c.globalAlpha = 1; c.stroke()
+            thin(); dash(true); line(8, 0.8, 8, 15.2); dash(false)
+            bold()
+            const a0 = 0.08 * PI, a1 = 0.86 * PI, cx = 8, cy = 12.6, rx = 6, ry = 1.9
+            ell(cx, cy, rx, ry, a0, a1)
+            const ex = cx + rx * Math.cos(a1), ey = cy + ry * Math.sin(a1)
+            const dx = -rx * Math.sin(a1), dy = ry * Math.cos(a1), dl = Math.hypot(dx, dy)
+            tip(ex + dx / dl * 2.4, ey + dy / dl * 2.4, dx / dl, dy / dl, 3.2); return
+        }
         // Model Chamfer and Fillet (GB-059, owner pt161u: "The angle for chanfer needs to be obvious and the radius
         // for fillet needs to be obvious at the smaller sizes"); facing as Fusion 360's (GB-060, owner pt162u: Fillet's
         // corner top right, Chamfer's top left, drawn mirrored). GB-062 (owner pt164u: "the profile of the object
@@ -169,7 +201,46 @@ Canvas {
                 arcAt(Rt, T + R, 3.8, -PI * 3 / 4, -PI / 2)
             return
         }
-        if (kind === "sketch") { bold(); path([[2, 12], [4.5, 4], [14, 4], [11.5, 12], [2, 12]]); thin(); line(5.5, 9, 9, 6.5); dot(9, 6.5, 1.3); return }
+        // Thread (Hole/Thread phase 2, owner 2026-11-20): a threaded shaft side on, in the model Chamfer / Fillet's
+        // way: its whole outline one fine line, the sides the thread's 60 degree teeth, a flat fill, the crests drawn
+        // across it on the slant a thread has, finer still.
+        if (kind === "threadmodel") {
+            const top = 1.2, bot = 14.8, p = 2.2, inL = 4.6, outL = 2.6, inR = 11.4, outR = 13.4
+            const teeth = []
+            for (let y = top; y <= bot + 1e-6; y += p / 2) teeth.push(y)
+            const outline = () => {
+                c.beginPath(); c.moveTo(inL, top)
+                teeth.forEach((y, i) => c.lineTo(i % 2 ? outL : inL, y))
+                c.lineTo(inR, bot)
+                for (let i = teeth.length - 1; i >= 0; --i) c.lineTo(i % 2 ? outR : inR, teeth[i] - p / 4)
+                c.lineTo(inR, top); c.closePath()
+            }
+            outline(); c.globalAlpha = 0.22; c.fill(); c.globalAlpha = 1
+            c.lineJoin = "miter"; c.lineWidth = 1.3; outline(); c.stroke()
+            c.lineWidth = 0.8; c.globalAlpha = 0.7
+            for (let i = 1; i < teeth.length; i += 2) line(outL + 0.6, teeth[i], outR - 0.6, teeth[i] - p / 4)
+            c.globalAlpha = 1
+            return
+        }
+        // Sketch (owner, 2026-11-19): a drafting set square (90° triangle, its cut-out) with a pencil lying across it,
+        // for New Sketch and a sketch's step on the Timeline. Drawn edge to edge, as the model Chamfer / Fillet.
+        if (kind === "sketch") {
+            c.lineJoin = "round"
+            bold(); path([[1, 1.8], [1, 15], [14.2, 15], [1, 1.8]])
+            c.globalAlpha = 0.22; c.fill(); c.globalAlpha = 1
+            thin(); path([[3.7, 7.6], [3.7, 12.3], [8.4, 12.3], [3.7, 7.6]])
+            c.save(); c.translate(6.4, 9.6); c.rotate(-PI / 4)
+            const pencil = () => { c.beginPath(); c.moveTo(0, 0); c.lineTo(3, -1.6); c.lineTo(12.6, -1.6); c.lineTo(12.6, 1.6); c.lineTo(3, 1.6); c.closePath() }
+            c.globalCompositeOperation = "destination-out"          // a gap round the pencil, so it lies on top
+            pencil(); c.lineWidth = 3.4 / k; c.stroke(); c.fill()
+            c.globalCompositeOperation = "source-over"
+            bold(); pencil(); c.stroke()
+            thin(); line(3, -1.6, 3, 1.6)
+            c.globalAlpha = 0.55; c.fillRect(10.4, -1.6, 2.2, 3.2); c.globalAlpha = 1
+            c.beginPath(); c.moveTo(0, 0); c.lineTo(1.3, -0.7); c.lineTo(1.3, 0.7); c.closePath(); c.fill()
+            c.restore()
+            return
+        }
         switch (icon.kindFor(icon.kind)) {
         case "horizontal": line(3.5, 8, 12.5, 8); break
         case "vertical": line(8, 3.5, 8, 12.5); break

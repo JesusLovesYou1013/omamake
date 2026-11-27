@@ -575,10 +575,9 @@ QtObject {
     // The faces a box takes. A window takes faces whose whole rim is inside; a crossing also takes
     // any face the box touches, or lies wholly within (found by what is seen under the box's corners
     // and middle, since such a face has no rim line near the box).
-    // A box takes only what the camera can see, never what lies behind the model's wall (the thread
-    // inside a bore, the far side). Select Through, to take hidden things too, is a later addition
-    // (owner, 2026-11-02); this switch is where it will plug in.
-    property bool selectThrough: false
+    // A box takes only what the camera can see (the thread inside a bore, the far side stay out) unless Select
+    // Through is on: then whatever lies in the box, seen or not (owner, 2026-11-02; followed by boxes 2026-11-20).
+    property bool selectThrough: false   // the Select Through switch (Main binds it)
     function eyeForHidden() {
         const r = selection.rayAt(0, 0)          // the camera's place, or its direction when ortho
         return selection.ortho ? r.direction : r.origin
@@ -646,17 +645,32 @@ QtObject {
     function boxFaces(hits, crossing, left, right, top, bottom) {
         const taken = new Set()
         const rimmed = []
-        for (const part of doc.faceOutlines())
-            if (hits(part.paths.map(path => path.map(p => screenOf(p)))))
+        for (const part of doc.faceOutlines()) {
+            const paths = part.paths.map(path => path.map(p => screenOf(p)))
+            if (hits(paths)) {
                 rimmed.push(part.index)
+                continue
+            }
+        }
         for (const f of seenFaces(rimmed))
             taken.add(f)
-        if (crossing)
-            for (const [x, y] of [[left, top], [right, top], [left, bottom], [right, bottom], [(left + right) / 2, (top + bottom) / 2]]) {
-                const f = selection.faceAt(x, y, true)
-                if (f >= 0)
-                    taken.add(f)
-            }
+        // A crossing takes every face seen anywhere in the box: what the view's rays over a grid in it hit first (the
+        // corners and the middle among them). A face's own triangles' middles can all lie at its rims (a shaft's long
+        // strips), so a box across its middle missed it (owner, 2026-11-20). Up to ~3000 rays, at least every 4 px.
+        if (crossing && selection.pickable && !(selection.bodyFiltered && !selection.allow.bodies)) {
+            const w = right - left, h = bottom - top
+            const step = Math.max(4, Math.sqrt(Math.max(1, w * h) / 3000))
+            const nx = Math.max(1, Math.ceil(w / step)), ny = Math.max(1, Math.ceil(h / step))
+            const origins = [], directions = []
+            for (let i = 0; i <= nx; ++i)
+                for (let k = 0; k <= ny; ++k) {
+                    const r = selection.rayAt(left + w * i / nx, top + h * k / ny)
+                    origins.push(r.origin)
+                    directions.push(r.direction)
+                }
+            for (const f of doc.facesOnRays(origins, directions, selectThrough))   // Select Through: all along each
+                taken.add(f)
+        }
         return Array.from(taken).sort((a, b) => a - b)
     }
     // Every path of several parts, on screen (the model's lists have no flatMap).
@@ -682,6 +696,8 @@ QtObject {
         const top = Math.min(box.y, box.y2), bottom = Math.max(box.y, box.y2)
         const screen = part => part.paths.map(path => path.map(p => screenOf(p)))
         const parts = []
+        // Bodies whole when the filter takes bodies but not their faces, edges or corners.
+        const wholeBodies = selection.bodyFiltered && selection.allow.bodies && !selection.allow.faces && !selection.allow.edges && !selection.allow.bodyPoints
         if (selection.pickable) {
             const near = doc.bodyOutlines(true, true).filter(part => hits(screen(part)))
             for (const part of seenOutlines(near, crossing, left, right, top, bottom))
@@ -689,7 +705,45 @@ QtObject {
             for (const f of boxFaces(hits, crossing, left, right, top, bottom))
                 parts.push({ kind: "face", index: f })
         }
+        if (wholeBodies) {
+            // A window takes a body all of whose faces it takes, a crossing any body it touches.
+            const faces = new Set(parts.filter(p => p.kind === "face").map(p => p.index))
+            const touched = new Set(Array.from(faces).map(f => doc.faceRef(f).body).filter(b => b))
+            const bodies = new Map()
+            for (let f = 0; f < doc.faceTotal(); ++f) {
+                const b = doc.faceRef(f).body
+                if (!bodies.has(b)) bodies.set(b, true)
+                if (!faces.has(f)) bodies.set(b, false)
+            }
+            parts.length = 0
+            for (const [b, all] of bodies)
+                if (b && (crossing ? touched.has(b) : all && Array.from(faces).some(f => doc.faceRef(f).body === b)))
+                    parts.push({ kind: "body", index: b, name: "Body" })
+        }
+        // Profiles of the sketches shown (owner, 2026-11-20): wholly inside for a window; for a crossing, any
+        // its outline crosses, or under the box's corners and middle (one bigger than the box).
+        if (selection.profileSketches.length && (!selection.filtered || selection.allow.profiles)) {
+            for (const part of doc.profileOutlines(selection.profileSketches))
+                if (hits(screen(part)))
+                    parts.push({ kind: "profile", sketch: part.sketch, index: part.index, u: part.u, v: part.v })
+            if (crossing)
+                for (const [x, y] of [[left, top], [right, top], [left, bottom], [right, bottom], [(left + right) / 2, (top + bottom) / 2]]) {
+                    const r = selection.rayAt(x, y)
+                    const a = doc.pickProfile(selection.profileSketches, r.origin, r.direction)
+                    if (a.kind && !parts.some(p => p.kind === "profile" && p.sketch === a.sketch && p.index === a.index))
+                        parts.push({ kind: "profile", sketch: a.sketch, index: a.index, u: a.u, v: a.v })
+                }
+        }
         const taken = parts.filter(p => selection.allowed(p))
+        // A tool open that takes picks of its own (Thread, Extrude): what the box took goes to it (any time,
+        // owner 2026-11-20).
+        if (selection.boxHook) {
+            const mode = box.mode
+            box = null
+            selection.boxHook(taken, mode)
+            selection.redraw()
+            return
+        }
         const same = (p, q) => p.kind === q.kind && p.index === q.index
         const mode = box.mode
         const changed = applyBox(mode, taken, taken)
