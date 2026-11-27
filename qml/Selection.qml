@@ -9,6 +9,8 @@ import QtQuick
 // The origin's point, axes and planes (OriginShapes) can be picked too, as
 // {kind: "origin", name: "O"/"X"/…/"XY", part: "point"/"axis"/"plane"}: its point and
 // axes count like the model's points and edges, a plane like a face (nearest wins).
+// Construction planes (owner, 2026-11-19) are picked like the origin's planes, as
+// {kind: "cplane", index: its id, name: "p<id>"} (lit by name in OriginShapes' hovered / selected).
 // In a sketch, its own points and lines come before anything else:
 // {kind: "sketch_point" | "sketch_line" | "sketch_arc", sketch, index}.
 // Closed profiles (owner, 2026-10-30; Fusion's profile picking, for Extrude later):
@@ -24,6 +26,48 @@ QtObject {
     required property var nav
     property bool ortho: false               // the view has no perspective (Main.sketchOrtho)
     required property var hoverGeometry
+    // GB-102: the steps with a red or yellow mark, what they made lit in that colour; the one hovered in the
+    // Timeline (issueHover, its record) in the selection colour.
+    property var issueRedGeometry: null
+    property var issueYellowGeometry: null
+    property var issueHoverGeometry: null
+    property int issueHover: -1
+    property var issueRed: []
+    property var issueYellow: []
+    property var issueCplane: null                // a marked plane being hovered: lit as hovered
+    function refreshIssues() {
+        const red = [], yellow = []
+        for (const s of doc.issueSteps())
+            for (const p of doc.issueParts(s.step))
+                if (p.kind !== "cplane")
+                    (s.level === "red" ? red : yellow).push(p)
+        issueRed = red
+        issueYellow = yellow
+        redrawIssues()
+    }
+    function redrawIssues() {
+        if (!issueRedGeometry)
+            return
+        const radius = nav.distance * perPixel() * tubePixels
+        const eye = ortho ? Qt.vector3d(0, 0, 0) : rayAt(view.width / 2, view.height / 2).origin
+        const perMm = ortho ? 0 : perPixel() * tubePixels
+        const lit = issueHover >= 0 ? doc.issueParts(issueHover) : []
+        doc.fillParts(issueRedGeometry, issueHover >= 0 ? [] : issueRed, radius, eye, perMm)
+        doc.fillParts(issueYellowGeometry, issueHover >= 0 ? [] : issueYellow, radius, eye, perMm)
+        doc.fillParts(issueHoverGeometry, lit.filter(p => p.kind !== "cplane"), radius * 1.1, eye, perMm * 1.1)
+        const plane = lit.find(p => p.kind === "cplane")
+        if (plane) {
+            issueCplane = plane
+            hovered = plane
+            redrawHover()
+        } else if (issueCplane) {
+            if (same(hovered, issueCplane))
+                hovered = null
+            issueCplane = null
+            redrawHover()
+        }
+    }
+    onIssueHoverChanged: redrawIssues()
     required property var selectedGeometry
     // Sketch lines and points light up flat (unlit), like the lines themselves.
     required property var sketchHoverGeometry
@@ -32,6 +76,7 @@ QtObject {
     required property var profileSelectedGeometry
     property var profileSketches: []         // sketches whose profiles can be picked (Main.drawProfiles)
     required property var origin             // OriginShapes
+    property var cplanes: []                 // the construction planes shown (Document::constructionPlanes)
     property int sketchId: 0                 // the open sketch: its points and lines come first
     property bool pickable: true             // false while the body is hidden
     // The Selection menu (was Selectable) (owner, 2026-11-01): what a plain click or hover may pick while sketching.
@@ -41,6 +86,9 @@ QtObject {
     // The model's own switches (Bodies, and under it Faces, Edges, Points) also apply while the
     // Project tool runs, so it can reach one edge or corner through a face (owner, 2026-11-01).
     property bool bodyFiltered: false
+    // Owner, 2026-11-19: a tool that changes the bodies it picks (Chamfer, Fillet) can't pick one outside the
+    // active component; sketching, planes and Extrude's faces still can (they only read them).
+    property bool activeOnly: false
     property var allow: ({ lines: true, points: true, construction: true, projected: true, profiles: true,
                            origin: true, bodies: true, faces: true, edges: true, bodyPoints: true, outside: true })
     // The sketch part kinds that count, as the bits of Document::sketchPartClass.
@@ -51,6 +99,9 @@ QtObject {
     }
     // Whether a picked part is still allowed (after a switch went off).
     function allowed(p) {
+        if (activeOnly && p.body !== undefined && (p.kind === "face" || p.kind === "edge" || p.kind === "point" || p.kind === "body")
+                && !doc.bodyInActive(p.body))
+            return false
         if (p.kind === "body")
             return !bodyFiltered || allow.bodies
         if (p.kind === "face" || p.kind === "edge" || p.kind === "point") {
@@ -65,6 +116,7 @@ QtObject {
         switch (p.kind) {
         case "profile": return allow.profiles
         case "origin": return allow.origin
+        case "cplane": return allow.origin
         }
         return true
     }
@@ -76,6 +128,7 @@ QtObject {
     }
     onFilteredChanged: refilter()
     onBodyFilteredChanged: refilter()
+    onActiveOnlyChanged: refilter()
     onAllowChanged: refilter()
 
     // Select Through (owner, 2026-11-02): edges and corners behind the model can be picked and hovered.
@@ -228,7 +281,9 @@ QtObject {
                                !bodyFiltered || allow.edges ? edgePixels * k : 0, through)
                     : { kind: "", depth: -1 }
         // A body part that's switched off is skipped, but the body still hides what's behind it.
-        const body = hit.kind && (!bodyFiltered || (hit.kind !== "face" || allow.faces)) ? { kind: hit.kind, index: hit.index, body: hit.body } : null
+        // A body outside the active component, while a tool that would change it is open (activeOnly): skipped too.
+        const body = hit.kind && (!bodyFiltered || (hit.kind !== "face" || allow.faces))
+                     && !(activeOnly && hit.body !== undefined && !doc.bodyInActive(hit.body)) ? { kind: hit.kind, index: hit.index, body: hit.body } : null
         const surface = hit.depth > 0 ? hit.depth : Infinity
         const o = filtered && !allow.origin ? null : origin.hitAt(r.origin, r.direction, pointPixels * k, edgePixels * k)
         const near = o && o.t <= surface + o.reach * 2      // not hidden behind the model
@@ -262,6 +317,13 @@ QtObject {
         }
         if (near && o.part === "point")
             return asPart
+        // A construction plane in front of the model wins over what's behind it, its corners and edges too (an
+        // origin plane doesn't: they're seen through). One lying on a face leaves the face (and its edges) to be
+        // picked; its Browser row picks the plane.
+        const cp = filtered && !allow.origin ? null : cplaneAt(r.origin, r.direction)
+        if (cp && cp.t < surface - Math.max(1e-3, cp.t * 1e-5) && !(o && o.part !== "plane" && near && o.t < cp.t)
+                && !(o && o.part === "plane" && o.t < cp.t))
+            return { kind: "cplane", index: cp.id, name: cp.name }
         if (hit.kind === "point")
             return body
         if (near && o.part === "axis" && hit.kind !== "edge")
@@ -271,6 +333,23 @@ QtObject {
         if (o && o.part === "plane" && o.t < surface)
             return asPart
         return body
+    }
+    // The nearest shown construction plane a ray goes through: {t, id, name} or null.
+    function cplaneAt(o, dir) {
+        const d = dir.normalized()
+        let best = null
+        for (const p of cplanes) {
+            const den = d.dotProduct(p.normal)
+            if (Math.abs(den) < 1e-9)
+                continue
+            const t = p.origin.minus(o).dotProduct(p.normal) / den
+            if (t <= 0 || (best && t >= best.t))
+                continue
+            const q = o.plus(d.times(t)).minus(p.origin)
+            if (Math.abs(q.dotProduct(p.xAxis)) <= p.half && Math.abs(q.dotProduct(p.yAxis)) <= p.half)
+                best = { t: t, id: p.id, name: p.key }
+        }
+        return best
     }
 
     // The Project tool's picks: lines twice as thick as a selection, faces (or the whole model) apart.
@@ -323,12 +402,13 @@ QtObject {
     // the object to go up to) sets this; it gets the part under the pointer, or null, and whether
     // Ctrl or Shift was held, and the selection is left to it.
     property var clickHook: null
+    property var boxHook: null           // a tool's own: (parts a box took, "add"/"remove"/"") (Thread, Extrude)
 
     function clickAt(x, y, modifiers) {
         const part = partAt(x, y)
         const adding = modifiers & (Qt.ControlModifier | Qt.ShiftModifier)
         if (clickHook) {
-            clickHook(part, !!adding)
+            clickHook(part, !!adding, x, y)       // where too (GB-098: Revolve picks sketch lines there)
             redraw()
             return
         }
@@ -383,7 +463,7 @@ QtObject {
     function redrawSelected() {
         selectedBuilt = selected
         const radius = nav.distance * perPixel() * tubePixels
-        const ofModel = p => p.kind !== "origin"
+        const ofModel = p => p.kind !== "origin" && p.kind !== "cplane"
         const drawn = p => p.kind.startsWith("sketch_")
         const area = p => p.kind === "profile"
         const ofBody = p => ofModel(p) && !drawn(p) && !area(p)
@@ -410,7 +490,7 @@ QtObject {
     }
     function redrawHover() {
         const radius = nav.distance * perPixel() * tubePixels
-        const ofModel = p => p.kind !== "origin"
+        const ofModel = p => p.kind !== "origin" && p.kind !== "cplane"
         const drawn = p => p.kind.startsWith("sketch_")
         const area = p => p.kind === "profile"
         const ofBody = p => ofModel(p) && !drawn(p) && !area(p)
@@ -425,6 +505,8 @@ QtObject {
         if (rebuildSelected === true || selectedBuilt !== selected)
             redrawSelected()
         redrawHover()
+        if (rebuildSelected === true && (issueRed.length || issueYellow.length))
+            redrawIssues()
     }
 
     // A profile whose sketch was hidden, or isn't the open one while sketching, goes.
@@ -441,11 +523,21 @@ QtObject {
     onPickableChanged: {
         if (pickable)
             return
-        const stays = p => p.kind === "origin" || p.kind.startsWith("sketch_") || p.kind === "profile"
+        const stays = p => p.kind === "origin" || p.kind === "cplane" || p.kind.startsWith("sketch_") || p.kind === "profile"
         selected = selected.filter(stays)
         if (hovered && !stays(hovered))
             hovered = null
         redraw()
+    }
+    // A construction plane that went (undone, hidden) can't stay lit or picked.
+    onCplanesChanged: {
+        const stays = p => p.kind !== "cplane" || cplanes.some(c => c.id === p.index)
+        if (!selected.every(stays) || (hovered && !stays(hovered))) {
+            selected = selected.filter(stays)
+            if (hovered && !stays(hovered))
+                hovered = null
+            redraw()
+        }
     }
     property Connections originShown: Connections {
         target: sel.origin

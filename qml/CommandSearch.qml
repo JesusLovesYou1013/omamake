@@ -55,9 +55,13 @@ Item {
         "Fillet": "fillet", "Equal Distance Chamfer": "chamferequal", "Distance And Angle Chamfer": "chamferangle",
         "Two Distance Chamfer": "chamfertwo", "Offset": "offset", "Trim": "trim", "Extend": "extend", "Break": "break",
         "Sketch Scale": "scale", "Blend Curve": "blend", "Move/Copy": "movecopy",
-        "Parameters": "fx", "Project": "project", "Create Sketch": "sketch", "Toggle Construction": "construction",
+        "Parameters": "fx", "Project": "project", "New Sketch": "sketch", "Toggle Construction": "construction",
         // model tools
-        "Extrude": "extrude", "Chamfer": "chamfermodel"
+        "Extrude": "extrude", "Revolve": "revolve", "Chamfer": "chamfermodel",
+        // construction planes (owner, 2026-11-19)
+        "Offset Plane": "planeoffset", "Plane At Angle": "planeangle", "Tangent Plane": "planetangent", "Midplane": "planemid",
+        "Perpendicular Plane": "planeperp", "Plane Through Two Edges": "planeedges", "Plane Through Three Points": "plane3pt",
+        "Plane Tangent To Face At Point": "planetanpoint", "Plane Along Path": "planepath"
     })
     // The symbol a row shows: a family's row shows its default kind's.
     function symbolFor(m) {
@@ -100,7 +104,7 @@ Item {
             if (!kinds.length)
                 continue
             const def = kinds.find(c => c.name === f.def) || kinds[0]
-            out[f.name] = { name: f.name, letter: f.letter, words: f.words, keys: f.keys || "", group: def.group,
+            out[f.name] = { name: f.name, id: f.id, seq: f.seq || "", letter: f.letter, words: f.words, keys: f.keys || "", group: def.group,
                             hint: "Enter: " + def.name + "  ·  → all " + kinds.length + " kinds",
                             family: f.name, kinds: kinds, def: def, run: def.run }
         }

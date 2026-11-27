@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <string>
+#include <set>
 #include <thread>
 
 class Document;
@@ -55,14 +56,18 @@ public:
     Q_INVOKABLE QVariantMap testState() const;
 
     static QString folder();
+    static long limitKb();   // the memory OmaMake may use: the system's, or its own limit when tighter (kB)
 
 signals:
     void memoryLow(const QString &message, const QString &detail);
+    // The operation was stopped for memory and OmaMake stays open (memory back once it ended): a large toast.
+    void memoryAborted(const QString &message, const QString &detail);
     void pendingChanged();
 
 private:
     void watch();
     void stopNow(long availKb, long totalKb);
+    void closeAfterStop();
     void snapshotSoon();
     void snapshot();
     void writeDone(qint64 readMs, qint64 ms, qint64 bytes, int steps, int rewindTo, const QString &filePath, const QString &name);
@@ -75,6 +80,7 @@ private:
     QTimer *m_soon = nullptr;
     bool m_writing = false, m_dirty = false;
     std::thread m_writer;
+    std::set<quint64> m_blobsWritten;   // big texts in "<stem>.blobs" (the writer's thread only)
     int m_writes = 0;
     qint64 m_lastMs = 0, m_lastBytes = 0, m_lastReadMs = 0;
     int m_snapSteps = -1, m_snapRewind = -1;
@@ -87,6 +93,8 @@ private:
     std::condition_variable m_wakeUp;
     bool m_quit = false;
     std::atomic_bool m_stopped{false}, m_acked{false};
+    bool m_closing = false;         // the guard's thread: the stop became a close (the popup asked for)
+    long m_stopAvailKb = 0, m_stopTotalKb = 0;
     std::atomic_long m_fakeAvailKb{-1};
     double m_percent = 15;
     // The memory stop's note, made ready beforehand (no work to do when memory is short): the path, and what the last

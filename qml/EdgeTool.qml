@@ -198,6 +198,27 @@ Item {
             say("Click the edges, points or faces to " + verb + " (a face " + verb + "s all its edges); click one again to take it away.", 0)
         Qt.callLater(() => { d1Field.forceActiveFocus(); d1Field.selectAll() })
     }
+    // GB-102: opened again from the Timeline, with the sets it was made with (Main.editStep); its edges, faces
+    // and corners picked again on the design as it was then.
+    function editFrom(s) {
+        const list = []
+        for (const one of s.sets || []) {
+            const parts = []
+            for (const r of one.edges || []) { const i = doc.globalPart("edge", r); if (i >= 0) parts.push({ kind: "edge", index: i }) }
+            for (const r of one.faces || []) { const i = doc.globalPart("face", r); if (i >= 0) parts.push({ kind: "face", index: i }) }
+            for (const r of one.points || []) { const i = doc.globalPart("point", r); if (i >= 0) parts.push({ kind: "point", index: i }) }
+            list.push({ type: one.type || defaultType, d1Text: lenText(one.d1 || 0), d2Text: lenText(one.d2 || 0),
+                        angleText: String(parseFloat((one.angle === undefined ? 45 : one.angle).toFixed(3))) + "°",
+                        flip: !!one.flip, chain: one.chain !== false, parts: parts, features: one.features || [] })
+        }
+        selection.selected = []
+        begin()
+        if (list.length)
+            sets = list
+        current = 0
+        corner = s.corner || "chamfer"
+        refresh()
+    }
     function cancel() {
         if (!open)
             return

@@ -30,7 +30,9 @@ MouseArea {
     property real distance: 1000
     property real fov: 40
     property bool gridVisible: true
-    property bool simpleLook: false
+    // Simple Look (no shadows, no MSAA, no studio reflections, plain metal): on in low-power mode (machinecheck.h,
+    // owner 2026-11-25), so a slow machine draws less; the full look everywhere else, as before.
+    property bool simpleLook: machine.lowPower
 
     readonly property real orbitDegreesPerPixel: 0.3
     readonly property real zoomPerNotch: 0.88

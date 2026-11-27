@@ -85,7 +85,7 @@ Item {
     }
     // Plane: a tilted square.
     Rectangle {
-        visible: icon.kind === "plane"
+        visible: icon.kind === "plane" || icon.kind === "cplane"
         x: 2; y: 2; width: 10; height: 10; radius: 1
         rotation: 45
         color: Qt.rgba(icon.theme.warning.r, icon.theme.warning.g, icon.theme.warning.b, 0.3)

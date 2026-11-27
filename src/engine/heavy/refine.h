@@ -5,6 +5,7 @@
 // when one group failed, and couldn't join a wall built turning one way to one turning the other
 // (owner, 2026-11-04: a face cut out and put back left its line). Heavy engine only.
 
+#include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS_Shape.hxx>
 
 namespace refine {
@@ -13,7 +14,9 @@ namespace refine {
 // face, and straight edges left cut in two by a corner that's gone made one edge. Exactly means
 // within 0.0000001 mm and 0.0000000001 rad (Precision::Confusion and Angular, as FreeCAD): no face
 // moves. Null if the result doesn't check out; `united` counts the groups joined.
-TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united = nullptr);
+// `only`, when given: just the groups holding one of those faces (Thread's pieces put back: the faces across where
+// the part was split; each piece's own were merged already, on its own core).
+TopoDS_Shape sameSurfaces(const TopoDS_Shape &shape, int *united = nullptr, const TopTools_IndexedMapOfShape *only = nullptr);
 
 // True if every face that goes all the way round (a cylinder or cone with a wrap-around line) can be
 // cut into triangles to be drawn. OpenCascade's merge can join a hole's two halves into one face that

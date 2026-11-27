@@ -104,6 +104,23 @@ Item {
     property bool shown: true
 
     signal sketchEditRequested(int id)
+    // GB-106 (owner, 2026-11-19): one click picks an item (a subtle ring); Delete then slides its X up from behind
+    // the row ("Delete this step": that one item taken out, everything after made again).
+    property int pickedStep: -1
+    property bool deleteOpen: false
+    signal deleteStepRequested(int step)
+    onPickedStepChanged: deleteOpen = false
+    onDeleteOpenChanged: if (deleteOpen && tip.owner) tip.hideFor(tip.owner)    // the item's tooltip would sit over the X
+    readonly property int pickedItem: {
+        for (let k = 0; k < items.length; ++k)
+            if (items[k].step === pickedStep && !items[k].folded)
+                return k
+        return -1
+    }
+    // GB-102: an item double-clicked (its record's place in `history`): Main reopens it back in time.
+    signal editRequested(int step)
+    // The mouse rests on an item with a yellow or red mark (its record), or left it (-1): its parts lit.
+    signal issueHovered(int step)
     // Break Link was clicked on a projection's step in sketch `sketch`; Main asks "are you sure".
     signal breakLinkRequested(int sketch, int link)
 
@@ -137,12 +154,18 @@ Item {
             return "construction"
         if (a.type === "parameters")
             return "fx"
-        if (a.type === "extrude")
-            return "extrude"
+        if (a.type === "extrude")      // a Revolve is an extrude step too (GB-098), named so in its summary
+            return String(a.summary || "").startsWith("Revolve") ? "revolve" : "extrude"
+        if (a.type === "construction_plane")      // owner, 2026-11-19: its kind's own plane symbol
+            return ({ offset: "planeoffset", angle: "planeangle", tangent: "planetangent", midplane: "planemid",
+                      perpendicular: "planeperp", two_edges: "planeedges", three_points: "plane3pt",
+                      tangent_at_point: "planetanpoint", along_path: "planepath" })[a.method] || "planeoffset"
         if (a.type === "chamfer")
             return "chamfermodel"
         if (a.type === "fillet")
             return "filletmodel"
+        if (a.type === "thread")
+            return "threadmodel"
         if (a.type === "fix")
             return String(a.summary || "").startsWith("Unfixed") ? "unfix" : "fix"
         return ""
@@ -170,13 +193,21 @@ Item {
             return out
         }
         for (const a of history.concat(future)) {
-            if (a.in_sketch || a.type === "finish_sketch" || a.type === "edit_sketch")
-                continue
+            if (a.in_sketch || a.type === "finish_sketch" || a.type === "edit_sketch" || a.type === "rename")
+                continue                          // a rename isn't a Timeline item (as Fusion; GB-106)
+            // GB-102: any item opens again on a double-click, back in time; one with nothing to change says so.
+            const why = doc.editableWhy(a.type)
             if (a.type === "sketch")
-                out.push({ summary: a.name + (a.on ? " on " + a.on : "") + (a.future ? "" : "  ·  double-click to edit"), sketch: a.id,
+                out.push({ summary: (doc.nameOf("s" + a.id) || a.name) + (a.on ? " on " + a.on : "") + (a.future ? "" : "  ·  double-click to edit"), sketch: a.id,
+                           sym: "sketch",          // owner, 2026-11-19: the set square and pencil
+                           type: a.type, editable: true,
                            issue: a.issue || "", issueText: a.issue_text || "", step: a.step, future: !!a.future })
             else
-                out.push({ summary: a.summary, sym: timeline.symbolOf(a), eye: a.type === "visibility" ? (a.shown ? "open" : "shut") : "",
+                out.push({ summary: a.summary + (a.future ? "" : why ? "  ·  " + why : a.issue ? "  ·  double-click to fix" : "  ·  double-click to edit"),
+                           sym: timeline.symbolOf(a), eye: a.type === "visibility" ? (a.shown ? "open" : "shut") : "",
+                           removed: a.type === "remove",
+                           star: a.type === "activate",
+                           type: a.type, editable: !why,
                            issue: a.issue || "", issueText: a.issue_text || "", step: a.step, future: !!a.future })
         }
         return out
@@ -222,6 +253,31 @@ Item {
         }
         return out
     }
+
+    // The row's icons (owner, 2026-11-24: glyphs "would sometimes appear for a second if I hovered over them, then
+    // disappear"; "just append onto the end and naturally slide over ... rather than having to build the timeline UI
+    // every time something is added"). The list handed to the ListView was the `items` array itself, so every new
+    // step replaced it whole and every icon was thrown away and made again; a run of quick steps left the row empty.
+    // Now the ListView holds only a key per icon (its kind and step number): a change keeps every icon up to the first
+    // key that differs, so a new step adds one icon at the end and nothing before it is touched (an undo, a delete or
+    // a fold changes only from that point on). Each icon reads what it shows from `items` by its place, so a summary
+    // or an issue mark that changes is drawn again in place. An icon holds nothing of its step but these few words:
+    // the step's solids being built, let go of or moved to disk never reach the row.
+    ListModel { id: rowKeys }
+    function keyOf(a) { return (a.folded ? "f" : a.move ? "m" : a.sketch ? "s" : "a") + a.step + (a.run >= 0 ? ":" + a.run : "") + (a.future ? "~" : "") }
+    function syncRows() {
+        const want = items
+        const n = rowKeys.count
+        let k = 0
+        while (k < n && k < want.length && rowKeys.get(k).key === keyOf(want[k]))
+            ++k
+        if (k < n)
+            rowKeys.remove(k, n - k)
+        for (let i = k; i < want.length; ++i)
+            rowKeys.append({ key: keyOf(want[i]) })
+    }
+    onItemsChanged: syncRows()
+    Component.onCompleted: syncRows()
 
     onOpenRunChanged: {
         tip.shown = false                // the icon the tip belonged to is gone
@@ -274,6 +330,23 @@ Item {
             cursorShape: Qt.PointingHandCursor
             onClicked: timeline.shown = !timeline.shown
         }
+    }
+
+    // The Timeline's X (GB-106): behind the picked item, it slides up from behind the row once Delete is pressed.
+    DeleteButton {
+        id: stepDelete
+        objectName: "stepDelete"
+        theme: timeline.theme
+        kind: "x"
+        tip: "Delete this step"
+        readonly property bool on: timeline.deleteOpen && timeline.pickedItem >= 0 && !timeline.sketchId
+        x: list.x + timeline.slotX(Math.max(0, timeline.pickedItem)) + timeline.pitch / 2 - list.contentX - width / 2
+        y: on ? -width - 4 : row.y + (row.height - height) / 2
+        opacity: on ? 1 : 0
+        visible: opacity > 0
+        Behavior on y { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: 160 } }
+        onClicked: timeline.deleteStepRequested(timeline.pickedStep)
     }
 
     // The row, which slides down into the edge when hidden.
@@ -428,11 +501,28 @@ Item {
                 }
                 onReleased: { timeline.markerHeld = false; timeline.markerDropped() }
                 onCanceled: { timeline.markerHeld = false; timeline.markerDropped() }
+                // The marker stands over half of each neighbour's dot (the last one's, at the end): a double-click
+                // there is the dot's (GB-102: every step opens again from the Timeline).
+                onDoubleClicked: mouse => {
+                    if (timeline.sketchId)
+                        return
+                    const inRow = mapToItem(list, mouse.x, 0).x + list.contentX
+                    for (let k = 0; k < timeline.items.length; ++k) {
+                        const left = timeline.slotX(k), right = timeline.slotX(k + 1)
+                        if (inRow < left || inRow >= right)
+                            continue
+                        const it = timeline.items[k]
+                        if (Math.abs(inRow - (left + right) / 2) <= 12 && it.editable && !it.future)
+                            timeline.editRequested(it.step)
+                        return
+                    }
+                }
             }
         }
 
         ListView {
             id: list
+            objectName: "timelineRow"
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(contentWidth, timeline.width - 240)
@@ -441,23 +531,46 @@ Item {
             interactive: contentWidth > width
             boundsBehavior: Flickable.StopAtBounds
             clip: true
-            model: timeline.items
+            model: rowKeys
             // A new action scrolls into view (not when a run only opens or folds).
             Connections {
                 target: timeline
-                function onHistoryChanged() { if (!timeline.frozen) Qt.callLater(list.positionViewAtEnd); breakBtn.hideNow() }
+                function onHistoryChanged() { if (!timeline.frozen) Qt.callLater(list.slideToEnd); breakBtn.hideNow() }
+            }
+            // A new step slides the row over to it (owner, 2026-11-24: "naturally slide over"), not a jump.
+            NumberAnimation { id: slideEnd; target: list; property: "contentX"; duration: 160; easing.type: Easing.OutCubic }
+            function slideToEnd() {
+                const to = Math.max(originX, originX + contentWidth - width)
+                if (Math.abs(to - contentX) < 0.5)
+                    return
+                slideEnd.stop()
+                slideEnd.from = contentX
+                slideEnd.to = to
+                slideEnd.start()
             }
 
             delegate: Item {
                 id: slot
-                required property var modelData
                 required property int index
+                readonly property var modelData: timeline.items[index] || ({})
                 width: modelData.folded ? timeline.pitch + 14 : timeline.pitch
                 height: list.height
                 readonly property bool hot: dotArea.containsMouse
                 // Behind the marker: greyed, as Fusion does (still there, put back by moving the marker).
                 opacity: 0.32 + 0.68 * Math.max(0, Math.min(1, timeline.marker - slot.index))
 
+                // Picked (GB-106): a subtle ring round it.
+                Rectangle {
+                    objectName: "pickRing"
+                    visible: !timeline.sketchId && timeline.pickedStep === slot.modelData.step && !slot.modelData.folded
+                    anchors.centerIn: parent
+                    width: 28
+                    height: 28
+                    radius: 14
+                    color: Qt.rgba(timeline.theme.accent.r, timeline.theme.accent.g, timeline.theme.accent.b, 0.12)
+                    border.width: 1.5
+                    border.color: Qt.rgba(timeline.theme.accent.r, timeline.theme.accent.g, timeline.theme.accent.b, 0.6)
+                }
                 // A step with an issue is ringed in its colour, with a small mark.
                 Rectangle {
                     visible: !!slot.modelData.issue
@@ -487,6 +600,7 @@ Item {
                 }
                 Rectangle {
                     visible: !slot.modelData.move && !slot.modelData.link && !slot.modelData.breaks && !slot.modelData.eye && !slot.modelData.sym
+                             && !slot.modelData.removed && !slot.modelData.star
                     anchors.centerIn: parent
                     width: timeline.dot
                     height: timeline.dot
@@ -536,6 +650,40 @@ Item {
                     Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                 }
 
+                // Activating a component (owner, 2026-11-20): the Browser's active-component star.
+                ActiveStar {
+                    objectName: "activateIcon"
+                    visible: !!slot.modelData.star
+                    anchors.centerIn: parent
+                    size: timeline.icon
+                    scale: slot.hot ? 1.18 : 1
+                    Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    color: timeline.dotColor
+                }
+                // A Remove (the Browser's X, GB-106): an X.
+                Canvas {
+                    objectName: "removeIcon"
+                    visible: !!slot.modelData.removed
+                    anchors.centerIn: parent
+                    width: timeline.icon
+                    height: timeline.icon
+                    scale: slot.hot ? 1.18 : 1
+                    Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    property color ink: timeline.dotColor
+                    onInkChanged: requestPaint()
+                    onPaint: {
+                        const c = getContext("2d")
+                        c.reset()
+                        c.scale(width / 18, height / 18)
+                        c.strokeStyle = ink
+                        c.lineWidth = 2.2
+                        c.lineCap = "round"
+                        c.beginPath()
+                        c.moveTo(4, 4); c.lineTo(14, 14)
+                        c.moveTo(14, 4); c.lineTo(4, 14)
+                        c.stroke()
+                    }
+                }
                 // A move: a cross with an arrow head at each of its four ends.
                 Canvas {
                     id: moveIcon
@@ -596,11 +744,21 @@ Item {
                     objectName: "dotArea"
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: slot.modelData.sketch ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onDoubleClicked: if (slot.modelData.sketch && !slot.modelData.future) timeline.sketchEditRequested(slot.modelData.sketch)
+                    cursorShape: slot.modelData.editable && !slot.modelData.future ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: if (!timeline.sketchId && !slot.modelData.folded) timeline.pickedStep = slot.modelData.step
+                    onDoubleClicked: {
+                        if (slot.modelData.future)
+                            return
+                        if (timeline.sketchId)            // a sketch's own row: its steps aren't reopened one by one
+                            return
+                        if (slot.modelData.editable)
+                            timeline.editRequested(slot.modelData.step)
+                    }
                     function hover(containsMouse) {
                         const run = slot.modelData.run !== undefined ? slot.modelData.run : -1
-                        if (containsMouse) {
+                        if (slot.modelData.issue && !slot.modelData.future)
+                            timeline.issueHovered(containsMouse ? slot.modelData.step : -1)
+                        if (containsMouse && !(timeline.deleteOpen && timeline.pickedStep === slot.modelData.step)) {
                             tip.showFor(slot, slot.modelData.summary + (slot.modelData.issueText ? "  ·  " + slot.modelData.issueText : ""))
                             if (run >= 0) {
                                 if (timeline.openRun === run)

@@ -63,6 +63,24 @@ QtObject {
         }
     }
 
+    // A construction plane (owner, 2026-11-19) as a sketch's plane, turned to face the viewer as an origin plane is
+    // (seen from behind: its normal and X reversed, Y kept up; its full-precision X too). null if it's gone.
+    function cplaneFacing(id) {
+        const p = doc.constructionPlane(id)
+        if (!p.normal)
+            return null
+        const toViewer = selection.rayAt(selection.view.width / 2, selection.view.height / 2).direction.times(-1)
+        if (p.normal.dotProduct(toViewer) < 0) {
+            p.normal = p.normal.times(-1)
+            p.xAxis = p.xAxis.times(-1)
+            if (p.exact && p.exact.length === 9)
+                p.exact = [p.exact[0], p.exact[1], p.exact[2], -p.exact[3], -p.exact[4], -p.exact[5], p.exact[6], p.exact[7], p.exact[8]]
+        }
+        p.label = p.label || "a construction plane"
+        p.cplane = id                             // GB-102: a Timeline edit moves the sketch with its plane
+        return p
+    }
+
     // The origin plane most square to the view.
     function originPlane() {
         const toViewer = selection.rayAt(selection.view.width / 2, selection.view.height / 2).direction.times(-1)
@@ -76,12 +94,17 @@ QtObject {
     // The plane under a window point, or null (with a message) if it can't hold a sketch.
     function planeAt(x, y) {
         const part = selection.partAt(x, y)
-        if (!part)
-            return originPlane()
+        return part ? planeOf(part) : originPlane()
+    }
+
+    // The plane a picked part gives a sketch (a flat face, an origin or construction plane), or null with a message.
+    function planeOf(part, quiet) {
+        const say = quiet ? () => {} : sketch.say
         if (part.kind === "face") {
             const p = doc.facePlane(part.index)
             if (p.flat) {
                 p.label = "a flat face"
+                p.face = part.index               // GB-102: a Timeline edit moves the sketch with its face
                 return p
             }
             say("That face is curved. Pick a flat face, a plane, or empty space.")
@@ -89,8 +112,30 @@ QtObject {
         }
         if (part.kind === "origin" && part.part === "plane")
             return facing(originPlanes.find(p => p.name === part.name))
+        if (part.kind === "cplane")
+            return cplaneFacing(part.index)
         say("Pick a flat face, a plane, or empty space.")
         return null
+    }
+
+    // New Sketch (search; owner, 2026-11-19): one flat face or plane picked: a sketch on it at once. Nothing picked,
+    // several, or one that can't hold a sketch: everything let go, and the next click picks it (the "Click a plane or
+    // a flat face" bar, as Create Sketch was), saying why when something was picked.
+    function newSketch() {
+        if (active)
+            return
+        const picked = selection.selected
+        if (picked.length === 1) {
+            const p = planeOf(picked[0], true)
+            if (p) {
+                start(p)
+                return
+            }
+        }
+        selection.clear()
+        picking = true
+        if (picked.length)
+            say((picked.length > 1 ? "More than one thing was picked" : "That can't hold a sketch") + ": pick one flat face or plane.", 4000)
     }
 
     function startAt(x, y) {
