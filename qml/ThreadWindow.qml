@@ -37,7 +37,7 @@ Item {
     readonly property string unit: metric ? "mm" : "in"
     readonly property var pipes: Threads.pipeFamiliesFor(place.country)
     readonly property var baseRows: Threads.listFor(diameterMm, metric, place.country, "", kind)
-    readonly property var rows: Threads.listFor(diameterMm, metric, place.country, query, kind)
+    readonly property var rows: Threads.listed(query, kind)   // SAE, Metric, Hydraulic, smallest to biggest (owner, 2026-12-05)
     readonly property var picked: Threads.byKey(pickedKey)
 
     anchors.fill: parent

@@ -7,6 +7,8 @@
 #include "engine/engine.h"
 #include "engine/stop.h"
 
+#include <cstdlib>
+
 #include <QIODevice>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -18,6 +20,7 @@
 #include <array>
 #include <climits>
 #include <QPointer>
+#include <QThread>
 #include <QThreadPool>
 #include <atomic>
 #include <memory>
@@ -29,6 +32,7 @@
 #include <set>
 #include <memory>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 class MeshGeometry;
@@ -48,6 +52,8 @@ class Document : public QObject {
     // Whether the preview up now is the exact one (false: a thread's quick, low poly one, the exact one coming).
     Q_PROPERTY(bool previewExact READ previewExact NOTIFY chamferPreviewReady)
     Q_PROPERTY(QString engineName READ engineName CONSTANT)
+    // TrueCurve debug tint (OMAMAKE_DEBUG_CURVES=1, a test switch): bodies drawn in the colours their curve marks give.
+    Q_PROPERTY(bool debugCurves READ debugCurves CONSTANT)
     Q_PROPERTY(QVector3D boundsMin READ boundsMin NOTIFY changed)
     Q_PROPERTY(QVector3D boundsMax READ boundsMax NOTIFY changed)
     Q_PROPERTY(int historyLength READ historyLength NOTIFY historyChanged)
@@ -97,6 +103,7 @@ public:
     explicit Document(std::unique_ptr<omamake::GeometryEngine> engine, QObject *parent = nullptr, bool background = false);
 
     QString engineName() const;
+    static bool debugCurves() { static const bool on = [] { const char *v = std::getenv("OMAMAKE_DEBUG_CURVES"); return v && *v && v[0] != '0'; }(); return on; }
     // Engine coordinates (mm, Z up).
     QVector3D boundsMin() const { return m_boundsMin; }
     QVector3D boundsMax() const { return m_boundsMax; }
@@ -117,6 +124,10 @@ public:
     bool canRedo() const { return !m_redo.empty() || editRedoReady(); }
     // GB-102: the next Ctrl+Z / Ctrl+Y is a whole Timeline edit (Main says so, nothing else follows).
     Q_INVOKABLE bool undoIsEdit() const { return editUndoReady(); }
+    // Why Ctrl+Z can't take a step back this moment (owner, 2026-12-10: it must ALWAYS work, never dropped): "busy"
+    // work is running, "building" a reopened file's rebuild hasn't reached the step yet (for both the window waits,
+    // then undoes); "failed" that rebuild couldn't be made (buildWhy says why); "none" nothing to take back; "" it can.
+    Q_INVOKABLE QString undoWait() const;
     Q_INVOKABLE bool redoIsEdit() const { return editRedoReady(); }
 
     // The Timeline's marker (owner, 2026-11-07; history/2026-11-07_timeline-rewind.md). Moving it back takes
@@ -221,6 +232,13 @@ public:
     // The same, split (owner, 2026-11-19): the bodies in the active component (and the components in it) into
     // faces / edges, the shown ones outside it into outFaces / outEdges, which the view draws faded.
     Q_INVOKABLE void fillSplit(MeshGeometry *faces, MeshGeometry *edges, MeshGeometry *outFaces, MeshGeometry *outEdges) const;
+    // CNC threads' graphic (owner, 2026-12-10, as Fusion's cosmetic thread): each not-modelled thread drawn on its
+    // drilled or turned face as a see-through shaded skin, a band per pitch following the helix, from its Start to
+    // its End; the same for both engines (made here from the step's record and threadTagsOf, not by an engine).
+    Q_INVOKABLE void fillThreadMarks(MeshGeometry *target) const;
+    // The same for the Thread tool's preview (owner, 2026-12-10: "show this as part of the preview"): its spec's CNC
+    // sets, drawn at once from the settings (no engine), so switching 3D Printed / CNC shows straight away.
+    Q_INVOKABLE void fillThreadSpecMarks(MeshGeometry *target, const QVariantMap &spec) const;
 
     // What's under a ray (engine coordinates): {kind: "point" | "edge" | "face" | "", index}.
     // Points win over edges, edges over faces, like Fusion. A point or edge counts when the
@@ -231,7 +249,41 @@ public:
     Q_INVOKABLE int faceTotal() const { return int(m_mesh.faceCount); }
     // A body's exact volume in mm³ (0 when it isn't one), for tests and checks.
     // The body Fit acts on, named when there are several to choose from (else empty: the question box names it).
-    Q_INVOKABLE QString fitName() const { return m_bodies.size() > 1 && m_bodies.count(int(m_body)) ? m_bodies.at(int(m_body)).name : QString(); }
+    // Fit Curved Surfaces on what is picked (owner, 2026-12-07): the bodies of the Browser rows and view picks given
+    // ("b<id>" a body, "c<id>" a component and every body in it), each once; its name for the questions.
+    Q_INVOKABLE QVariantList fitBodiesOf(const QStringList &keys) const;
+    Q_INVOKABLE QString fitName(const QVariantList &bodies) const;
+    // A fit step's bodies (owner, 2026-12-07: one step for every body picked): each one's body before and as fitted,
+    // the first also the step's own "body"; a record from before (one body, no "fits") its newest body then (-1).
+    struct FitPair { int from = -1, body = 0; };
+    static std::vector<FitPair> fitPairs(const QJsonObject &act);
+    // Where a fit step's k-th body is kept (m_importSolids): the first by the step's time stamp, as an import's.
+    static QString fitSolidKey(const QString &at, int k) { return k ? at + QStringLiteral("#%1").arg(k) : at; }
+    // A body's exact faces and edges as the engine gives them (GeometryEngine::exactShape; tests and comparing the
+    // engines): {faces: [{kind, c, d, r, R, half}], edges: [{kind, c, d, r, a, b, closed}]}, numbered as its mesh.
+    Q_INVOKABLE QVariantMap exactShapeOf(int body) const;
+    // Which thread each face is part of (2026-12-04): {faces: per face an index into threads or -1, threads: each
+    // {step, set, face, name, settings, modified (a later step put a face of its own within the thread)}}; the same
+    // in both engines (drawn corners for the span, true points and normals for the turn).
+    // `only` >= 0 (a click on that face): only it and the faces within its thread are worked out, the rest -1.
+    Q_INVOKABLE QVariantMap threadTagsOf(int body, int only = -1) const;
+    // The faces either side of a body's edge (its own numbering, as edgeRef gives it): a thread's crest or root edge
+    // clicked in Thread picks that thread up (owner, 2026-12-06).
+    Q_INVOKABLE QVariantList edgeFaces(int body, int edge) const;
+    // Thread (owner, 2026-12-04): a click on a thread already made picks it up to change, as if being made anew. The
+    // body is shown with that thread taken off, its round face ready; {ok, body, face, global (the face's number on the
+    // model), settings, site, fromEnd, edit: {step, set, face}} or {ok false, why, modified}. threadEditEnd shows the
+    // body as it is again (Done and Cancel; Done's own change is made from the design's body).
+    Q_INVOKABLE QVariantMap threadEditBegin(int body, int face);
+    Q_INVOKABLE void threadEditEnd(bool keep = false);
+    // The engine's exact faces and edges, those it has no name for named from points on them (exactShapeOf's).
+    bool exactShapeNamed(int body, omamake::ExactShape &shape) const;
+    static QVariantMap exactShapeMap(const omamake::ExactShape &shape);
+    // Tests: each point's distance (mm) from one face's true surface; empty when the engine can't say.
+    Q_INVOKABLE QVariantList faceDistances(int body, int face, const QVariantList &points) const;
+    Q_INVOKABLE int faceRule() const { return m_faceRule; }
+    // The body's surface area from its drawn triangles (mm2): the parity check's volume tolerance, area x 0.001 mm.
+    Q_INVOKABLE double surfaceAreaOf(int body) const;
     Q_INVOKABLE double volumeOf(int body) const { return m_bodies.count(body) ? m_engine->volume(omamake::BodyId(body)) : 0; }
 
     // Shapes that show parts of the model (hover or selection): faces as copies of their
@@ -747,7 +799,7 @@ public:
     // Fit Curved Surfaces (owner, 2026-10-30): asked for, not automatic; background, undoable. `style` is
     // the answer to the two questions Fit asks (owner, 2026-11-12; they were asked on Import Mesh):
     // "low_poly", "low_res", or "" / "detailed". It goes in the fit's step.
-    Q_INVOKABLE void fitSurfaces(const QString &style = QString());
+    Q_INVOKABLE void fitSurfaces(const QString &style = QString(), const QVariantList &bodies = {});
     bool importing() const { return m_importing; }
     bool working() const { return m_working; }
     QString workingWhat() const { return m_workingWhat; }
@@ -814,7 +866,9 @@ signals:
     void rewindFrameReady(int frame);
     void chamferPreviewShownChanged();
     void importFinished(const QString &why, double seconds, int faces, int triangles);
-    void fitFinished(const QString &why, double seconds, int cylinders, int cones, int spheres, int bowls, int trianglesLeft, double worstMm);
+    // `fitted`: the bodies it fitted; with `why` too, those it couldn't (each named with why).
+    void fitFinished(const QString &why, double seconds, int cylinders, int cones, int spheres, int bowls, int trianglesLeft, double worstMm,
+                     const QVariantList &threads = {}, int fitted = 0);
 
 private:
     // Add an action to the history; summary is the one line a person reads.
@@ -827,6 +881,9 @@ private:
     // quiet: no structureChanged (a caller swapping many says it once after; owner, 2026-11-24: 22 shafts' Done told
     // the interface 22 times, 169 ms on the window's thread)
     void swapBody(int was, omamake::BodyId body, bool quiet = false);
+    // Slivers out of a body going into the model (GeometryEngine::withoutSlivers, owner 2026-12-01: "no slivers, ever"),
+    // its drawing made again if it changed. Run by addBody, swapBody and when a file's bodies are read.
+    void dropSlivers(int id);
 
     std::unique_ptr<omamake::GeometryEngine> m_engine;
     bool m_importing = false;
@@ -841,7 +898,7 @@ private:
     QString m_importStage, m_importName;
     QByteArray m_stepFile;     // a design saved before body_file: the imported file, packed
     QByteArray m_bodyFile;     // the imported body's exact solid, packed, saved with the design
-    struct Fitted { omamake::BodyId body; QByteArray file; };
+    struct Fitted { omamake::BodyId body; QByteArray file; omamake::BodyId fitted = 0; };   // fitted 0: the newest body
     std::vector<Fitted> m_beforeFit;   // what each Fit Curved Surfaces replaced, for undo
     omamake::BodyId m_body = 0;   // the newest body (what Fit and Import act on); every body is in m_bodies
     // Bodies being several (owner, 2026-11-02): the model is drawn and picked as ONE mesh of every
@@ -850,7 +907,8 @@ private:
     // The bodies' exact edges and corners seen on a sketch plane (one face's, or all for face -1), for Project.
     // Project, exactly, from the engine (whole model: face -1; else a mesh face number): 1 done, 0 the
     // engine has no exact edges (the Lite engine: the mesh is all there is), -1 failed (why says why).
-    int exactShadow(const QVariantMap &plane, int face, std::vector<std::vector<omamake::FlatPiece>> &loops, QString &why) const;
+    int exactShadow(const QVariantMap &plane, int face, std::vector<std::vector<omamake::FlatPiece>> &loops, QString &why,
+                    const std::vector<omamake::FlatCurve> &known = {}) const;
     void exactEdges(const QVariantMap &plane, int face, std::vector<omamake::FlatCurve> &curves,
                     std::vector<omamake::Point2> &corners) const;
     std::set<int> m_shown;
@@ -978,6 +1036,48 @@ private:
     ExtrudeResult computeExtrudeTrying(ExtrudeJob job) const;
     QString writeExtrudeLog(const ExtrudeResult &r, const QVariantMap &spec, const QString &said) const;
     QVariantMap applyExtrude(ExtrudeResult &&r, const QVariantMap &spec);
+    // A thread's stretch about its axis (threadSpanOf; 2026-12-04): p a point on the axis at its start end, d the axis
+    // (start to end), along it zLo to zHi from p, out from it rLo to rHi; r the round face's radius as it was.
+    struct ThreadSpan {
+        double p[3] = {0, 0, 0}, d[3] = {0, 0, 1};
+        double zLo = 0, zHi = 0, rLo = 0, rHi = 0, lead = 0, r = 0, length = 0;
+        bool left = false, internal = false;
+        bool openStart = true, openEnd = true;   // the round face's ends at z = 0 and z = length (a shoulder: closed)
+    };
+    static bool threadSpanOf(const QVariantMap &set, const QVariantMap &site, ThreadSpan &t);
+    // The body as it was before thread (step, set, face) was made where it is, its id now (0 and why: not to be had).
+    int threadBefore(int step, int set, int face, QString &why) const;
+    // The thread taken back off: (now - its stretch) + (before & its stretch); 0 and why when it can't be.
+    omamake::BodyId plainAgain(omamake::BodyId now, omamake::BodyId before, const ThreadSpan &span, bool untouched,
+                               std::string &why) const;
+    bool threadUntouched(int step, int set, int face, int now) const;
+    // A thread Fit built again (its step's "threads" record, 2026-12-06): as a Thread tool set and site, and its
+    // grooves filled back to the plain wall it was cut into (0 and why when it can't be).
+    static bool fitThreadSet(const QVariantMap &rec, QVariantMap &set, QVariantMap &site);
+    omamake::BodyId fitPlain(omamake::BodyId now, const QVariantMap &rec, std::string &why) const;
+    // Fit's threads (FitResult::threadsLater) cut into the plain body Fit made, each as a Timeline edit cuts one; the
+    // fitted body, or 0 and why. `plain` is left to the caller.
+    omamake::BodyId fitThreadsCut(omamake::BodyId plain, omamake::FitResult &result, std::string &why) const;
+    QVariantMap fitThreadRecord(int step, int which) const;
+    // On a body with a thread taken off (plainAgain), the round face it was made on (-1: none).
+    int roundFaceAgain(omamake::BodyId body, const ThreadSpan &span) const;
+    // Thread's change of a thread (threadEditBegin): the body shown with that thread off while the tool is open.
+    struct {
+        int body = 0, plain = 0;   // the design's body, and it with the thread taken off (shown in its place)
+        int round = -1;            // the plain body's round face the thread is cut on again (the preview's)
+        QString key;               // "body:step:set:face"
+    } m_threadEdit;
+    int plainFor(const QString &key) const;
+    std::map<QString, int> m_plainMade;   // a thread taken off for the tool, kept for its Done (key as above)
+    // Changing a thread made before (an edit set; owner, 2026-12-04): its stretch, and the body as it was before it
+    // was made there (that step's body, or the plain body an earlier change of it made).
+    struct ThreadEdit {
+        ThreadSpan span;
+        int before = 0;
+        int plain = 0;   // already taken off (the tool's, m_plainMade); 0: computeChamfer takes it off
+        bool untouched = false;   // the body as the thread's step left it (threadUntouched)
+        QVariantMap fit;          // a thread Fit built: its record (fitPlain takes it off)
+    };
     struct ChamferJob {
         std::map<int, std::vector<omamake::ChamferEdge>> perBody;   // body -> its edges, numbered in that body
         std::map<int, std::map<int, QString>> where;                // body -> edge -> how a person finds it
@@ -988,6 +1088,7 @@ private:
         bool thread = false;                                        // Thread's sets (owner, 2026-11-20): one face each
         std::map<int, std::vector<omamake::ThreadCut>> threads;     // body -> its threads, faces numbered in that body
         int faces = 0;                                              // Thread: how many holes and shafts
+        std::map<int, ThreadEdit> edits;                            // Thread: body -> the thread it changes (one a step)
     };
     bool readChamfer(const QVariantMap &spec, ChamferJob &job, QString &why) const;
     int findEdge(int body, int edge, const QVariantList &at) const;
@@ -999,6 +1100,7 @@ private:
         std::map<int, omamake::Mesh> meshes;
         QStringList ranThrough, skipped, notes;
         int edges = 0, points = 0;
+        std::map<int, int> plains;              // Thread changing a thread: body -> it with that thread taken back off
     };
     ChamferResult computeChamfer(const ChamferJob &job) const;
     QVariantMap applyChamfer(ChamferResult &&r, const QVariantMap &spec, int lost);
@@ -1012,6 +1114,7 @@ private:
         int gen = 0;                              // the preview it was made with
         QByteArray key;                           // the spec, as JSON
         bool ready = false, failed = false;
+        bool onPlain = false;                     // made on a thread's plain body shown while it's changed: not Done's
         std::map<int, std::string> solids;        // body -> its threaded solid (the engine's bytes)
         std::map<int, std::shared_ptr<const void>> shared;   // or the body itself (Lite: shareBody)
         ChamferResult result;                     // swaps / meshes keyed by body until loaded
@@ -1082,7 +1185,8 @@ private:
         bool imported = false;        // bodies: came in from a file (the Browser's arrow; GB-106)
     };
     static QVector3D onSketch(const Named &sketch, double u, double v);
-    std::pair<std::vector<profiles::Path>, std::vector<int>> profilePaths(const SketchGeometry &g) const;
+    // Each normal line, arc and curve as drawn, its group (a text's letters share one), and its exact curve (empty: as drawn).
+    std::tuple<std::vector<profiles::Path>, std::vector<int>, std::vector<profiles::Exact>> profilePaths(const SketchGeometry &g) const;
     // Each sketch's profiles, worked out once per change (hovering asks on every mouse move).
     const std::vector<profiles::Profile> &profilesOf(int id, const Named &sketch) const;
     void sketchesEdited();
@@ -1223,6 +1327,20 @@ private:
     bool cpLine(const QVariantMap &ref, double a[3], double d[3], std::vector<std::array<double, 3>> &spots, QString &why) const;
     bool cpPoint(const QVariantMap &ref, double p[3], QString &why) const;
     bool cpSurface(const QVariantMap &ref, const double near[3], omamake::GeometryEngine::SurfaceAt &s, QString &why) const;
+    // A model edge as the plane tool reads it, the same in both engines (owner, 2026-12-04: one shared rule): from
+    // the end nearest where it was clicked (its ref's `at`; none: the lowest end, by z, then y, then x); a closed one
+    // from its point nearest the click, anticlockwise seen from its upper side.
+    struct EdgeWay {
+        omamake::BodyId body = 0;
+        int edge = -1;
+        double length = 0;
+        bool flip = false;     // the engine's end is this one's start
+        bool closed = false;
+        double from = 0;       // closed: where along the engine's way it starts
+        int sense = 1;         // closed: +1 the engine's way round, -1 against it
+    };
+    bool cpEdgeWay(const QVariantMap &ref, EdgeWay &w) const;
+    bool cpEdgeAt(const EdgeWay &w, double along, double p[3], double t[3]) const;
     bool cpHome(const QVariantMap &line, Frame3 &f) const;
     void removePlane(int id);
     std::set<QString> m_hidden;   // keys of hidden rows (the design's own origin starts shown)
@@ -1311,6 +1429,9 @@ private:
     // again whatever number its own count gives it (faceByWhere; -1: none like it). 2026-11-26.
     QJsonObject faceWhere(int body, int face) const;
     int faceByWhere(int body, int face, const QVariantMap &where) const;
+    // How Lite groups faces for this design (setFaceRule, engine.h): 2 for a new one, a file's own "faces" (1 when it
+    // has none: saved before face splitting, 2026-11-27). Only the design window's Document sets it for the program.
+    int m_faceRule = 2;
     QString m_numberedBy;   // the engine ("Lite"/"Heavy") the opened file's steps were numbered by; empty: this one
     bool oldPart(const Redo &state, const QString &kind, int global, int &body, int &local) const;
     int partBase(const QString &kind, int body) const;
@@ -1383,6 +1504,13 @@ private:
     QString m_buildWhy;
     int m_buildGen = 0;                    // which opening a result from the thread belongs to
     std::shared_ptr<std::atomic_bool> m_buildCancel;
+    // The rebuild threads started (2026-12-02): ~Document cancels them and waits for them, so none is still inside the
+    // engine when the window closes and the program's own objects (OpenCascade's among them) are taken down; three
+    // closes that day crashed in OpenCascade on a rebuild thread left running. A cancelled one may still be ending.
+    std::vector<QPointer<QThread>> m_buildWorkers;
+    // Every worker the document starts, kept so the window waits for it before closing (owner, 2026-12-02: a crash on
+    // closing while Done worked); the finished ones dropped as new ones come.
+    void keepWorker(QThread *worker);
     struct Arrived;                        // what the thread sends back (document.cpp)
     struct BuildStep;                      // one step as the rebuild takes it (document.cpp)
     std::shared_ptr<const void> planDesign(QString &why);   // Lite's STEP export (filejob.cpp)

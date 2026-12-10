@@ -207,6 +207,11 @@ struct SketchGeometry {
     // glyph (one list per outline).
     std::vector<std::vector<Point>> arcPath(int arc) const;
     std::vector<std::vector<Point>> curvePath(int curve) const;
+    // The exact arc or curve behind arcPath's / curvePath's points (2026-12-01): the point at s, its place among
+    // those points (point k at s = k, part way between two a fraction, on the true arc or curve, not the straight
+    // step). Empty where there is no exact form here (text, fit-point splines; a curve drawn in more than one piece).
+    std::function<Point(double)> arcAt(int arc) const;
+    std::function<Point(double)> curveAt(int curve) const;
     // Text's outlines, `height` mm tall, its bottom left at (0, 0).
     static std::vector<std::vector<Point>> textOutline(const QString &text, double height);
     // Text laid out in a w by h mm box (its bottom left at (0, 0)): wrapped, aligned, and, with

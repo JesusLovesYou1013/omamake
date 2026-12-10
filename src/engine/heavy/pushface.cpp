@@ -114,7 +114,9 @@ TopoDS_Shape move(const TopoDS_Shape &body, const TopoDS_Face &face, const gp_Ve
             const Handle(Geom_Curve) curve = BRep_Tool::Curve(side, at, first, last);
             const Handle(Geom_Line) line = Handle(Geom_Line)::DownCast(curve);
             if (line.IsNull() || !at.IsIdentity())
-                return fail("an edge running up from the face isn't a plain straight line");
+                return fail(std::string("an edge running up from the face isn't a plain straight line (") +
+                            (curve.IsNull() ? "no curve" : curve->DynamicType()->Name()) +
+                            (at.IsIdentity() ? "" : ", placed by a move") + ")");
             const gp_Lin lin = line->Lin();
             const double along = gp_Vec(lin.Direction()).Dot(gp_Vec(plane.Axis().Direction()));
             if (std::abs(along) < 1e-9)

@@ -380,6 +380,19 @@ Manifold Manifold::AsOriginal() const {
   return Manifold(std::make_shared<CsgLeafNode>(newImpl));
 }
 
+// TrueCurve (GPL-3.0-or-later): see manifold.h.
+Manifold Manifold::WithFaceIDs(const std::vector<int>& faceID) const {
+  auto oldImpl = GetCsgLeafNode().GetImpl();
+  if (oldImpl->status_ != Error::NoError ||
+      oldImpl->meshRelation_.originalID < 0 ||
+      faceID.size() != static_cast<size_t>(oldImpl->NumTri()))
+    return *this;
+  auto newImpl = std::make_shared<Impl>(*oldImpl);
+  for (size_t tri = 0; tri < faceID.size(); ++tri)
+    newImpl->meshRelation_.triRef[tri].faceID = faceID[tri];
+  return Manifold(std::make_shared<CsgLeafNode>(newImpl));
+}
+
 /**
  * Returns the first of n sequential new unique mesh IDs for marking sets of
  * triangles that can be looked up after further operations. Assign to

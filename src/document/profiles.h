@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 // The profile finder (owner, 2026-10-30): which areas a sketch's lines, arcs and curves close
@@ -14,6 +15,9 @@ struct P {
     double u = 0, v = 0;
 };
 using Path = std::vector<P>;
+// The exact line, arc or curve behind a path (2026-12-01): the point at s, its place among the path's points (point
+// k at s = k, part way between two a fraction, on the true curve). Empty: the path is taken as drawn (straight).
+using Exact = std::function<P(double)>;
 
 // A closed area: its outline (anticlockwise) and the islands cut out of it (each its own
 // profile too). area: what's left, in mm².
@@ -37,6 +41,10 @@ struct Result {
     // more than kMostWalked steps to check them (thousands of projected curves, 2026-11-26), so only loose ends were
     // looked at for gaps, not two lines running close.
     bool onlyEnds = false;
+    // Points put on curves where two crossed only as drawn (exact given to find()), and how many rounds that took.
+    std::size_t added = 0;
+    int rounds = 0;
+    std::size_t copies = 0;     // pieces left out as copies of another (withoutCopies, profiles.cpp)
 };
 // How many pairs of segments within the gap distance find() will look at for gaps between two lines (each may need a
 // walk along the lines); past that, loose ends only (Result::onlyEnds).
@@ -51,8 +59,12 @@ constexpr std::size_t kMostWalked = 40000000;
 // groups (one per path, or empty): paths sharing a group above 0 are never a gap to each
 // other (one piece of text: its letters' own narrow strokes and spacing aren't for fixing).
 // gapMax 0: profiles only, no gaps looked for (quicker, for the shading).
+// exact (one per path, or empty): each path's true curve. Where two paths' straight steps cross but their true
+// curves don't (two curves that touch, a thread's runout blending into its crest circle; two copies of one circle),
+// those steps are split at true points of their curves, again until they no longer cross: no false corner, no
+// sliver area of a step's bow. A true crossing is kept as drawn.
 Result find(const std::vector<Path> &paths, double gapMax = 1.0, double touching = 1e-4,
-            const std::vector<int> &groups = {});
+            const std::vector<int> &groups = {}, const std::vector<Exact> &exact = {});
 
 // A profile cut into triangles (its holes left out), as indices into its points: the outline's
 // first, then each hole's in turn. Empty if it can't be (a self-crossing outline).

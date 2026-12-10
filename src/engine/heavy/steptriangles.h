@@ -18,6 +18,9 @@ struct FacedTriangles {
     std::vector<double> points;            // x, y, z each
     std::vector<std::uint64_t> corners;    // 3 a triangle, anticlockwise seen from outside
     std::vector<std::uint32_t> face;       // each triangle's face (the shape's own faces, numbered from 0)
+    // Each face's exact surface as the Heavy engine names it (exactShape; Other: a spline or anything else), by face
+    // number (2026-12-01: Lite's curve marks for imported and fitted solids, litecurves.h).
+    std::vector<ExactSurface> surfaces;
 };
 
 // False, and why, if the file can't be read or holds no faces. `exact` (if given): the file's solid as the Heavy engine
@@ -44,6 +47,8 @@ bool meshSourceRead(const std::string &bytes, std::vector<double> &points, std::
 // it returns. False, and why (the Heavy engine's own words), if nothing fits or the result isn't a valid solid.
 bool fitTriangles(const std::vector<double> &points, const std::vector<std::uint64_t> &corners, double share, MeshStyle style,
                   FacedTriangles &out, FitResult &result, std::string &why, const std::function<void(const char *)> &stage,
-                  std::string *exact = nullptr);
+                  std::string *exact = nullptr, std::vector<FitThreadBuild> *liteBuilds = nullptr);
+// `liteBuilds` (if given; owner, 2026-12-07): Fit's threads aren't cut; `out` is the plain wall and each thread's recipe
+// is put here for the Lite engine to build (lite::fitThreadPiece) and join in order. No exact solid then.
 
 } // namespace omamake

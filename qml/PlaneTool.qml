@@ -107,6 +107,16 @@ Item {
 
     // --- a click in the view: what's under it, as refs that might fill the next slot --------------------------
     function same(a, b) { return JSON.stringify(Object.assign({}, a, { at: 0, label: 0 })) === JSON.stringify(Object.assign({}, b, { at: 0, label: 0 })) }
+    // The model point under the pointer (the face the ray meets first; an edge lies on one), or null.
+    function clickedAt(x, y) {
+        if (x === undefined)
+            return null
+        const r = selection.rayAt(x, y), hit = doc.pick(r.origin, r.direction, 0, 0, false)
+        if (!(hit.depth > 0))
+            return null
+        const d = r.direction.normalized(), p = r.origin.plus(d.times(hit.depth))
+        return [p.x, p.y, p.z]
+    }
     function candidates(part, x, y) {
         const out = []
         const drawn = x === undefined ? null : sketchAt(x, y)
@@ -128,21 +138,19 @@ Item {
             const p = (selection.cplanes.find(c => c.id === part.index) || {}).name || "plane"
             out.push({ ref: { kind: "cplane", id: part.index, label: p }, part: part, cats: ["plane"] })
         } else if (part.kind === "face") {
-            let at = null
-            if (x !== undefined) {
-                const r = selection.rayAt(x, y), hit = doc.pick(r.origin, r.direction, 0, 0, false)
-                if (hit.depth > 0) {
-                    const d = r.direction.normalized(), p = r.origin.plus(d.times(hit.depth))
-                    at = [p.x, p.y, p.z]
-                }
-            }
+            const at = clickedAt(x, y)
             const flat = doc.facePlane(part.index).flat
             const ref = { kind: "face", face: part.index, label: flat ? "flat face" : "curved face" }
             if (at)
                 ref.at = at
             out.push({ ref: ref, part: part, cats: flat ? ["plane", "face"] : ["face", "curved"] })
         } else if (part.kind === "edge") {
-            out.push({ ref: { kind: "edge", edge: part.index, label: "edge" }, part: part, cats: ["line", "path"] })
+            // Where it was clicked (owner, 2026-12-04): a path along it starts from its end nearest there, as in Fusion.
+            const at = clickedAt(x, y)
+            const ref = { kind: "edge", edge: part.index, label: "edge" }
+            if (at)
+                ref.at = at
+            out.push({ ref: ref, part: part, cats: ["line", "path"] })
         } else if (part.kind === "point") {
             out.push({ ref: { kind: "point", point: part.index, label: "corner" }, part: part, cats: ["point"] })
         }

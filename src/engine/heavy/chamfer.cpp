@@ -1,4 +1,5 @@
 #include "engine/heavy/chamfer.h"
+#include "engine/blendcorner.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
@@ -30,6 +31,12 @@
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepTools.hxx>
+#include <TColStd_Array1OfInteger.hxx>
+#include <TColStd_Array1OfReal.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <ShapeFix_Face.hxx>
+#include <TColgp_Array2OfPnt.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <GCPnts_AbscissaPoint.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <BRepTopAdaptor_FClass2d.hxx>
@@ -1024,7 +1031,7 @@ TopoDS_Shape applyWedges(const TopoDS_Shape &original, TopoDS_Shape shape, const
 // OpenCascade's corner patches (faces made neither from a chamfered edge nor from a face of the body)
 // filled in again, tangent to the faces round each. The shape back unchanged when that can't be done.
 TopoDS_Shape blendCorners(const TopoDS_Shape &body, const TopoDS_Shape &chamfered, BRepBuilderAPI_MakeShape &mk,
-                          const std::vector<const Item *> &items, const Check &sound, Report &report) {
+                          const std::vector<const Item *> &items, const Check &sound, Report &report, const Log &log) {
     TopTools_IndexedMapOfShape known;
     for (const Item *it : items)
         for (const TopoDS_Shape &f : mk.Generated(it->edge))
@@ -1044,6 +1051,7 @@ TopoDS_Shape blendCorners(const TopoDS_Shape &body, const TopoDS_Shape &chamfere
     for (int i = 1; i <= faces.Extent(); ++i)
         if (!known.Contains(faces(i)))
             corners.push_back(TopoDS::Face(faces(i)));
+    log("chamfer: Blend corners: " + std::to_string(corners.size()) + " corner patch(es) of " + std::to_string(faces.Extent()) + " faces");
     if (corners.empty())
         return chamfered;
     TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
@@ -1053,30 +1061,123 @@ TopoDS_Shape blendCorners(const TopoDS_Shape &body, const TopoDS_Shape &chamfere
         TopTools_IndexedMapOfShape replaced;
         int filled = 0;
         std::vector<TopoDS_Face> fills;
+        std::string whyNot;
         for (const TopoDS_Face &corner : corners) {
-            BRepOffsetAPI_MakeFilling fill;
-            int edges = 0;
-            for (TopExp_Explorer e(corner, TopAbs_EDGE); e.More(); e.Next(), ++edges) {
-                TopoDS_Face beside;
-                for (const TopoDS_Shape &f : edgeFaces.FindFromKey(e.Current()))
+            // The shared Blend surface (engine/blendcorner, the same as the Lite engine's): the flat patch's corners in
+            // order round it and the outward normal of the flat face beside each of its straight edges.
+            std::vector<omamake::blend::P3> at, beside;
+            bool plain = true;
+            const TopoDS_Wire outer = BRepTools::OuterWire(corner);
+            for (BRepTools_WireExplorer w(outer, corner); w.More() && plain; w.Next()) {
+                const TopoDS_Edge &e = w.Current();
+                // Straight: a line, or any curve (a B-spline the cut left) whose points all lie on the chord.
+                bool straight = true;
+                {
+                    BRepAdaptor_Curve c(e);
+                    if (c.GetType() != GeomAbs_Line) {
+                        const double a = c.FirstParameter(), b = c.LastParameter();
+                        const gp_Pnt p0 = c.Value(a), p1 = c.Value(b);
+                        const gp_Vec d(p0, p1);
+                        const double len = d.Magnitude();
+                        straight = len > 1e-9;
+                        for (int i = 1; i < 32 && straight; ++i) {
+                            const gp_Vec w(p0, c.Value(a + (b - a) * i / 32.0));
+                            straight = w.Crossed(d).Magnitude() / len <= 1e-7 * std::max(1.0, len);
+                        }
+                    }
+                }
+                if (!straight) {
+                    whyNot = "an edge of the corner patch isn't straight";
+                    plain = false;
+                    break;
+                }
+                TopoDS_Face next;
+                for (const TopoDS_Shape &f : edgeFaces.FindFromKey(e))
                     if (!f.IsSame(corner))
-                        beside = TopoDS::Face(f);
-                if (beside.IsNull())
-                    fill.Add(TopoDS::Edge(e.Current()), GeomAbs_C0);
-                else
-                    fill.Add(TopoDS::Edge(e.Current()), beside, GeomAbs_G1);
+                        next = TopoDS::Face(f);
+                if (next.IsNull() || BRepAdaptor_Surface(next).GetType() != GeomAbs_Plane) {
+                    whyNot = "a face beside the corner patch isn't flat";
+                    plain = false;
+                    break;
+                }
+                // Out of the body: a step from the edge's middle along it must leave the solid (not the face's
+                // orientation flag, which the chamfered shape doesn't always carry the outside way).
+                gp_Dir m = BRepAdaptor_Surface(next).Plane().Axis().Direction();
+                {
+                    BRepAdaptor_Curve line(e);
+                    const gp_Pnt middle = line.Value((line.FirstParameter() + line.LastParameter()) / 2);
+                    const double step = 1e-3 * std::max(1e-3, line.LastParameter() - line.FirstParameter());
+                    BRepClass3d_SolidClassifier where(chamfered, middle.Translated(gp_Vec(m) * step), 1e-7);
+                    if (where.State() == TopAbs_IN)
+                        m.Reverse();
+                }
+                const gp_Pnt p = BRep_Tool::Pnt(w.CurrentVertex());
+                at.push_back({p.X(), p.Y(), p.Z()});
+                beside.push_back({m.X(), m.Y(), m.Z()});
             }
-            if (edges < 3)
+            omamake::blend::Patch patch;
+            if (!plain || !omamake::blend::make(at, beside, patch, whyNot)) {
+                std::string where;
+                for (std::size_t k = 0; k < at.size(); ++k) {
+                    char buf[200];
+                    std::snprintf(buf, sizeof buf, " (%.4f %.4f %.4f | %.3f %.3f %.3f)", at[k][0], at[k][1], at[k][2], beside[k][0], beside[k][1], beside[k][2]);
+                    where += buf;
+                }
+                log("chamfer: a Blend corner stays a Chamfer corner: " + whyNot + "; corners | faces beside:" + where);
                 continue;
-            fill.Build();
-            if (!fill.IsDone())
+            }
+            // Heavy's form of it: the shared B-spline itself, the same knots and control points.
+            const int m = patch.poles();
+            TColgp_Array2OfPnt poles(1, m, 1, m);
+            for (int a = 0; a < m; ++a)
+                for (int b = 0; b < m; ++b) {
+                    const omamake::blend::P2 xy = patch.flatAt(patch.greville(a), patch.greville(b));
+                    const double x = xy[0], y = xy[1], h = patch.coef[std::size_t(a * m + b)];
+                    poles.SetValue(a + 1, b + 1, gp_Pnt(patch.o[0] + patch.u[0] * x + patch.v[0] * y + patch.n[0] * h,
+                                                        patch.o[1] + patch.u[1] * x + patch.v[1] * y + patch.n[1] * h,
+                                                        patch.o[2] + patch.u[2] * x + patch.v[2] * y + patch.n[2] * h));
+                }
+            const auto knots = [&](double a, double b, TColStd_Array1OfReal &k, TColStd_Array1OfInteger &mult) {
+                for (int i = 0; i <= patch.spans; ++i) {
+                    k.SetValue(i + 1, a + (b - a) * i / patch.spans);
+                    mult.SetValue(i + 1, i == 0 || i == patch.spans ? 4 : 1);
+                }
+            };
+            TColStd_Array1OfReal ku(1, patch.spans + 1), kv(1, patch.spans + 1);
+            TColStd_Array1OfInteger mu(1, patch.spans + 1), mv(1, patch.spans + 1);
+            knots(0, 1, ku, mu);
+            knots(0, 1, kv, mv);
+            const Handle(Geom_BSplineSurface) bump = new Geom_BSplineSurface(poles, ku, kv, mu, mv, 3, 3);
+            BRepBuilderAPI_MakeFace face(Handle(Geom_Surface)(bump), outer, true);
+            if (!face.IsDone()) {
+                whyNot = "its face couldn't be made on the patch's edges";
+                log("chamfer: a Blend corner stays a Chamfer corner: " + whyNot);
                 continue;
-            fills.push_back(TopoDS::Face(fill.Shape()));
+            }
+            ShapeFix_Face mend(face.Face());
+            mend.Perform();
+            // How close the B-spline keeps to the shared surface, over the patch (logged).
+            std::vector<omamake::blend::P2> uv;
+            std::vector<std::array<int, 3>> tris;
+            std::vector<int> rim, rimEdge;
+            patch.triangles(8, uv, tris, rim, rimEdge);
+            double worst = 0;
+            for (const omamake::blend::P2 &w : uv) {
+                const omamake::blend::P3 q = patch.point(w[0], w[1]);
+                GeomAPI_ProjectPointOnSurf onto(gp_Pnt(q[0], q[1], q[2]), Handle(Geom_Surface)(bump));
+                if (onto.NbPoints())
+                    worst = std::max(worst, onto.LowerDistance());
+            }
+            log("chamfer: Blend corner, " + std::to_string(at.size()) + " edges, B-spline within " + std::to_string(worst) +
+                " mm of the shared surface (fitted within " + std::to_string(patch.fitOff) + " mm of the blend, slope across its edges within " + std::to_string(patch.slopeOff * 180 / M_PI) + " deg)");
+            fills.push_back(TopoDS::Face(mend.Face()));
             replaced.Add(corner);
             ++filled;
         }
-        if (!filled)
+        if (!filled) {
+            report.notes.push_back("The Blend corners couldn't be built (" + whyNot + "), so they are plain Chamfer corners.");
             return chamfered;
+        }
         for (int i = 1; i <= faces.Extent(); ++i)
             if (!replaced.Contains(faces(i)))
                 sew.Add(faces(i));
@@ -1101,7 +1202,7 @@ TopoDS_Shape blendCorners(const TopoDS_Shape &body, const TopoDS_Shape &chamfere
             return chamfered;
         }
         if (filled < int(corners.size()))
-            report.notes.push_back(std::to_string(int(corners.size()) - filled) + " corner(s) couldn't be blended and stay plain Chamfer corners.");
+            report.notes.push_back(std::to_string(int(corners.size()) - filled) + " corner(s) couldn't be blended and stay plain Chamfer corners (" + whyNot + ").");
         return out;
     } catch (Standard_Failure &) {
         report.notes.push_back("The Blend corners couldn't be built, so they are plain Chamfer corners.");
@@ -1258,7 +1359,7 @@ TopoDS_Shape makeExact(const TopoDS_Shape &body, const std::vector<Item> &items,
     TopoDS_Shape done = all.empty() ? TopoDS_Shape() : native(body, all, &mk);
     if (offFaces.empty() && good(done, all)) {
         log("chamfer: all " + std::to_string(items.size()) + " edge(s) in one go");
-        return corner == Corner::Blend ? blendCorners(body, done, *mk, all, sound, report) : done;
+        return corner == Corner::Blend ? blendCorners(body, done, *mk, all, sound, report, log) : done;
     }
     // Which edges OpenCascade can do: each alone first, then together, one more at a time.
     std::vector<const Item *> fits, runs = offFaces;
@@ -1336,7 +1437,7 @@ TopoDS_Shape makeExact(const TopoDS_Shape &body, const std::vector<Item> &items,
     log("chamfer: " + std::to_string(together.size()) + " edge(s) by OpenCascade's chamfer, " + std::to_string(runs.size()) +
         " run through");
     if (corner == Corner::Blend && !together.empty() && mk)
-        shape = blendCorners(body, shape, *mk, together, sound, report);
+        shape = blendCorners(body, shape, *mk, together, sound, report, log);
     shape = applyWedges(body, shape, runs, sound, boolean, log, report, true);
     if (report.skipped.size() == items.size())
         return {};

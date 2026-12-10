@@ -22,19 +22,10 @@ Item {
     property int fadeMs: 250
 
     property bool open: false
-    // Closing hands the keys back to the window: a hidden distance box kept them, and swallowed the
-    // next E (owner, 2026-11-03).
+    // Closing hands the keys back to the window: Main.qml keysBackFrom, for every tool panel.
     onOpenChanged: {
         selection.clickHook = open ? viewClicked : null
         selection.boxHook = open ? boxPicked : null
-        if (open)
-            return
-        const box = tool.Window.activeFocusItem
-        for (let f = box; f; f = f.parent)
-            if (f === tool) {
-                box.focus = false
-                return
-            }
     }
     property var areas: []
     property string mode: "one"                   // "one" | "symmetric" | "two"

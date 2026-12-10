@@ -1,4 +1,5 @@
 #include "engine/heavy/projectexact.h"
+#include "engine/exactflat.h"
 
 #include "document/projection.h"
 
@@ -15,8 +16,10 @@
 #include <BRepLProp_SLProps.hxx>
 #include <BRepLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <IMeshTools_Parameters.hxx>
 #include <BRepTools.hxx>
 #include <OSD_Parallel.hxx>
+#include <unordered_map>
 #include <Bnd_Box2d.hxx>
 #include <BndLib_Add2dCurve.hxx>
 #include <Geom2d_BSplineCurve.hxx>
@@ -24,6 +27,7 @@
 #include <TColStd_ListOfInteger.hxx>
 #include <Bnd_HArray1OfBox.hxx>
 #include <Bnd_BoundSortBox.hxx>
+#include <BndLib_Add3dCurve.hxx>
 #include <TColStd_Array1OfReal.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -42,6 +46,9 @@
 #include <GeomProjLib.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_Circle.hxx>
+#include <math_Gauss.hxx>
+#include <math_Matrix.hxx>
+#include <math_Vector.hxx>
 #include <Geom_Ellipse.hxx>
 #include <Geom_Line.hxx>
 #include <Geom_Plane.hxx>
@@ -69,6 +76,10 @@
 #include <TopoDS_Face.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Circ.hxx>
+#include <gp_Cone.hxx>
+#include <gp_Cylinder.hxx>
+#include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 #include <gp_Elips.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Pln.hxx>
@@ -100,6 +111,142 @@ constexpr double kExactJoin = 1e-6;    // outline pieces whose ends are this clo
 constexpr double kSideStep = 1e-4;
 constexpr double kCrumb = 1e-6;     // a piece shorter than this (mm) is no piece: a hundredth of the accuracy asked for
 
+// The nearest point of each of many curves to a point, quickly (2026-12-07: projecting a threaded spool screw spent most
+// of its 17 s here). A thread's edge laid flat is one long wave of a spline, its box the whole thread's: every point
+// looked at every one of them, and found its foot on the whole of it. So each curve goes in stretches (a long spline's
+// every 16 knot spans, as the crossings below), each with its own box; a point looks only at the stretches whose box,
+// grown by how near it asks, holds it, and finds its foot on just those. The same nearest point as the whole curve's:
+// it lies inside a stretch or at a stretch's end, and both are looked at.
+class NearestOnCurves {
+public:
+    struct Foot {
+        double t = 0, d = std::numeric_limits<double>::max();
+        gp_Pnt at;
+    };
+    // A located 3D curve from f to l; its number is its order of adding.
+    void add(const Handle(Geom_Curve) &c, double f, double l) {
+        const std::size_t n = m_curves.size();
+        m_curves.push_back({c, f, l, {}});
+        if (c.IsNull() || !(l > f))
+            return;
+        Handle(Geom_Curve) basis = c;
+        while (const Handle(Geom_TrimmedCurve) tc = Handle(Geom_TrimmedCurve)::DownCast(basis))
+            basis = tc->BasisCurve();
+        std::vector<double> at{f};
+        if (const Handle(Geom_BSplineCurve) b = Handle(Geom_BSplineCurve)::DownCast(basis); !b.IsNull() && b->NbKnots() > 32)
+            for (int k = 1; k <= b->NbKnots(); k += 16)
+                if (b->Knot(k) > at.back() && b->Knot(k) < l)
+                    at.push_back(b->Knot(k));
+        at.push_back(l);
+        for (std::size_t k = 0; k + 1 < at.size(); ++k) {
+            Stretch st{n, at[k], at[k + 1], {}};
+            BndLib_Add3dCurve::Add(GeomAdaptor_Curve(c, st.t0, st.t1), 0.0, st.box);
+            m_curves[n].stretches.push_back(m_stretches.size());
+            m_stretches.push_back(st);
+        }
+    }
+    // Ready to ask, for points within `grow` of a curve at most. The stretches' boxes, grown by that, go in a grid
+    // across the sketch plane (x, y): about one cell a stretch. Not OpenCascade's Bnd_BoundSortBox: it missed a point
+    // plainly inside a flat box (2026-12-08: a circle's box, z 0, the only box; the point 3.7e-8 mm off the circle).
+    void ready(double grow) {
+        m_grow = grow;
+        m_cells.clear();
+        m_big.clear();
+        if (m_stretches.empty())
+            return;
+        Bnd_Box all;
+        for (Stretch &st : m_stretches) {
+            st.grown = st.box;
+            st.grown.Enlarge(grow);
+            all.Add(st.grown);
+        }
+        double z0, z1;
+        all.Get(m_x0, m_y0, z0, m_x1, m_y1, z1);
+        m_n = std::clamp(int(std::sqrt(double(m_stretches.size()))), 1, 1024);
+        m_cells.assign(std::size_t(m_n) * std::size_t(m_n), {});
+        for (std::size_t k = 0; k < m_stretches.size(); ++k) {
+            double x0, y0, x1, y1;
+            m_stretches[k].grown.Get(x0, y0, z0, x1, y1, z1);
+            const int i0 = cellOf(x0, m_x0, m_x1), i1 = cellOf(x1, m_x0, m_x1), j0 = cellOf(y0, m_y0, m_y1), j1 = cellOf(y1, m_y0, m_y1);
+            if ((i1 - i0 + 1) * (j1 - j0 + 1) > 64) {   // a stretch across much of the model: looked at always
+                m_big.push_back(k);
+                continue;
+            }
+            for (int i = i0; i <= i1; ++i)
+                for (int j = j0; j <= j1; ++j)
+                    m_cells[std::size_t(i) * std::size_t(m_n) + std::size_t(j)].push_back(k);
+        }
+    }
+    // Every curve whose stretches come within `grow` of p, its nearest point to p: fn(curve, foot). In curve order.
+    // ends: a curve's own two ends count as nearest points too; without, only feet found on it (as
+    // GeomAPI_ProjectPointOnCurve on the whole curve: an end touching another edge isn't lying on it).
+    template <class Fn> void near(const gp_Pnt &p, bool ends, Fn fn) const {
+        if (m_stretches.empty() || p.X() < m_x0 || p.X() > m_x1 || p.Y() < m_y0 || p.Y() > m_y1)
+            return;
+        std::map<std::size_t, Foot> best;
+        const auto look = [&](std::size_t k) {
+            const Stretch &st = m_stretches[k];
+            if (!st.grown.IsOut(p))
+                footOn(st, p, best[st.curve], ends);
+        };
+        for (const std::size_t k : m_cells[std::size_t(cellOf(p.X(), m_x0, m_x1)) * std::size_t(m_n) + std::size_t(cellOf(p.Y(), m_y0, m_y1))])
+            look(k);
+        for (const std::size_t k : m_big)
+            look(k);
+        for (const auto &[curve, foot] : best)
+            fn(curve, foot);
+    }
+    // One curve's nearest point to p, looking only at its stretches within `reach` of p (none: d stays at max).
+    Foot nearestOn(std::size_t curve, const gp_Pnt &p, double reach, bool ends) const {
+        Foot best;
+        for (const std::size_t k : m_curves[curve].stretches) {
+            Bnd_Box b = m_stretches[k].box;
+            b.Enlarge(reach);
+            if (!b.IsOut(p))
+                footOn(m_stretches[k], p, best, ends);
+        }
+        return best;
+    }
+
+private:
+    struct Stretch {
+        std::size_t curve = 0;
+        double t0 = 0, t1 = 0;
+        Bnd_Box box, grown;
+    };
+    struct Curve {
+        Handle(Geom_Curve) c;
+        double f = 0, l = 0;
+        std::vector<std::size_t> stretches;
+    };
+    void footOn(const Stretch &st, const gp_Pnt &p, Foot &best, bool ends) const {
+        const Curve &c = m_curves[st.curve];
+        const auto consider = [&](double t, const gp_Pnt &q) {
+            const double d = q.Distance(p);
+            if (d < best.d)
+                best = {t, d, q};
+        };
+        GeomAPI_ProjectPointOnCurve on(p, c.c, st.t0, st.t1);
+        for (int n = 1; n <= on.NbPoints(); ++n)
+            consider(on.Parameter(n), on.Point(n));
+        // Where two stretches meet is inside the curve, and its nearest point can be there.
+        if (ends || st.t0 > c.f)
+            consider(st.t0, c.c->Value(st.t0));
+        if (ends || st.t1 < c.l)
+            consider(st.t1, c.c->Value(st.t1));
+    }
+    std::vector<Curve> m_curves;
+    std::vector<Stretch> m_stretches;
+    int cellOf(double v, double lo, double hi) const {
+        return hi > lo ? std::clamp(int((v - lo) / (hi - lo) * m_n), 0, m_n - 1) : 0;
+    }
+    double m_grow = 0;
+    double m_x0 = 0, m_y0 = 0, m_x1 = 0, m_y1 = 0;
+    int m_n = 1;
+    std::vector<std::vector<std::size_t>> m_cells;   // by x cell, then y cell
+    std::vector<std::size_t> m_big;
+};
+
 // OMAMAKE_PROJECT_TIMES set: each step's time on stderr (probes).
 void stage(const char *what) {
     static auto last = std::chrono::steady_clock::now();
@@ -129,7 +276,88 @@ struct Laid {
     gp_Pnt p, q;                    // Point: p. Segment: from p to q (seen edge on: its farthest points).
     Handle(Geom_Curve) curve;       // Curve: flat, same parameters as the edge
     double first = 0, last = 0;
+    bool wraps = false;             // Curve: a whole circle standing for an edge that goes round it (onOneCircle):
+                                    // its end is somewhere on the circle, not at the circle's end
+    bool exact = false;             // Curve: the edge's own circle, facing the sheet
+    Handle(Geom_Curve) fitted;      // Curve found on a circle by onOneCircle: the edge's curve (fittedF to fittedL), so
+    double fittedF = 0, fittedL = 0; //   shareCircles can try it on another circle
 };
+
+// Whether the curve c from f to l, laid flat, runs along one circle to kProjectFit, going round one way only; if so,
+// that circle (in the sheet, starting at the curve's start, turning its way) and the stretch of it covered: 0 to the
+// angle gone round, or 0 to 2 pi (wraps) when it goes all the way round. Fitted by least squares (Kasa) over samples
+// close enough that no step turns half way round, worked out from the first sample (far from the origin the squares
+// would lose the digits otherwise).
+bool onOneCircle(const Handle(Geom_Curve) &c, double f, double l, Handle(Geom_Circle) &round, double &first, double &last, bool &wraps) {
+    int n = 1024;
+    if (const Handle(Geom_BSplineCurve) b = Handle(Geom_BSplineCurve)::DownCast(c); !b.IsNull())
+        n = std::clamp(32 * b->NbKnots(), 1024, 65536);
+    const gp_Pnt o = down(c->Value(f));
+    const auto at = [&](int i) { const gp_Pnt p = down(c->Value(f + (l - f) * i / n)); return std::pair{p.X() - o.X(), p.Y() - o.Y()}; };
+    // A circle through a few samples first: most curves fail here, before the long look.
+    const auto fits = [&](int step, double &cx, double &cy, double &r) {
+        double sxx = 0, sxy = 0, syy = 0, sx = 0, sy = 0, s1 = 0, sxz = 0, syz = 0, sz = 0;
+        for (int i = 0; i <= n; i += step) {
+            const auto [x, y] = at(i);
+            const double z = x * x + y * y;
+            sxx += x * x; sxy += x * y; syy += y * y; sx += x; sy += y; s1 += 1; sxz += x * z; syz += y * z; sz += z;
+        }
+        // x^2 + y^2 + D x + E y + F = 0, least squares: the normal equations, by Cramer's rule.
+        const math_Matrix m = [&] { math_Matrix a(1, 3, 1, 3); a(1, 1) = sxx; a(1, 2) = sxy; a(1, 3) = sx; a(2, 1) = sxy; a(2, 2) = syy; a(2, 3) = sy;
+                                    a(3, 1) = sx; a(3, 2) = sy; a(3, 3) = s1; return a; }();
+        math_Vector rhs(1, 3);
+        rhs(1) = -sxz; rhs(2) = -syz; rhs(3) = -sz;
+        math_Gauss solve(m);
+        if (!solve.IsDone())
+            return false;
+        math_Vector d(1, 3);
+        solve.Solve(rhs, d);
+        cx = -d(1) / 2; cy = -d(2) / 2;
+        const double rr = cx * cx + cy * cy - d(3);
+        if (!(rr > 0))
+            return false;
+        r = std::sqrt(rr);
+        for (int i = 0; i <= n; i += step) {
+            const auto [x, y] = at(i);
+            if (std::abs(std::hypot(x - cx, y - cy) - r) > omamake::kProjectFit)
+                return false;
+        }
+        return r > 100 * omamake::kProjectFit;
+    };
+    double cx = 0, cy = 0, r = 0;
+    if (!fits(n / 16, cx, cy, r) || !fits(1, cx, cy, r))
+        return false;
+    // Round one way only, never back: then the angle gone round tells the stretch covered.
+    double turned = 0, prev = 0, sense = 0;
+    for (int i = 0; i <= n; ++i) {
+        const auto [x, y] = at(i);
+        const double a = std::atan2(y - cy, x - cx);
+        if (i > 0) {
+            double d = a - prev;
+            while (d > M_PI) d -= 2 * M_PI;
+            while (d <= -M_PI) d += 2 * M_PI;
+            if (std::abs(d) > M_PI / 2)
+                return false;               // samples too far apart to tell
+            if (std::abs(d) > 1e-12) {
+                if (sense == 0)
+                    sense = d > 0 ? 1 : -1;
+                else if (d * sense < 0)
+                    return false;           // turns back
+            }
+            turned += d;
+        }
+        prev = a;
+    }
+    if (sense == 0)
+        return false;
+    const auto [sx0, sy0] = at(0);
+    const gp_Ax2 axes(gp_Pnt(o.X() + cx, o.Y() + cy, 0), gp_Dir(0, 0, sense), gp_Dir(sx0 - cx, sy0 - cy, 0));
+    round = new Geom_Circle(axes, r);
+    first = 0;
+    wraps = std::abs(turned) >= 2 * M_PI - omamake::kProjectFit / r;
+    last = wraps ? 2 * M_PI : std::abs(turned);
+    return true;
+}
 
 // The farthest a flat curve reaches each way along `way`, worked out on the curve itself.
 void extremes(const Handle(Geom_Curve) &c, double f, double l, const gp_Dir &way, gp_Pnt &low, gp_Pnt &high) {
@@ -178,6 +406,7 @@ Laid lay(const TopoDS_Edge &edge) {
         gp_Ax2 axes(down(k.Location()), gp_Dir(0, 0, k.Axis().Direction().Z() > 0 ? 1 : -1), gp_Dir(k.XAxis().Direction().X(), k.XAxis().Direction().Y(), 0));
         out.curve = new Geom_Circle(axes, k.Radius());
         out.kind = Laid::Curve;
+        out.exact = true;
         return out;
     }
     Handle(Geom_Curve) flat;
@@ -215,11 +444,95 @@ Laid lay(const TopoDS_Edge &edge) {
         out.kind = Laid::Segment;
         return out;
     }
+    // A curve whose shadow runs along one circle (a thread's helix seen along its axis: 2026-11-28, Project of a
+    // threaded shaft from its end never finished, stable OmaMake too) is laid as that circle: the whole circle once
+    // when it goes all the way round, else the arc it covers. Laid as the projected spline, a 13-turn helix went
+    // round over itself 13 times, and every pair of such edges then overlapped along its whole length, which the
+    // crossings step (Geom2dAPI_InterCurveCurve) didn't finish. Judged to kProjectFit, as the circles and lines above.
+    if (Handle(Geom_Circle) round; onOneCircle(c3, f, l, round, out.first, out.last, out.wraps)) {
+        out.curve = round;
+        out.kind = Laid::Curve;
+        out.fitted = c3;
+        out.fittedF = f;
+        out.fittedL = l;
+        return out;
+    }
     out.curve = flat;
     out.first = flat->FirstParameter();
     out.last = flat->LastParameter();
     out.kind = Laid::Curve;
     return out;
+}
+
+// Arcs found by onOneCircle that lie on one circle drawn as that one circle (2026-12-01, the owner's extrude of a
+// projected thread's end failed): a short arc's own fit can lean to another circle just as close to its few degrees
+// (1 mm of a thread's root circle r 10.7217 came out r 10.7198, its centre 0.0019 mm off). The two then met almost
+// tangent, and the extrude put their corner 0.002 mm off one of them: "BRep_API: command not done". So each fitted
+// arc is tried, longest first, on the circles already settled (an edge's own circle before any fitted one, then the
+// longest): when its curve runs along one of those to kProjectFit, the same test that found its own circle, it takes
+// that circle's centre and radius exactly. The sketch's circles (`known`) are settled before any.
+void shareCircles(std::vector<Laid> &laid, const std::vector<omamake::FlatCurve> &known) {
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < laid.size(); ++i)
+        if (laid[i].kind == Laid::Curve && (laid[i].exact || !laid[i].fitted.IsNull()) && !Handle(Geom_Circle)::DownCast(laid[i].curve).IsNull())
+            order.push_back(i);
+    const auto span = [&](std::size_t i) { return Handle(Geom_Circle)::DownCast(laid[i].curve)->Radius() * (laid[i].last - laid[i].first); };
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return laid[a].exact != laid[b].exact ? laid[a].exact : span(a) > span(b);
+    });
+    // the sketch's own circles first (an earlier Project's, or drawn): faces projected one after another share them
+    std::vector<gp_Circ> settled;
+    for (const omamake::FlatCurve &k : known)
+        if (k.round && k.r > 0)
+            settled.push_back(gp_Circ(gp_Ax2(gp_Pnt(k.c.x, k.c.y, 0), gp::DZ()), k.r));
+    for (std::size_t i : order) {
+        Laid &l = laid[i];
+        const gp_Circ own = Handle(Geom_Circle)::DownCast(l.curve)->Circ();
+        if (l.exact) {
+            settled.push_back(own);
+            continue;
+        }
+        const auto along = [&](const gp_Circ &k, int n) {
+            for (int s = 0; s <= n; ++s) {
+                const gp_Pnt p = down(l.fitted->Value(l.fittedF + (l.fittedL - l.fittedF) * s / n));
+                if (std::abs(p.Distance(k.Location()) - k.Radius()) > omamake::kProjectFit)
+                    return false;
+            }
+            return true;
+        };
+        const gp_Circ *home = nullptr;
+        for (const gp_Circ &k : settled)
+            if (along(k, 8) && along(k, 1024)) {
+                home = &k;
+                break;
+            }
+        if (!home) {
+            settled.push_back(own);
+            continue;
+        }
+        // Its circle: the settled one's centre and radius, turning its own way, starting where it starts.
+        const gp_Pnt c = home->Location(), start = down(l.fitted->Value(l.fittedF)), end = down(l.fitted->Value(l.fittedL));
+        const gp_Dir up = own.Axis().Direction();
+        const gp_Vec from(c, start), to(c, end);
+        if (from.Magnitude() < omamake::kProjectFit)
+            continue;
+        const gp_Ax2 axes(c, up, gp_Dir(from));
+        if (!l.wraps) {
+            double turned = gp_Vec(axes.XDirection()).AngleWithRef(to, gp_Vec(up));
+            if (turned < 0)
+                turned += 2 * M_PI;
+            // the stretch nearest what its own circle covered (an end near the start: none, or all the way round)
+            while (turned - l.last > M_PI)
+                turned -= 2 * M_PI;
+            while (l.last - turned > M_PI)
+                turned += 2 * M_PI;
+            if (!(turned > 0))
+                continue;
+            l.last = turned;
+        }
+        l.first = 0;
+        l.curve = new Geom_Circle(axes, home->Radius());
+    }
 }
 
 // A clamped cubic B-spline on uniform knots over [0, 1] (the sketch's Control Point Spline) through
@@ -696,51 +1009,84 @@ bool finish(std::vector<Run> runs, std::vector<FlatPiece> &out, std::string &why
         }
         case FlatPiece::Spline: {
             // The sketch's spline is smooth to its curvature (a cubic on even knots) and can't follow a
-            // curve that isn't: wherever the curve's bend jumps (a B-spline's knot repeated degree - 1 times
-            // or more; degree times is a sharp corner) one spline ends and the next starts. Each stretch then
-            // fits with a handful of poles, where one spline over the jumps would need thousands.
-            std::vector<double> at{r.t0};
+            // curve that isn't. A sharp corner (a B-spline's knot repeated degree times) always ends one spline
+            // and starts the next. Where only the bend jumps (degree - 1 times) the stretch is first tried as one
+            // spline: an approximated curve (a thread's edges, 2026-11-28) jumps a hair at nearly every knot
+            // while the true curve is smooth, and split there one spiral came as 46 splines, a point at each
+            // joint. Only a stretch one spline can't follow to kProjectFit is split at its bend jumps, each part
+            // then fitting with a handful of poles where one spline over real jumps would need thousands.
             Handle(Geom_Curve) basis = r.curve;
             if (const Handle(Geom_TrimmedCurve) trimmed = Handle(Geom_TrimmedCurve)::DownCast(basis); !trimmed.IsNull())
                 basis = trimmed->BasisCurve();
+            std::vector<double> corners{r.t0}, jumps;      // jumps: where only the bend jumps, in r's direction
             if (const Handle(Geom_BSplineCurve) b = Handle(Geom_BSplineCurve)::DownCast(basis); !b.IsNull()) {
                 const double lo = std::min(r.t0, r.t1), hi = std::max(r.t0, r.t1), gap = (hi - lo) * 1e-9;
-                std::vector<double> breaks;
+                std::vector<double> sharp;
                 for (int k = 1; k <= b->NbKnots(); ++k)
                     if (b->Multiplicity(k) >= b->Degree() - 1 && b->Knot(k) > lo + gap && b->Knot(k) < hi - gap)
-                        breaks.push_back(b->Knot(k));
-                if (r.t1 < r.t0)
-                    std::reverse(breaks.begin(), breaks.end());
-                at.insert(at.end(), breaks.begin(), breaks.end());
+                        (b->Multiplicity(k) >= b->Degree() ? sharp : jumps).push_back(b->Knot(k));
+                if (r.t1 < r.t0) {
+                    std::reverse(sharp.begin(), sharp.end());
+                    std::reverse(jumps.begin(), jumps.end());
+                }
+                corners.insert(corners.end(), sharp.begin(), sharp.end());
             }
-            at.push_back(r.t1);
-            for (std::size_t k = 0; k + 1 < at.size(); ++k) {
-                FlatPiece one;
+            corners.push_back(r.t1);
+            const bool tracing = getenv("OMAMAKE_PROJECT_TRACE");
+            // One spline from s0 to s1 (ends a and b), or false and how far it missed.
+            const auto fitOne = [&](double s0, double s1, const Point2 &a, const Point2 &b, FlatPiece &one, double &missed) {
+                one = FlatPiece();
                 one.kind = FlatPiece::Spline;
-                one.a = k == 0 ? r.from : two(r.curve->Value(at[k]));
-                one.b = k + 2 == at.size() ? r.to : two(r.curve->Value(at[k + 1]));
+                one.a = a;
+                one.b = b;
+                missed = 0;
+                const bool fitted = fit(r.curve, s0, s1, one.a, one.b, one.poles, missed);
+                if (tracing)
+                    fprintf(stderr, "heavy:   spline run t %.9g .. %.9g (%.4f, %.4f) .. (%.4f, %.4f) %s missed %.3g\n", s0, s1, one.a.x, one.a.y,
+                            one.b.x, one.b.y, fitted ? "fitted" : "NOT fitted", missed);
+                return fitted;
+            };
+            const auto between = [&](double t, double s0, double s1) { return std::min(s0, s1) < t && t < std::max(s0, s1); };
+            for (std::size_t k = 0; k + 1 < corners.size(); ++k) {
+                const Point2 a = k == 0 ? r.from : two(r.curve->Value(corners[k]));
+                const Point2 b = k + 2 == corners.size() ? r.to : two(r.curve->Value(corners[k + 1]));
+                FlatPiece whole;
                 double missed = 0;
-                const bool fitted = fit(r.curve, at[k], at[k + 1], one.a, one.b, one.poles, missed);
-                if (!fitted && missed < 0) {
-                    // A curve of no length between two corners a little apart (a loose model): the line between.
-                    if (apart(one.a, one.b) >= kSame) {
-                        one.kind = FlatPiece::Line;
-                        one.poles.clear();
-                        out.push_back(one);
-                    }
+                std::vector<double> at{corners[k]};
+                for (const double t : jumps)
+                    if (between(t, corners[k], corners[k + 1]))
+                        at.push_back(t);
+                at.push_back(corners[k + 1]);
+                if (at.size() > 2 && fitOne(corners[k], corners[k + 1], a, b, whole, missed)) {
+                    out.push_back(whole);
                     continue;
                 }
-                if (!fitted) {
-                    char said[300];
-                    const Handle(Geom_BSplineCurve) b = Handle(Geom_BSplineCurve)::DownCast(basis);
-                    snprintf(said, sizeof said, "a %s (%d poles, degree %d, %d knots) from (%.4f, %.4f) to (%.4f, %.4f) couldn't be drawn "
-                             "as a spline within %g mm (best %.2g mm)", basis->DynamicType()->Name(), b.IsNull() ? 0 : b->NbPoles(),
-                             b.IsNull() ? 0 : b->Degree(), b.IsNull() ? 0 : b->NbKnots(), one.a.x, one.a.y, one.b.x, one.b.y,
-                             omamake::kProjectFit, missed);
-                    why = said;
-                    return false;
+                for (std::size_t m = 0; m + 1 < at.size(); ++m) {
+                    FlatPiece one;
+                    const Point2 pa = m == 0 ? a : two(r.curve->Value(at[m]));
+                    const Point2 pb = m + 2 == at.size() ? b : two(r.curve->Value(at[m + 1]));
+                    const bool fitted = fitOne(at[m], at[m + 1], pa, pb, one, missed);
+                    if (!fitted && missed < 0) {
+                        // A curve of no length between two corners a little apart (a loose model): the line between.
+                        if (apart(one.a, one.b) >= kSame) {
+                            one.kind = FlatPiece::Line;
+                            one.poles.clear();
+                            out.push_back(one);
+                        }
+                        continue;
+                    }
+                    if (!fitted) {
+                        char said[300];
+                        const Handle(Geom_BSplineCurve) bs = Handle(Geom_BSplineCurve)::DownCast(basis);
+                        snprintf(said, sizeof said, "a %s (%d poles, degree %d, %d knots) from (%.4f, %.4f) to (%.4f, %.4f) couldn't be drawn "
+                                 "as a spline within %g mm (best %.2g mm)", basis->DynamicType()->Name(), bs.IsNull() ? 0 : bs->NbPoles(),
+                                 bs.IsNull() ? 0 : bs->Degree(), bs.IsNull() ? 0 : bs->NbKnots(), one.a.x, one.a.y, one.b.x, one.b.y,
+                                 omamake::kProjectFit, missed);
+                        why = said;
+                        return false;
+                    }
+                    out.push_back(one);
                 }
-                out.push_back(one);
             }
             continue;
         }
@@ -998,7 +1344,7 @@ bool edge(const TopoDS_Edge &edge, const omamake::Placement &plane, std::vector<
 }
 
 static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Placement &plane,
-                    std::vector<std::vector<FlatPiece>> &loops, std::string &why);
+                    std::vector<std::vector<FlatPiece>> &loops, std::string &why, const std::vector<omamake::FlatCurve> &known);
 
 // A loop laid out as a closed polygon (GB-095): its pieces' ends, arcs and circles every 1/32 turn, a
 // whole ellipse in 64 points, a spline by its poles. Empty when the loop doesn't close (within 0.001 mm).
@@ -1050,8 +1396,8 @@ static std::vector<projection::Flat> polygonOf(const std::vector<FlatPiece> &loo
 // loops of its own flat faces lying in the sketch's plane (GB-072 round 7 turn 34, the blind bore's
 // rim); those were interior lines by definition and are no longer added.
 bool shadow(const std::vector<TopoDS_Shape> &shapes, const omamake::Placement &plane,
-            std::vector<std::vector<FlatPiece>> &loops, std::string &why) {
-    if (!outline(shapes, plane, loops, why))
+            std::vector<std::vector<FlatPiece>> &loops, std::string &why, const std::vector<omamake::FlatCurve> &known) {
+    if (!outline(shapes, plane, loops, why, known))
         return false;
     const bool oneFace = std::any_of(shapes.begin(), shapes.end(), [](const TopoDS_Shape &s) { return s.ShapeType() == TopAbs_FACE; });
     if (oneFace)
@@ -1068,7 +1414,7 @@ bool shadow(const std::vector<TopoDS_Shape> &shapes, const omamake::Placement &p
 }
 
 static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Placement &plane,
-                    std::vector<std::vector<FlatPiece>> &loops, std::string &why) {
+                    std::vector<std::vector<FlatPiece>> &loops, std::string &why, const std::vector<omamake::FlatCurve> &known) {
     try {
         stage("start");
         const gp_Trsf t = toPlane(plane);
@@ -1092,6 +1438,11 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             const TopoDS_Edge &e = TopoDS::Edge(edges(i));
             Laid &l = laid[std::size_t(i - 1)];
             l = lay(e);
+        }
+        shareCircles(laid, known);
+        for (int i = 1; i <= edges.Extent(); ++i) {
+            const TopoDS_Edge &e = TopoDS::Edge(edges(i));
+            const Laid &l = laid[std::size_t(i - 1)];
             if (l.kind != Laid::Curve)
                 continue;
             TopoDS_Vertex v0, v1;
@@ -1103,7 +1454,8 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                 r = std::max(r, down(BRep_Tool::Pnt(v)).Distance(l.curve->Value(at)) * 1.001 + 1e-9);
             };
             stretch(v0, l.first);
-            stretch(v1, l.last);
+            if (!l.wraps)       // a whole circle for an edge going round it: its end is on the circle, not at the start
+                stretch(v1, l.last);
         }
         std::vector<TopoDS_Vertex> flatCorner(std::size_t(corners.Extent()));
         for (int i = 1; i <= corners.Extent(); ++i)
@@ -1156,6 +1508,9 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             if (l.kind == Laid::Segment) {
                 const TopoDS_Vertex a = mine(v0, l.p), b = mine(v1, l.q);
                 const gp_Pnt pa = BRep_Tool::Pnt(a), pb = BRep_Tool::Pnt(b);
+                if (getenv("OMAMAKE_PROJECT_TRACE"))
+                    fprintf(stderr, "heavy:   edge on: type %d extremes (%.5f, %.5f) (%.5f, %.5f) -> line (%.5f, %.5f) (%.5f, %.5f)\n", int(BRepAdaptor_Curve(e).GetType()),
+                            l.p.X(), l.p.Y(), l.q.X(), l.q.Y(), pa.X(), pa.Y(), pb.X(), pb.Y());
                 if (pa.Distance(pb) < kSame)
                     continue;
                 BRepBuilderAPI_MakeEdge make(a, b);
@@ -1193,7 +1548,14 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
         // its own boundary, each wire laid flat in the wire's order, the outer one going round
         // anticlockwise and the holes the other way. Exact whatever the model's looseness, and nothing
         // to work out. (Seen edge on it covers nothing: that is left to the general way below.)
-        if (!foldCount && shapes.size() == 1 && shapes[0].ShapeType() == TopAbs_FACE) {
+        // A flat face seen exactly edge on is not one: its round edges lie flat as the straight stretch each covers,
+        // not end to end round a loop, and joined as one they gave a wrong stretch (the ring's top seen from the
+        // front: -10 to 5.86 where it covers -10 to 10). It goes the general way, to the edge-on lines (2026-11-27).
+        const auto edgeOn = [&]() {
+            const BRepAdaptor_Surface sf(TopoDS::Face(TopExp_Explorer(all, TopAbs_FACE).Current()));
+            return sf.GetType() == GeomAbs_Plane && std::abs(sf.Plane().Axis().Direction().Z()) < 1e-12;
+        };
+        if (!foldCount && shapes.size() == 1 && shapes[0].ShapeType() == TopAbs_FACE && !edgeOn()) {
             const TopoDS_Face face = TopoDS::Face(TopExp_Explorer(all, TopAbs_FACE).Current());
             const TopoDS_Wire outer = BRepTools::OuterWire(face);
             std::vector<std::vector<FlatPiece>> own;
@@ -1250,6 +1612,20 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                     for (TopExp_Explorer x(part, TopAbs_EDGE); x.More(); x.Next())
                         outlineEdges.push_back(TopoDS::Edge(x.Current()));
             stage("outlines given 3D curves");
+            // OMAMAKE_PROJECT_TRACE: each outline HLR gave (its ends and middle, as laid flat).
+            const bool tracing = getenv("OMAMAKE_PROJECT_TRACE");
+            const auto traceOutlines = [&](const char *when) {
+                if (!tracing)
+                    return;
+                fprintf(stderr, "heavy: project outlines %s: %zu\n", when, outlineEdges.size());
+                for (const TopoDS_Edge &o : outlineEdges) {
+                    const BRepAdaptor_Curve c(o);
+                    const double f = c.FirstParameter(), l = c.LastParameter();
+                    const gp_Pnt a = c.Value(f), m = c.Value((f + l) / 2), z = c.Value(l);
+                    fprintf(stderr, "heavy:   type %d (%.6f, %.6f) .. (%.6f, %.6f) .. (%.6f, %.6f)\n", int(c.GetType()), a.X(), a.Y(), m.X(), m.Y(), z.X(), z.Y());
+                }
+            };
+            traceOutlines("found");
             // An outline that only runs along edges already laid flat (a round meeting a wall just at
             // level, or a wall that leans a hair either way) adds nothing: within the model's own
             // tolerance there it is that edge. Kept, it would lie a hair beside it and cut slivers.
@@ -1258,56 +1634,33 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             std::vector<TopoDS_Edge> flatEdges;
             for (const TopoDS_Shape &t : tools)
                 flatEdges.push_back(TopoDS::Edge(t));
-            Bnd_BoundSortBox sorted;
-            {
-                double widest = kOutlineReach;
-                for (const auto &[shape, loose] : looseOf)
-                    widest = std::max(widest, loose);
-                Handle(Bnd_HArray1OfBox) boxes = new Bnd_HArray1OfBox(1, std::max<int>(1, int(flatEdges.size())));
-                Bnd_Box all;
-                for (std::size_t k = 0; k < flatEdges.size(); ++k) {
-                    Bnd_Box b;
-                    BRepBndLib::Add(flatEdges[k], b, Standard_False);
-                    b.Enlarge(widest);
-                    boxes->SetValue(int(k) + 1, b);
-                    all.Add(b);
-                }
-                if (!flatEdges.empty())
-                    sorted.Initialize(all, boxes);
-            }
-            const auto nearby = [&](const gp_Pnt &p) -> std::vector<const TopoDS_Edge *> {
-                std::vector<const TopoDS_Edge *> got;
-                if (flatEdges.empty())
-                    return got;
-                Bnd_Box at;
-                at.Add(p);
-                for (TColStd_ListOfInteger::Iterator i(sorted.Compare(at)); i.More(); i.Next())
-                    got.push_back(&flatEdges[std::size_t(i.Value() - 1)]);
-                return got;
+            // Each flat edge's curve, located, in stretches (NearestOnCurves), and how loose the model is there.
+            const auto located = [](const TopoDS_Edge &e, double &f, double &l) {
+                TopLoc_Location loc;
+                Handle(Geom_Curve) c = BRep_Tool::Curve(e, loc, f, l);
+                if (!c.IsNull() && !loc.IsIdentity())
+                    c = Handle(Geom_Curve)::DownCast(c->Transformed(loc.Transformation()));
+                return c;
             };
+            NearestOnCurves flatNear;
+            std::vector<double> flatLoose;
+            double widest = kOutlineReach;
+            for (const auto &[shape, loose] : looseOf)
+                widest = std::max(widest, loose);
+            for (const TopoDS_Edge &e : flatEdges) {
+                double f = 0, l = 0;
+                const Handle(Geom_Curve) c = located(e, f, l);
+                flatNear.add(c, f, l);
+                const auto loose = looseOf.find(e.TShape().get());
+                flatLoose.push_back(loose == looseOf.end() ? 0.0 : loose->second);
+            }
+            flatNear.ready(widest);
             const auto distanceToEdges = [&](const gp_Pnt &p, double reachAt) {
                 double best = std::numeric_limits<double>::max();
-                for (const TopoDS_Edge *near : nearby(p)) {
-                    const TopoDS_Edge &e = *near;
-                    const auto loose = looseOf.find(e.TShape().get());
-                    const double reach = std::max(reachAt, loose == looseOf.end() ? 0.0 : loose->second);
-                    Bnd_Box b;
-                    BRepBndLib::Add(e, b, Standard_False);
-                    b.Enlarge(reach);
-                    if (b.IsOut(p))
-                        continue;
-                    double f, l;
-                    const Handle(Geom_Curve) c = BRep_Tool::Curve(e, f, l);
-                    if (c.IsNull())
-                        continue;
-                    const gp_Trsf place = e.Location().Transformation();
-                    GeomAPI_ProjectPointOnCurve on(p.Transformed(place.Inverted()), c, f, l);
-                    double d = std::min(c->Value(f).Transformed(place).Distance(p), c->Value(l).Transformed(place).Distance(p));
-                    if (on.NbPoints() > 0)
-                        d = std::min(d, on.LowerDistance());
-                    if (d <= reach)
-                        best = std::min(best, d);
-                }
+                flatNear.near(p, true, [&](std::size_t k, const NearestOnCurves::Foot &foot) {
+                    if (foot.d <= std::max(reachAt, flatLoose[k]))
+                        best = std::min(best, foot.d);
+                });
                 return best;
             };
             {
@@ -1324,11 +1677,210 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                 outlineEdges = real;
             }
             stage("outlines along edges dropped");
+            traceOutlines("kept");
+            // HLR works a curved face's outline out numerically and hands it back as a spline, a hair off the
+            // true one: on the torus's inner rim seen from above (r 16) 0.0015 mm inside it, more than the side
+            // test's step (kSideStep), so the rim read as having no shadow either side and was dropped (a chord
+            // closed the gap). Where the outline has an exact form it is used instead (2026-11-27): a cylinder's
+            // or cone's two side lines, a sphere's rim circle, a torus seen down its axis (its two rims) or from
+            // square to it (two side lines and two end circles). HLR's outline then only says which stretch of
+            // that curve is wanted: the exact curve is drawn over it and a little past each end (kSnapPast), and
+            // where it crosses the face's edges cuts it exactly; the bit past the end has no shadow on one side
+            // only and goes. Outlines with no exact form (a torus seen at a slant, a free-form face) stay HLR's.
+            std::vector<TopoDS_Edge> exactEdges;
+            {
+                constexpr double kSnapNear = 0.01;    // an HLR outline this close to an exact one all along is that one (mm)
+                constexpr double kSnapPast = 0.02;    // drawn this far past HLR's ends (mm)
+                struct Exact { bool circle = false; gp_Pnt2d p; gp_Dir2d d; double lo = -1e100, hi = 1e100; double r = 0;
+                               std::vector<std::pair<double, double>> spans; };
+                std::vector<Exact> exact;
+                const gp_Vec Z(0, 0, 1);
+                const auto flat2 = [](const gp_Pnt &q) { return gp_Pnt2d(q.X(), q.Y()); };
+                const auto line = [&](const gp_Pnt &q, const gp_Vec &d, double lo = -1e100, double hi = 1e100) {
+                    if (std::hypot(d.X(), d.Y()) < 1e-9)
+                        return;
+                    Exact x;
+                    x.p = flat2(q);
+                    x.d = gp_Dir2d(d.X(), d.Y());
+                    x.lo = lo;
+                    x.hi = hi;
+                    exact.push_back(x);
+                };
+                const auto circle = [&](const gp_Pnt &c, double r) {
+                    Exact x;
+                    x.circle = true;
+                    x.p = flat2(c);
+                    x.r = r;
+                    exact.push_back(x);
+                };
+                for (TopExp_Explorer f(folding, TopAbs_FACE); f.More(); f.Next()) {
+                    const BRepAdaptor_Surface sf(TopoDS::Face(f.Current()));
+                    switch (sf.GetType()) {
+                    case GeomAbs_Cylinder: {
+                        const gp_Cylinder k = sf.Cylinder();
+                        const gp_Vec d(k.Axis().Direction());
+                        gp_Vec w = d.Crossed(Z);
+                        if (w.Magnitude() < 1e-9)
+                            break;
+                        w.Normalize();
+                        for (const double side : {1.0, -1.0})
+                            line(k.Location().Translated(w * side * k.Radius()), d);
+                        break;
+                    }
+                    case GeomAbs_Cone: {
+                        // Its side lines through the tip, where the surface turns side on: the line out from the tip
+                        // g = cos a d + sin a p (p across the axis) with p.Z = tan a d.Z.
+                        const gp_Cone k = sf.Cone();
+                        const gp_Vec d(k.Axis().Direction());
+                        const double a = k.SemiAngle(), dz = d.Z();
+                        gp_Vec across = Z - d * dz;
+                        if (across.Magnitude() < 1e-9)
+                            break;
+                        const double t = std::tan(a) * dz / across.Magnitude();
+                        if (std::abs(t) > 1)
+                            break;
+                        across.Normalize();
+                        const gp_Vec other = d.Crossed(across);
+                        for (const double side : {1.0, -1.0}) {
+                            const gp_Vec p = across * t + other * (side * std::sqrt(std::max(0.0, 1 - t * t)));
+                            line(k.Apex(), d * std::cos(a) + p * std::sin(a));
+                        }
+                        break;
+                    }
+                    case GeomAbs_Sphere:
+                        circle(sf.Sphere().Location(), sf.Sphere().Radius());
+                        break;
+                    case GeomAbs_Torus: {
+                        const gp_Torus k = sf.Torus();
+                        const gp_Vec d(k.Axis().Direction());
+                        const gp_Pnt c = k.Location();
+                        const double R = k.MajorRadius(), r = k.MinorRadius();
+                        if (std::abs(d.Z()) > 1 - 1e-12) {
+                            circle(c, R + r);
+                            if (R - r > 1e-9)
+                                circle(c, R - r);
+                        } else if (std::abs(d.Z()) < 1e-12) {
+                            gp_Vec e = d.Crossed(Z);
+                            e.Normalize();
+                            for (const double side : {1.0, -1.0}) {
+                                circle(c.Translated(e * side * R), r);
+                                line(c.Translated(d * side * r), e, -R, R);
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                }
+                // Where along an exact outline a point is (a line: from p; a circle: its angle) and how far off it.
+                const auto onExact = [](const Exact &x, const gp_Pnt2d &q, double &at) {
+                    const gp_Vec2d v(x.p, q);
+                    if (x.circle) {
+                        at = std::atan2(v.Y(), v.X());
+                        return std::abs(v.Magnitude() - x.r);
+                    }
+                    at = v.Dot(gp_Vec2d(x.d));
+                    const double beyond = std::max({0.0, x.lo - at, at - x.hi});
+                    return std::hypot(v.Crossed(gp_Vec2d(x.d)), beyond);
+                };
+                std::vector<TopoDS_Edge> left;
+                for (const TopoDS_Edge &o : outlineEdges) {
+                    const BRepAdaptor_Curve c(o);
+                    const double f = c.FirstParameter(), l = c.LastParameter();
+                    constexpr int kLooks = 64;
+                    std::vector<gp_Pnt2d> pts;
+                    for (int k = 0; k <= kLooks; ++k)
+                        pts.push_back(flat2(c.Value(f + (l - f) * k / kLooks)));
+                    Exact *best = nullptr;
+                    double bestOff = kSnapNear;
+                    for (Exact &x : exact) {
+                        double worst = 0, at = 0;
+                        for (const gp_Pnt2d &q : pts)
+                            worst = std::max(worst, onExact(x, q, at));
+                        if (worst <= bestOff) {
+                            bestOff = worst;
+                            best = &x;
+                        }
+                    }
+                    if (!best) {
+                        left.push_back(o);
+                        continue;
+                    }
+                    // The stretch HLR's outline covers, along the exact one, and a little past each end.
+                    std::vector<double> ats;
+                    for (const gp_Pnt2d &q : pts) {
+                        double at = 0;
+                        onExact(*best, q, at);
+                        if (best->circle && !ats.empty())   // unwrapped, step by step
+                            at = ats.back() + std::remainder(at - ats.back(), 2 * M_PI);
+                        ats.push_back(at);
+                    }
+                    double lo = *std::min_element(ats.begin(), ats.end()), hi = *std::max_element(ats.begin(), ats.end());
+                    const double past = best->circle ? kSnapPast / best->r : kSnapPast;
+                    lo -= past;
+                    hi += past;
+                    if (best->circle && pts.front().Distance(pts.back()) <= kExactJoin && hi - lo > M_PI)
+                        lo = 0, hi = 2 * M_PI;      // HLR's outline went right round
+                    if (!best->circle) {
+                        lo = std::max(lo, best->lo);
+                        hi = std::min(hi, best->hi);
+                    }
+                    best->spans.push_back({lo, hi});
+                    if (tracing)
+                        fprintf(stderr, "heavy:   outline exact: %s, HLR's %.3g mm off it, %.6f .. %.6f\n", best->circle ? "circle" : "line", bestOff, lo, hi);
+                }
+                outlineEdges = std::move(left);
+                // Each exact outline's stretches joined where they overlap, one edge each.
+                for (Exact &x : exact) {
+                    if (x.spans.empty())
+                        continue;
+                    if (x.circle)
+                        for (auto &[lo, hi] : x.spans) {
+                            const double shift = 2 * M_PI * std::floor(lo / (2 * M_PI));
+                            lo -= shift;
+                            hi -= shift;
+                        }
+                    std::sort(x.spans.begin(), x.spans.end());
+                    std::vector<std::pair<double, double>> joined;
+                    for (const auto &sp : x.spans)
+                        if (!joined.empty() && sp.first <= joined.back().second)
+                            joined.back().second = std::max(joined.back().second, sp.second);
+                        else
+                            joined.push_back(sp);
+                    if (x.circle && joined.size() > 1 && joined.back().second >= joined.front().first + 2 * M_PI) {
+                        joined.front().second = std::max(joined.front().second + 2 * M_PI, joined.back().second);
+                        joined.front().first = joined.back().first;      // the last runs on round into the first
+                        joined.pop_back();
+                        if (joined.front().second - joined.front().first > 2 * M_PI)
+                            joined.front().first -= 2 * M_PI;
+                    }
+                    for (const auto &[lo, hi] : joined) {
+                        if (x.circle) {
+                            const gp_Circ k(gp_Ax2(gp_Pnt(x.p.X(), x.p.Y(), 0), gp::DZ(), gp::DX()), x.r);
+                            exactEdges.push_back(hi - lo >= 2 * M_PI ? BRepBuilderAPI_MakeEdge(k).Edge() : BRepBuilderAPI_MakeEdge(k, lo, hi).Edge());
+                        } else {
+                            const gp_Lin k(gp_Pnt(x.p.X(), x.p.Y(), 0), gp_Dir(x.d.X(), x.d.Y(), 0));
+                            exactEdges.push_back(BRepBuilderAPI_MakeEdge(k, lo, hi).Edge());
+                        }
+                    }
+                }
+            }
+            stage("outlines made exact");
             // An outline ends where its face does, worked out on the face's surface; the edge there can be off
             // that by a hair (a few 1e-7), or on a loose model by as much as the model says it is loose
             // (its edge's tolerance). Its end is bridged to the nearest point of the flat edges within
             // that, so the shadow's rim has no gap there.
+            // The outlines too, in stretches, to look at quickly (NearestOnCurves).
+            NearestOnCurves outlineNear;
             for (const TopoDS_Edge &o : outlineEdges) {
+                double f = 0, l = 0;
+                const Handle(Geom_Curve) c = located(o, f, l);
+                outlineNear.add(c, f, l);
+            }
+            outlineNear.ready(widest);
+            for (std::size_t n = 0; n < outlineEdges.size(); ++n) {
+                const TopoDS_Edge &o = outlineEdges[n];
                 TopoDS_Vertex ends[2];
                 TopExp::Vertices(o, ends[0], ends[1]);
                 for (const TopoDS_Vertex &v : ends) {
@@ -1336,37 +1888,21 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                         continue;
                     const gp_Pnt p = BRep_Tool::Pnt(v);
                     double best = std::numeric_limits<double>::max();
-                    gp_Pnt to;
                     bool found = false;
-                    const auto look = [&](const TopoDS_Edge &e) {
-                        if (e.IsSame(o))
-                            return;
-                        const auto loose = looseOf.find(e.TShape().get());
-                        const double reach = std::max(kOutlineReach, loose == looseOf.end() ? 0.0 : loose->second);
-                        Bnd_Box b;
-                        BRepBndLib::Add(e, b, Standard_False);
-                        b.Enlarge(std::min(best, reach));
-                        if (b.IsOut(p))
-                            return;
-                        double f, l;
-                        const Handle(Geom_Curve) c = BRep_Tool::Curve(e, f, l);
-                        if (c.IsNull())
-                            return;
-                        gp_Pnt local = p.Transformed(e.Location().Transformation().Inverted());
-                        GeomAPI_ProjectPointOnCurve on(local, c, f, l);
-                        const auto consider = [&](const gp_Pnt &q) {
-                            const gp_Pnt g = q.Transformed(e.Location().Transformation());
-                            if (g.Distance(p) < best && g.Distance(p) <= reach) { best = g.Distance(p); to = g; found = true; }
-                        };
-                        if (on.NbPoints() > 0)
-                            consider(on.NearestPoint());
-                        consider(c->Value(f));
-                        consider(c->Value(l));
+                    const auto consider = [&](const NearestOnCurves::Foot &foot, double loose) {
+                        if (foot.d < best && foot.d <= std::max(kOutlineReach, loose))
+                            best = foot.d, found = true;
                     };
-                    for (const TopoDS_Edge *e : nearby(p))
-                        look(*e);
-                    for (const TopoDS_Edge &e : outlineEdges)
-                        look(e);
+                    flatNear.near(p, true, [&](std::size_t k, const NearestOnCurves::Foot &foot) {
+                        if (!flatEdges[k].IsSame(o))
+                            consider(foot, flatLoose[k]);
+                    });
+                    outlineNear.near(p, true, [&](std::size_t k, const NearestOnCurves::Foot &foot) {
+                        if (k != n) {
+                            const auto loose = looseOf.find(outlineEdges[k].TShape().get());
+                            consider(foot, loose == looseOf.end() ? 0.0 : loose->second);
+                        }
+                    });
                     // Joined the way corners are: the end's tolerance takes the gap in.
                     if (found && best > BRep_Tool::Tolerance(v))
                         build.UpdateVertex(v, best * 1.001 + 1e-9);
@@ -1374,6 +1910,13 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             }
             for (const TopoDS_Edge &o : outlineEdges)
                 add(o);
+            {
+                const double was = looseNow;
+                looseNow = Precision::Confusion();
+                for (const TopoDS_Edge &o : exactEdges)
+                    add(o);
+                looseNow = was;
+            }
 
         }
         stage("curved faces' outlines");
@@ -1424,11 +1967,43 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             std::vector<std::array<projection::Flat, 3>> drawn;
             stray = std::clamp(std::hypot(std::hypot(x1 - x0, y1 - y0), z1 - z0) / 50000, 0.01, 0.5);
             bool meshed = false;
+            // A closed body (each edge between two faces, or a seam twice in one) casts the same shadow from just
+            // its triangles that face one way: a line through its shadow goes in through one and out through one
+            // facing the other way. From above a thread's 30 turns lie over each other and joining them all was most
+            // of the time (2026-12-07: 2.2 s of 3.1 s, top of a spool screw); this joins half. Facing is the
+            // triangle's turn laid flat, its face's way round; which half doesn't matter, so a mirrored view is fine.
+            bool closed = true;
+            {
+                std::unordered_map<const TopoDS_TShape *, int> uses;
+                for (TopExp_Explorer f(all, TopAbs_FACE); f.More(); f.Next())
+                    for (TopExp_Explorer e(f.Current(), TopAbs_EDGE); e.More(); e.Next())
+                        if (!BRep_Tool::Degenerated(TopoDS::Edge(e.Current())))
+                            ++uses[e.Current().TShape().get()];
+                for (const auto &[edge, n] : uses)
+                    if (n != 2) { closed = false; break; }
+            }
             for (TopExp_Explorer f(all, TopAbs_FACE); f.More(); f.Next()) {
                 TopLoc_Location loc;
                 Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(TopoDS::Face(f.Current()), loc);
                 if (tri.IsNull() && !meshed) {
-                    BRepMesh_IncrementalMesh(all, stray, false, 0.5, true);
+                    // Delabella, on every core, inside each face as close as on its edges (2026-12-07: OpenCascade's
+                    // own mesher took 5.6 s and 712 MB on a 52 mm threaded spool screw, strayed 0.054 mm; this 2.3 s,
+                    // 94 MB, 0.043 mm). Each face's triangles say how far they really stray, and the reach below
+                    // takes that, so the shadow is as safe as before. A face Delabella leaves bare (it does, quietly,
+                    // as meshShape says) gets OpenCascade's own: a bare face would leave a hole in the shadow.
+                    IMeshTools_Parameters mesher;
+                    mesher.Deflection = stray;
+                    mesher.Angle = 0.5;
+                    mesher.DeflectionInterior = stray;
+                    mesher.MinSize = stray;
+                    mesher.InParallel = true;
+                    mesher.MeshAlgo = IMeshTools_MeshAlgoType_Delabella;
+                    BRepMesh_IncrementalMesh(all, mesher);
+                    for (TopExp_Explorer g(all, TopAbs_FACE); g.More(); g.Next()) {
+                        TopLoc_Location at;
+                        if (BRep_Tool::Triangulation(TopoDS::Face(g.Current()), at).IsNull())
+                            BRepMesh_IncrementalMesh(g.Current(), stray, false, 0.5, false);
+                    }
                     meshed = true;
                     tri = BRep_Tool::Triangulation(TopoDS::Face(f.Current()), loc);
                 }
@@ -1436,10 +2011,13 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                     continue;
                 stray = std::max(stray, tri->Deflection());
                 const gp_Trsf place = loc.Transformation();
+                const bool reversed = f.Current().Orientation() == TopAbs_REVERSED;
                 for (int k = 1; k <= tri->NbTriangles(); ++k) {
                     int a, b, c;
                     tri->Triangle(k).Get(a, b, c);
                     const gp_Pnt pa = tri->Node(a).Transformed(place), pb = tri->Node(b).Transformed(place), pc = tri->Node(c).Transformed(place);
+                    if (closed && ((pb.X() - pa.X()) * (pc.Y() - pa.Y()) - (pb.Y() - pa.Y()) * (pc.X() - pa.X()) < 0) != reversed)
+                        continue;
                     drawn.push_back({projection::Flat{pa.X(), pa.Y()}, projection::Flat{pb.X(), pb.Y()}, projection::Flat{pc.X(), pc.Y()}});
                 }
             }
@@ -1633,21 +2211,29 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             }
         }
         stage("  crossings");
-        // An end of one edge on (or, on a loose model, within its looseness of) another: cut there too.
+        // An end of one edge on (or, on a loose model, within its looseness of) another: cut there too. Each
+        // edge's nearest point found on just its stretches near the end (NearestOnCurves: a thread's flanks laid
+        // flat were looked at whole, for every end).
+        NearestOnCurves flatsNear;
+        double loosest = Precision::Confusion();
+        for (const Flat &x : flats) {
+            flatsNear.add(x.curve, x.f, x.l);
+            loosest = std::max(loosest, x.loose);
+        }
+        flatsNear.ready(loosest);
         for (std::size_t i = 0; i < flats.size(); ++i)
             for (const double t : {flats[i].f, flats[i].l}) {
                 const gp_Pnt p = flats[i].curve->Value(t);
-                for (std::size_t j = 0; j < flats.size(); ++j) {
+                flatsNear.near(p, false, [&](std::size_t j, const NearestOnCurves::Foot &foot) {
                     Flat &B = flats[j];
                     if (j == i || B.box.IsOut(p))
-                        continue;
-                    GeomAPI_ProjectPointOnCurve on(p, B.curve, B.f, B.l);
-                    if (on.NbPoints() > 0 && on.LowerDistance() <= std::max(flats[i].loose, B.loose)) {
-                        B.cuts.push_back(on.LowerDistanceParameter());
+                        return;
+                    if (foot.d <= std::max(flats[i].loose, B.loose)) {
+                        B.cuts.push_back(foot.t);
                         along.insert({i, j});
                         along.insert({j, i});
                     }
-                }
+                });
             }
         stage("  ends on edges");
         // Edges lying on each other (a row of circles seen edge on, all on one line) must be cut at the same
@@ -1665,9 +2251,10 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                         Flat &B = flats[j];
                         if (B.box.IsOut(p))
                             continue;
-                        GeomAPI_ProjectPointOnCurve on(p, B.curve, B.f, B.l);
-                        if (on.NbPoints() > 0 && on.LowerDistance() <= std::max(flats[i].loose, B.loose))
-                            B.cuts.push_back(on.LowerDistanceParameter());
+                        const double reach = std::max(flats[i].loose, B.loose);
+                        const NearestOnCurves::Foot foot = flatsNear.nearestOn(j, p, reach, false);
+                        if (foot.d <= reach)
+                            B.cuts.push_back(foot.t);
                     }
                 }
         }
@@ -2031,6 +2618,12 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
                 return onLeft ? 1 : 2;
             }();
         });
+        if (getenv("OMAMAKE_PROJECT_TRACE"))
+            for (const Job &job : jobs) {
+                const gp_Pnt a = job.x->curve->Value(job.ta), m = job.x->curve->Value(job.tm), z = job.x->curve->Value(job.tb);
+                fprintf(stderr, "heavy:   piece type %d (%.5f, %.5f) .. (%.5f, %.5f) .. (%.5f, %.5f) way %d\n", int(GeomAdaptor_Curve(job.x->curve).GetType()),
+                        a.X(), a.Y(), m.X(), m.Y(), z.X(), z.Y(), job.way);
+            }
         for (const Job &job : jobs) {
             if (!job.way)
                 continue;
@@ -2202,15 +2795,26 @@ static bool outline(const std::vector<TopoDS_Shape> &shapes, const omamake::Plac
             fprintf(stderr, "project: %zu flat edges, %ld crossings, %d pieces, %zu outline\n", flats.size(), crossings, pieceCount, bits.size());
         stage("pieces on the outline");
 
-        // Nothing covered on one side only: a face seen edge on. Its edges, laid flat, each on its own.
+        // Nothing covered on one side only: a face seen edge on. Its edges, laid flat, each on its own; the straight
+        // ones on one line joined where they overlap or touch (the stretch of line the face covers, 2026-11-27: they
+        // came as loose pieces over each other, the same as Lite's Project now draws it: joinedLines).
         if (bits.empty()) {
+            std::vector<FlatPiece> straight;
             for (const Flat &x : flats) {
                 std::vector<FlatPiece> one;
                 if (!finish({runOf(TopoDS::Edge(x.edge.Oriented(TopAbs_FORWARD)))}, one, why))
                     return false;
-                if (!one.empty())
-                    loops.push_back(one);
+                std::vector<FlatPiece> curved;
+                for (const FlatPiece &f : one)
+                    (f.kind == FlatPiece::Line ? straight : curved).push_back(f);
+                if (!curved.empty())
+                    loops.push_back(curved);
             }
+            double x0, y0, z0, x1, y1, z1;
+            box.Get(x0, y0, z0, x1, y1, z1);
+            const double size = std::hypot(std::hypot(x1 - x0, y1 - y0), z1 - z0);
+            for (const FlatPiece &f : joinedLines(straight, std::max(1e-6, size * 1e-9)))
+                loops.push_back({f});
             if (loops.empty()) {
                 why = "that throws no outline on this sketch";
                 return false;

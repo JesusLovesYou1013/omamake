@@ -9,6 +9,10 @@
 //
 // Units: millimetres everywhere inside the engine. Inches are a display matter.
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -32,6 +36,10 @@ struct Profile {
     // Optional, per loop and per point: the centre of the circle the step from that point to the next
     // lies on, NaN when it's straight. Lets an engine build true arcs instead of many short flats.
     std::vector<std::vector<Point2>> centres;
+    // Optional, alongside centres: that circle's radius (NaN when straight). Without it an engine had only the
+    // step's ends to go by, and an end where the outline crossed the arc lies on a drawn step, a hair inside the
+    // circle (2026-12-01: a projected thread's root arc came out r 10.7178 for 10.7217, its corner 0.002 mm off).
+    std::vector<std::vector<double>> radii;
     // Optional: the sketch's other curves exactly (splines, ellipses, conics), and per loop and per
     // step which of them it lies on (-1: none) and where along it its two ends are. Lets an engine
     // build each curve as one smooth edge instead of the many short flats it was drawn with.
@@ -80,6 +88,11 @@ struct FlatPiece {
 };
 // How close a projected curve that is no line, circle or whole ellipse is drawn to the true one, in mm.
 constexpr double kProjectFit = 1e-5;
+// Slivers (withoutSlivers): narrower than the sketch's join distance (profiles::find's `touching`); faces under
+// 0.000001 mm2 (what a cut already folds away, GB-094); pieces under 0.000000001 mm3 (a 0.001 mm cube).
+constexpr double kSliverWidth = 1e-4;     // mm
+constexpr double kSliverArea = 1e-6;      // mm2
+constexpr double kSliverVolume = 1e-9;    // mm3
 
 // A flat sheet in space: a profile's (u, v) points sit at origin + u*x + v*y; the normal is x cross y.
 struct Placement {
@@ -102,6 +115,9 @@ struct Mesh {
     std::vector<std::uint32_t> triangleFace;   // which face each triangle belongs to
     std::vector<std::vector<float>> edges;     // each edge as a polyline: x,y,z,x,y,z,...
     std::vector<float> points;                 // x,y,z per corner point (where edges meet)
+    // TrueCurve debug tint (OMAMAKE_DEBUG_CURVES, Lite only; empty otherwise): per triangle 1 flat, 2 a true curve,
+    // 3 unknown, 0 not marked.
+    std::vector<std::uint8_t> curveTint;
 };
 
 // What Fit Curved Surfaces did.
@@ -109,11 +125,84 @@ struct Mesh {
 // styled one (its facets are the look), or a smooth part exported at a low resolution (a coarse mesh).
 enum class MeshStyle { Detailed, LowPoly, LowRes };
 
+// A thread Fit Curved Surfaces found and built (owner, 2026-12-05): measured as fitted; the Document tags it with the
+// closest standard (Threads.js closestTo) and the Thread tool changes it. Both engines' Fit report the same ones.
+struct FitThread {
+    double at[3] = {0, 0, 0}, along[3] = {0, 0, 1};   // the axis: where the thread starts, the way it runs (unit)
+    double length = 0;                                // mm along the axis
+    double lead = 0;                                  // mm per turn
+    bool left = false;
+    double major = 0, minor = 0;                      // mm, on the diameter
+    bool internal = false;                            // in a hole
+    int starts = 1;
+    double taper = 0;                                 // on the diameter per mm along
+    // Built again by the Thread tool (owner, 2026-12-06): what it was built with, so clicking it opens the Thread
+    // tool on it with these. `at` is then the tip (a shaft) or the mouth (a hole), `along` running in from it.
+    bool rebuilt = false;
+    double wall = 0;                                  // the plain wall's radius: a shaft's crest, a hole's drilled size
+    double teeth = 0;                                 // a hole: out to its thread's root (the plain fill reaches this)
+    double from = 0, to = 0;                          // the thread along the wall, mm from `at` (to 0: to the end)
+    bool chamfer = false;                             // a shaft: its tip chamfered, `chamferSize` along
+    double chamferSize = 0;
+    int headJoin = 0;                                 // a shaft's foot: 1 a bevel `joinSize` out, 2 a run-out groove
+    double joinSize = 0, runoutDepth = 0, runoutWidth = 0;
+    double sinkRadius = 0, sinkSlope = 0;             // a hole: a countersink at its mouth, its radius there, rise per mm
+    bool blind = false;                               // a hole closed by a floor at its far end
+    // A hole (2026-12-08): a plain bore from the mouth (under any countersink) down to `from`, wider than the hole (a
+    // thread relief, as the Thread tool's clearance bore; 0: none); its far end on a shoulder (the hole goes on
+    // narrower past it).
+    double clearRadius = 0;
+    bool shoulder = false;
+    // The groove as Fit measured it (2026-12-08, owner: Fit cuts its threads the way a Timeline edit does, one route in
+    // both engines): x from the axis, y along `along`, a groove's middle at y 0, running through `anchor`; the grooves
+    // cut right up to that closed end (0: at `at`, 1: the far one) as the mesh's were.
+    std::vector<Point2> profile;
+    double anchor[3] = {0, 0, 0};
+    bool reachEnd[2] = {false, false};
+    // Where its tooth stops part way round, as the mesh's did (owner, 2026-12-09, capflexium: the first tooth ended
+    // square at one place round the hole; cut off by a flat ledge instead it thinned out over a third of a turn more):
+    // up to two, each a point on the axis level with the tooth's middle there and the way out to it. The Thread tool's
+    // cut ends the tooth there (ThreadCut::stops), shafts and holes alike.
+    int toothStops = 0;
+    double stopFade[2] = {0, 0};   // each stop's taper before it, radians round (ThreadCut::stopFade)
+    double stopAxis[2][3] = {{0, 0, 0}, {0, 0, 0}}, stopOut[2][3] = {{1, 0, 0}, {1, 0, 0}};
+};
+
+// Fit's last check, the same in both engines (owner, 2026-12-08: "fit curves being dropped quietly"): the fitted
+// solid holds what the mesh held, to within 3 % (a test shaft came out 28-41 % short, its head thrown away, and Fit
+// said nothing). False, with why said in words, when it doesn't; the caller logs it and changes nothing.
+inline bool fitVolumeHolds(double meshVolume, double madeVolume, std::string &why) {
+    const double off = meshVolume > 0 ? (madeVolume - meshVolume) / meshVolume : 1;
+    if (std::abs(off) <= 0.03)
+        return true;
+    char text[256];
+    std::snprintf(text, sizeof text, "The fitted solid came out %.1f %% %s than the mesh (%.2f mm3 against %.2f); nothing was changed.",
+                  std::abs(off) * 100, off < 0 ? "smaller" : "bigger", madeVolume, meshVolume);
+    why = text;
+    return false;
+}
+
+// A closed mesh's volume: its triangles' signed volumes from the origin, added up (points x, y, z in a row).
+inline double meshVolume(const double *points, const std::uint64_t *corners, std::size_t triangles) {
+    double v = 0;
+    for (std::size_t t = 0; t < triangles; ++t) {
+        const double *a = points + 3 * corners[3 * t], *b = points + 3 * corners[3 * t + 1], *c = points + 3 * corners[3 * t + 2];
+        v += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+    return std::abs(v) / 6;
+}
+
 struct FitResult {
+    std::vector<FitThread> threads;
     int cylinders = 0, cones = 0, spheres = 0;
     int bowls = 0;              // smooth caps of second degree (a paraboloid dome), one face each
     int trianglesLeft = 0;      // of the source triangles, those still flat facets
     double worstMm = 0;         // the furthest a source point ended up from its surface
+    // Asked (2026-12-08): the threads found left plain (their walls as Fit made them, each FitThread saying how to cut
+    // it), for OmaMake to cut with the Thread tool as a Timeline edit does; the volume check is then OmaMake's, against
+    // `meshVolume` (the mesh's own, given back).
+    bool threadsLater = false;
+    double meshVolume = 0;
 };
 
 // Model Chamfer and Model Fillet (one pipeline, GB-051): one edge to chamfer or round, as its selection set gives it.
@@ -165,6 +254,10 @@ struct ThreadCut {
     double headTo = 0;
     double clearRadius = 0;
     double headEnd() const { return headTo > 0 ? std::min(headTo, from) : from; }
+    // CNC (owner, 2026-12-10, as Fusion's cosmetic thread): nothing modelled. No grooves; a hole is drilled to
+    // `radiusTo` (the tap drill) from its mouth down to the thread's end, `to` (0: all the way), and keeps its own size
+    // past it; a shaft is turned to `radiusTo` (its major). Heads, Bore Clearance and a shaft's ends as for a modelled one.
+    bool modeled = true;
     // The thread starts on the floor of a bore wider than it (only air above): the head reaching `from`, or the
     // clearance bore under it.
     bool boredToStart() const { return boreRadius > 0 && from > 1e-7 && (headEnd() >= from - 1e-7 || clearRadius > 0); }
@@ -181,11 +274,236 @@ struct ThreadCut {
     double chamferSize = 0;
     int headJoin = 0;
     double joinSize = 0, runoutDepth = 0, runoutWidth = 0;
+    // Fit's threads cut again (owner, 2026-12-06): a groove's middle (the profile's y 0) runs through `anchor`, so the
+    // thread sits exactly where the mesh's was. Off: the helix starts where the Thread tool always starts it.
+    bool anchored = false;
+    double anchor[3] = {0, 0, 0};
+    // Fit's threads (2026-12-07, a Thingiverse spool screw): the grooves run right up to this closed end (start, end),
+    // as the mesh's did, where the Thread tool stops them a quarter pitch short.
+    bool reachEnd[2] = {false, false};
+    // A tooth that stops part way round (Fit's threads, 2026-12-07, hammer test: a spool screw's; the Thread tool's
+    // lowered Start in a hole, owner 2026-12-10): it stops at its start ([0], low along the axis) or end ([1]), the
+    // groove's floor all round past it; `stopTurn` radians round from the site's seam, where the tooth's middle is
+    // `stopAt` along the axis from its point (on the turn nearest it). Holes and shafts; single start only.
+    bool stops[2] = {false, false};
+    double stopAt[2] = {0, 0}, stopTurn[2] = {0, 0};
+    // The stop placed by height alone (the Thread tool's Start, owner 2026-12-10): the tooth's middle exactly `stopAt`
+    // along, at whatever angle the helix is there (`stopTurn` unused). Off: Fit's, at `stopTurn` (the mesh's angle).
+    bool stopAtHeight[2] = {false, false};
+    // Its tooth tapering out to that stop (owner, 2026-12-09: the WHOLE tooth shrinking, flanks and crest closing in
+    // together to a point on the groove's floor at its middle, as nearly every made thread ends): over `stopFade`
+    // radians before the stop. 0: it stops square. Both engines shrink the same outline (threadTooth).
+    double stopFade[2] = {0, 0};
+    // Extending's tooth ends (the Thread tool's Extending holes, owner 2026-12-10: "the 2 side faces and its crest taper
+    // down to a point" wherever the tooth ends, never cut off by a plane into a long thin sliver): both stops set from
+    // the site by threadTaperEnds, each tapering over `stopFade`. Single start, holes only.
+    bool taperEnds = false;
+    // Fit's threads: the site as Fit read it (its plain wall in halves the Thread tool's picks wouldn't take).
+    bool siteGiven = false;
+    ThreadSite site;
 };
+// A thread's tooth, the same in both engines (ThreadCut::stops, stopFade): from one groove's floor's far end up its
+// flank, along the crest (the bore's or turned size, `radius`) and down the next groove's flank to that one's floor,
+// in the profile's own terms (x out from the axis, y along it); `floor` the grooves' floor (a hole's farthest out, a
+// shaft's nearest in), `middle` the tooth's middle along (halfway between the grooves' mouths, a pitch on), `air` a
+// side half the depth past the crest (in the bore, outside the shaft). A tapering tooth is this outline scaled down
+// evenly onto (floor, middle). Empty `points`: the outline doesn't cross `radius` twice.
+struct ThreadTooth {
+    std::vector<Point2> points;
+    double floor = 0, middle = 0, air = 0;
+};
+inline ThreadTooth threadTooth(const ThreadCut &c, bool internal, double radius) {
+    ThreadTooth t;
+    const std::size_t n = c.profile.size();
+    double yCross[2] = {0, 0};
+    std::size_t iCross[2] = {0, 0};
+    int crossings = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Point2 &a = c.profile[i], &b = c.profile[(i + 1) % n];
+        if ((a.x - radius) * (b.x - radius) < 0) {
+            if (crossings == 2)
+                return t;
+            yCross[crossings] = a.y + (radius - a.x) / (b.x - a.x) * (b.y - a.y), iCross[crossings++] = i;
+        }
+    }
+    if (crossings != 2)
+        return t;
+    if (yCross[0] > yCross[1])
+        std::swap(yCross[0], yCross[1]), std::swap(iCross[0], iCross[1]);
+    // the groove's points past `radius`, from its low mouth round to its high one
+    const auto inGroove = [&](double x) { return internal ? x > radius : x < radius; };
+    std::vector<Point2> groove;
+    std::size_t i = (iCross[0] + 1) % n;
+    const bool forward = inGroove(c.profile[i].x);
+    if (!forward)
+        i = iCross[0];
+    for (std::size_t k = 0; k < n && inGroove(c.profile[i].x); ++k) {
+        groove.push_back(c.profile[i]);
+        i = forward ? (i + 1) % n : (i + n - 1) % n;
+    }
+    if (groove.empty())
+        return t;
+    double xMin = 1e18, xMax = -1e18;
+    for (const auto &p : c.profile)
+        xMin = xMin < p.x ? xMin : p.x, xMax = xMax > p.x ? xMax : p.x;
+    t.floor = internal ? -1e18 : 1e18;
+    for (const auto &p : groove)
+        t.floor = internal ? (p.x > t.floor ? p.x : t.floor) : (p.x < t.floor ? p.x : t.floor);
+    std::size_t f0 = groove.size(), f1 = 0;
+    for (std::size_t k = 0; k < groove.size(); ++k)
+        if (std::abs(groove[k].x - t.floor) < 1e-9)
+            f0 = f0 < k ? f0 : k, f1 = k;
+    for (std::size_t k = f1; k < groove.size(); ++k)
+        t.points.push_back(groove[k]);
+    t.points.push_back({radius, yCross[1]});
+    t.points.push_back({radius, yCross[0] + c.pitch});
+    for (std::size_t k = 0; k <= f0; ++k)
+        t.points.push_back({groove[k].x, groove[k].y + c.pitch});
+    t.middle = (yCross[0] + yCross[1]) / 2 + c.pitch / 2;
+    const double depth = xMax - xMin;
+    t.air = internal ? (radius - 0.5 * depth > 0.05 ? radius - 0.5 * depth : 0.05) : (radius > xMax ? radius : xMax) + 0.5 * depth;
+    return t;
+}
+// Extending's tooth ends (ThreadCut::taperEnds), the same in both engines: the tooth stops at both ends of the thread
+// (Start, or the mouth; End, or the hole's far end), tapering in over stopFade[k] to a point on the groove floor, and
+// the floor runs on all round past each stop (the hole's wall at the root). Each stop is set in from its end by what
+// keeps the whole tooth inside it: the shrinking tooth's edge, half its base wide at full size, climbs at most
+// half-base minus the helix's rise over the taper; 0.01 mm more, so no corner of it touches the end's plane. Nothing
+// is sliced off by that plane, so no thin sliver of tooth is left running round to nothing.
+inline void threadTaperEnds(ThreadCut &c, const ThreadSite &s) {
+    if (!c.taperEnds || !s.internal || c.starts != 1)
+        return;
+    const ThreadTooth t = threadTooth(c, true, c.radiusTo > 0 ? c.radiusTo : s.radius);
+    if (t.points.size() < 3)
+        return;
+    double half = 0;
+    for (const Point2 &p : t.points)
+        half = std::max(half, std::abs(p.y - t.middle));
+    const double lead = c.pitch;
+    const double len = s.length, from = c.from > 0 ? c.from : 0, to = c.to > 0 && c.to < len ? c.to : len;
+    for (int k = 0; k < 2; ++k) {
+        const double rise = lead * c.stopFade[k] / (2 * M_PI);
+        const double in = std::max(0.0, half - rise) + 0.01;
+        c.stops[k] = true, c.stopAtHeight[k] = true, c.reachEnd[k] = true;
+        c.stopAt[k] = k == 0 ? from + in : to - in;
+    }
+}
+// A thread's groove outline's widest point from the axis (a hole's grooves' floor), the same rule in both engines.
+inline double threadProfileTop(const ThreadCut &c) {
+    double top = 0;
+    for (const Point2 &p : c.profile)
+        top = std::max(top, p.x);
+    return top;
+}
+// Where a hole's grooves are cut from, along it, both engines (2026-12-09). `trimFrom` starts the grooves a turn early, for
+// their phase; they're cut only from here. Down a countersink: where its cone just clears the grooves (air above, the
+// cone running on into the flanks). Down a clearance bore or a counterbore: the thread's own Start, square on the bore's
+// floor (run a turn up into a clearance bore a hair narrower than the grooves, Lite shaved a spiral sliver of 0.81 mm3
+// into its wall, and Heavy's whole-body way did as well; its pieces' way stopped here).
+inline double threadCutFrom(const ThreadCut &c, bool internal, double trimFrom) {
+    // A tooth stopping at its start with the grooves' floor on to that end (Fit's; the Thread tool's Taper): cut from
+    // the end itself, the stop inside the cut (2026-12-10: cut from Start, the trim split the tapering tooth off).
+    if (!internal || (c.stops[0] && c.reachEnd[0]))
+        return trimFrom;
+    const double hd = c.headEnd();
+    if (c.boreTopRadius > c.boreRadius && hd > 1e-7 && hd >= c.from - 1e-7)
+        return std::max(trimFrom, hd - (threadProfileTop(c) + 0.05 - c.boreRadius) * hd / (c.boreTopRadius - c.boreRadius));
+    if (c.boreRadius > 0 && c.from > 1e-7)
+        return std::max(trimFrom, c.from);
+    return trimFrom;
+}
+// Fit's thread built by the Lite engine itself (owner, 2026-12-07: Lite's Fit was the Heavy engine's thread cuts, 3-16 s
+// each on the N200 stand-in; Lite's Thread tool cuts one in about 0.1 s). The Heavy engine fits the plain wall and works
+// out each thread as it would build it; this is that recipe, and its own build reads the same one. A piece: the base
+// solids joined, the Thread tool's `cut` on it (its site given), then `steps` in order; then joined to the part (a
+// shaft) or cut out of it (a hole's air).
+struct FitSolid {
+    bool cone = false;               // false: a cylinder of radius r0
+    double at[3] = {0, 0, 0}, dir[3] = {0, 0, 1};   // its base's middle and the way it rises (unit)
+    double r0 = 0, r1 = 0, height = 0;              // a cone: r0 at the base, r1 at the top
+    // A band swept along a helix (lead > 0; hammer test 2026-12-07, where a mesh's thread stops short of its trim: a
+    // tooth or groove ending at an angle): radii r0 to r1, `half` each side along the axis of the helix through `at`
+    // (on the axis) out along `out`, running `turns` turns from there (< 0: back along dir), left or right hand.
+    // Its ends are flat, square to the way it runs (each holds the axis).
+    double lead = 0, turns = 0, half = 0;
+    double out[3] = {1, 0, 0};
+    bool left = false;
+    // A band whose radii change evenly along it (a tooth tapering out, ThreadCut::stopFade): r0 and r1 at its far end
+    // (`turns` along); below 0, as at its start.
+    double r0To = -1, r1To = -1;
+};
+struct FitStep {
+    bool add = false;                // joined to the piece; false: cut out of it
+    FitSolid solid;
+    bool less = false;               // the solid less `minus` (a ring)
+    FitSolid minus;
+    bool liteOnly = false;           // the Heavy engine made it in the Thread tool's sweep (ThreadCut::stops)
+};
+struct FitThreadBuild {
+    bool join = false;               // a shaft: joined to the part; false: a hole's air, cut out of it
+    std::vector<FitSolid> base;
+    ThreadCut cut;                   // cut.siteGiven, cut.site: the piece's round face as the Heavy engine read it
+    std::vector<FitStep> steps;
+};
+
 struct ChamferReport {
     std::vector<int> ranThrough;    // too big for the faces beside them: carried on through what lies there
     std::vector<int> skipped;       // left sharp
     std::string note;
+};
+
+// A body's exact faces and edges (owner, 2026-11-27: one answer both engines give in the same form, so what reads it
+// (Project, STEP export, Heavy <-> Lite) is written once in OmaMake): each face's surface and each edge's curve,
+// numbered as in the body's mesh. The Heavy engine reads them off its exact solid, the Lite engine off its curve marks
+// (TrueCurve). Other: neither a known surface nor curve, or nothing says which (never guessed).
+struct ExactSurface {
+    // Extrusion, Revolution, Helical and Spline (2026-12-03) only from recognizeSurface (engine/exactcurve.h): the
+    // engines' own exactShape gives Plane to Torus or Other.
+    enum Kind : int { Plane, Cylinder, Cone, Sphere, Torus, Other, Extrusion, Revolution, Helical, Spline };
+    Kind kind = Other;
+    double c[3] = {0, 0, 0};    // plane: a point on it; cylinder, torus: a point on the axis; sphere: centre; cone: tip
+    double d[3] = {0, 0, 1};    // plane: its normal out of the body; cylinder, torus: the axis; cone: the axis, tip to wide
+    double r = 0;               // cylinder, sphere: radius; torus: the tube's
+    double R = 0;               // torus: axis to the tube's middle
+    double half = 0;            // cone: half angle (radians)
+    // Extrusion: d its direction; Revolution, Helical: c the axis's point nearest the origin, d the axis (each turned so
+    // its first non-zero part is positive, so both engines give the same).
+    double lead = 0;            // helical: how far it climbs along d in one turn
+    int hand = 0;               // helical: +1 right-handed, -1 left-handed
+    // The curve every point of it lies on once the motion is taken out: Extrusion, (x, y) in the plane square to d
+    // through the origin; Revolution, (distance from the axis, height along d from c); Helical, the same at the angle
+    // where it climbs from c, heights wrapped into 0..lead. Its points, about 400 at most.
+    std::vector<std::array<double, 2>> prof;
+    std::vector<std::array<double, 6>> pts;    // spline: points on it with their normals (x, y, z, nx, ny, nz), 2000 at most
+};
+struct ExactCurve {
+    // Circle: a whole circle or an arc of one. Ellipse, Helix and Spline (2026-12-03) only from recognizeCurve
+    // (engine/exactcurve.h): the engines' own exactShape gives Line, Circle or Other.
+    enum Kind : int { Line, Circle, Other, Ellipse, Helix, Spline };
+    Kind kind = Other;
+    double c[3] = {0, 0, 0};    // line: a point on it; circle, ellipse: centre; helix: a point on its axis
+    double d[3] = {0, 0, 1};    // line: its direction; circle, ellipse, helix: its axis (either way)
+    double r = 0;               // circle, helix: radius; ellipse: half its short axis
+    double R = 0;               // ellipse: half its long axis
+    double m[3] = {1, 0, 0};    // ellipse: its long axis's direction (either way); helix: from its axis to its end a
+    double lead = 0;            // helix: how far it climbs along its axis in one turn
+    int hand = 0;               // helix: +1 right-handed, -1 left-handed
+    double a[3] = {0, 0, 0}, b[3] = {0, 0, 0};   // its two ends (the same for a closed one)
+    bool closed = false;
+    std::vector<std::array<double, 3>> pts;      // spline: points on it from a to b, about evenly spaced
+    // How it joins the rest (2026-12-03, the shared exact model, owner's list item 2): the two faces either side
+    // (numbers in ExactShape::faces, smaller first; -1 none) and the corners it runs from and to (numbers in
+    // ExactShape::corners, at a and at b; -1 for a closed one).
+    int faces[2] = {-1, -1};
+    int corners[2] = {-1, -1};
+};
+struct ExactShape {
+    std::vector<ExactSurface> faces;
+    std::vector<ExactCurve> edges;
+    // Every corner, where edges end (2026-12-03): Heavy's vertices, Lite's true corners; each found once by the
+    // engine's own record of which edges share it, never by being close (Lite: two triangle points whose true corner
+    // is the same spot, to 1e-9 of the body's size, are one corner).
+    std::vector<std::array<double, 3>> corners;
 };
 
 class GeometryEngine {
@@ -250,6 +568,12 @@ public:
     virtual bool inspect(BodyId body, std::string &report) const { (void)body; report.clear(); return true; }
     // What the engine did since the last call, a step a line: for a failure's log.
     virtual std::string takeTrace() { return {}; }
+    // Slivers taken out of a body going into the model (owner, 2026-12-01: "no slivers, ever"; nothing made may keep
+    // one, so none is ever saved). A sliver: a separate piece of the body thinner than kSliverWidth on average (twice its
+    // volume over its surface area) or under kSliverVolume; a face narrower than kSliverWidth on average (twice its area
+    // over its outline's length) or under kSliverArea. Pieces go; faces are folded into the faces beside them. The body
+    // keeps its id. True if it changed; `said`: what was done, or why a sliver couldn't be taken out (empty: none found).
+    virtual bool withoutSlivers(BodyId body, std::string &said) { (void)body; said.clear(); return false; }
     // The separate solids a body is made of, each as a body of its own, biggest first (volume), when there's
     // more than one; empty when it's a single solid. The geometry is the body's own, unchanged.
     virtual std::vector<BodyId> pieces(BodyId body) { (void)body; return {}; }
@@ -284,9 +608,11 @@ public:
     // running round with the area on its left. Built from the exact edges and the curved faces' exact
     // outlines, never the drawing mesh. A face seen edge on covers no area: its edges come back as
     // loose pieces. False and why when it can't (the Lite engine has no exact edges).
+    // `known`: circles already on the sketch (round FlatCurves: c, r); an arc of the shadow that runs along one
+    // of them to kProjectFit is drawn on it exactly, so faces projected one after another share their circles.
     virtual bool shadow(const std::vector<BodyId> &bodies, int face, const Placement &plane,
-                        std::vector<std::vector<FlatPiece>> &loops, std::string &why) const {
-        (void)bodies; (void)face; (void)plane; (void)loops;
+                        std::vector<std::vector<FlatPiece>> &loops, std::string &why, const std::vector<FlatCurve> &known) const {
+        (void)bodies; (void)face; (void)plane; (void)loops; (void)known;
         why = "this engine has no exact edges";
         return false;
     }
@@ -328,6 +654,22 @@ public:
     // along its end direction): the point there and the unit direction it runs, and its whole length.
     virtual bool edgeAt(BodyId body, int edge, double along, double point[3], double tangent[3], double &length) const {
         (void)body; (void)edge; (void)along; (void)point; (void)tangent; (void)length; return false;
+    }
+    // The body's exact faces and edges (ExactShape), numbered as in its mesh. False when the body isn't there.
+    virtual bool exactShape(BodyId body, ExactShape &out) const { (void)body; (void)out; return false; }
+    // Points on edge `edge` of exactShape's list, on its true curve, from its end a to its end b, close enough together
+    // to tell what curve it is (recognizeCurve, engine/exactcurve.h; 2026-12-03). Empty when they can't be worked out.
+    virtual std::vector<std::array<double, 3>> exactEdgePoints(BodyId body, std::size_t edge) const { (void)body; (void)edge; return {}; }
+    // Points on face `face` of exactShape's list, on its true surface, each with its normal there (x, y, z, nx, ny, nz),
+    // spread over the face (recognizeSurface; 2026-12-03). Empty when they can't be worked out. `coarse` (2026-12-04,
+    // a thread's faces found on a click): a few hundred, not thousands.
+    virtual std::vector<std::array<double, 6>> exactFacePoints(BodyId body, std::size_t face, bool coarse = false) const {
+        (void)body; (void)face; (void)coarse; return {};
+    }
+    // Each point's distance from a face's true surface, within the face (tests: Lite's points on Heavy's face; empty when
+    // an engine can't say).
+    virtual std::vector<double> distancesToFace(BodyId body, std::size_t face, const std::vector<std::array<double, 3>> &pts) const {
+        (void)body; (void)face; (void)pts; return {};
     }
     virtual std::vector<int> tangentChain(BodyId body, const std::vector<int> &edges) const { (void)body; return edges; }
     virtual std::vector<int> featureEdges(BodyId now, BodyId before, BodyId after) const { (void)now; (void)before; (void)after; return {}; }
@@ -428,6 +770,12 @@ public:
 };
 
 std::unique_ptr<GeometryEngine> makeLiteEngine();
+// How Lite groups triangles into faces, for the whole program (owner, 2026-11-27: the open design's own): 1 the
+// 20 degree rule (designs saved before face splitting keep it, so their face and edge references stay right), 2 where
+// the curve marks change (one face per exact surface, as the Heavy engine's: new designs). The Heavy engine has its
+// own exact faces and ignores it. Set by the design window's Document only.
+void setFaceRule(int rule);
+int faceRule();
 std::unique_ptr<GeometryEngine> makeHeavyEngine();
 // A Lite body's bytes whose triangles are all an imported file's (Import Mesh in Lite; owner, 2026-11-26: "work with
 // Lite's triangles, the Lite's triangles are solely a performance boost"), as points and corners (3 a triangle,

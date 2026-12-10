@@ -42,15 +42,26 @@ std::vector<FlatPiece> flatPieces(std::vector<Point2> pts, bool closed, double e
 // side) are read off their own corners (flatPieces at `tol`). `free` (if given): how many runs lay along no edge.
 // `outlines` (2026-11-27): curves no edge draws but a round face's outline follows (a sphere's rim seen from any side,
 // a cylinder's side lines, a torus's), each exact, with how far the face's flats lie inside it (`room`); a run along
-// one within that is that curve.
+// one within that is that curve. `exact` (2026-11-27, TrueCurve): per edge, its pieces worked out from its exact curve
+// (flatOfCurve); an edge with some is read so, not off its corners.
 struct Outline {
     bool round = false;    // a whole circle (c, r), else the line a to b
     Point2 a, b, c;
     double r = 0;
     double room = 0;
 };
+// A curve that is no line or circle, known exactly as points along it (a thread's helix edge, a screw surface's outline
+// seen from the side; 2026-12-02): a run along it within `room` is that curve, drawn as a spline through its own
+// points between where the run starts and ends. `edge`: a body's edge (its ends are corners).
+struct Path {
+    std::vector<Point2> pts;
+    double room = 0;
+    bool edge = false;
+};
 std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Point2>> &loops, const std::vector<std::vector<Point2>> &edges,
                                               const std::vector<bool> &closed, double eps, double tol, double most, int *free = nullptr,
-                                              const std::vector<Outline> &outlines = {});
+                                              const std::vector<Outline> &outlines = {},
+                                              const std::vector<std::vector<FlatPiece>> *exact = nullptr,
+                                              const std::vector<Path> *paths = nullptr);
 
 } // namespace omamake::lite

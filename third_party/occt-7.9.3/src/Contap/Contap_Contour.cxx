@@ -31,11 +31,13 @@
 #include <ElCLib.hxx>
 #include <ElSLib.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Torus.hxx>
 #include <gp_Vec.hxx>
 #include <IntSurf.hxx>
 #include <IntSurf_InteriorPoint.hxx>
 #include <IntSurf_SequenceOfPathPoint.hxx>
 #include <math_FunctionSetRoot.hxx>
+#include <Precision.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <StdFail_NotDone.hxx>
 #include <TColStd_Array1OfInteger.hxx>
@@ -161,6 +163,20 @@ void Contap_Contour::Perform(const Handle(Adaptor3d_Surface)&   Surf,
     }
     break;
 
+    case GeomAbs_Torus: {
+      // Seen along its axis or normal to it, the contours of a torus are circles.
+      if (mySFunc.FunctionType() == Contap_ContourStd
+          && Contap_ContAna::HasCircles(Adaptor3d_HSurfaceTool::Torus(Surf), mySFunc.Direction()))
+      {
+        PerformAna(Domain);
+      }
+      else
+      {
+        Perform(Domain);
+      }
+    }
+    break;
+
     default: {
       Perform(Domain); // Surf,Domain,Direction,0.,gp_Pnt(0.,0.,0.),1);
     }
@@ -276,6 +292,28 @@ static void Recadre(const Handle(Adaptor3d_Surface)& myHS1, Standard_Real& u1, S
       v1 -= lmf;
     }
   }
+}
+
+//-- A contour circle of a torus may run along a restriction of the face (the edge
+//-- between a fillet and the face it is tangent to): the restriction is then a contour
+//-- itself (a Contap_Restriction line) and the part of the circle on it is not kept
+//-- twice, as the walking algorithm gives it once.
+static Standard_Boolean IsOnContourRestriction(const Handle(Adaptor3d_Surface)& Surf,
+                                               const Contap_TheSequenceOfLine&  slin,
+                                               const TopAbs_State               State)
+{
+  if (State != TopAbs_ON || Adaptor3d_HSurfaceTool::GetType(Surf) != GeomAbs_Torus)
+  {
+    return Standard_False;
+  }
+  for (Standard_Integer i = 1; i <= slin.Length(); i++)
+  {
+    if (slin.Value(i).TypeContour() == Contap_Restriction)
+    {
+      return Standard_True;
+    }
+  }
+  return Standard_False;
 }
 
 static void LineConstructor(Contap_TheSequenceOfLine&          slin,
@@ -417,6 +455,10 @@ static void LineConstructor(Contap_TheSequenceOfLine&          slin,
         {
           ElSLib::Parameters(Adaptor3d_HSurfaceTool::Sphere(Surf), Pmid, u2, v2);
         }
+        else if (Adaptor3d_HSurfaceTool::GetType(Surf) == GeomAbs_Torus)
+        {
+          ElSLib::Parameters(Adaptor3d_HSurfaceTool::Torus(Surf), Pmid, u2, v2);
+        }
         else
         {
           //-- std::cout<<" Pb ds Contap_ContourGen_2.gxx (typep)"<<std::endl;
@@ -424,7 +466,7 @@ static void LineConstructor(Contap_TheSequenceOfLine&          slin,
 
         Recadre(Surf, u2, v2);
         TopAbs_State in2 = Domain->Classify(gp_Pnt2d(u2, v2), Tol);
-        if (in2 == TopAbs_OUT)
+        if (in2 == TopAbs_OUT || IsOnContourRestriction(Surf, slin, in2))
         {
         }
         else
@@ -466,6 +508,10 @@ static void LineConstructor(Contap_TheSequenceOfLine&          slin,
         {
           ElSLib::Parameters(Adaptor3d_HSurfaceTool::Sphere(Surf), Pmid, u2, v2);
         }
+        else if (Adaptor3d_HSurfaceTool::GetType(Surf) == GeomAbs_Torus)
+        {
+          ElSLib::Parameters(Adaptor3d_HSurfaceTool::Torus(Surf), Pmid, u2, v2);
+        }
         else
         {
           //-- std::cout<<" Pb ds Contap_ContourGen_2.gxx (typep)"<<std::endl;
@@ -473,7 +519,7 @@ static void LineConstructor(Contap_TheSequenceOfLine&          slin,
 
         Recadre(Surf, u2, v2);
         TopAbs_State in2 = Domain->Classify(gp_Pnt2d(u2, v2), Tol);
-        if (in2 == TopAbs_OUT)
+        if (in2 == TopAbs_OUT || IsOnContourRestriction(Surf, slin, in2))
         {
         }
         else
@@ -2139,10 +2185,167 @@ IntSurf_TypeTrans ComputeTransitionOngpCircle(Contap_SurfFunction& SFunc, const 
       ElSLib::Parameters(Adaptor3d_HSurfaceTool::Sphere(Surf), P, u, v);
       break;
     }
+    case GeomAbs_Torus: {
+      ElSLib::Parameters(Adaptor3d_HSurfaceTool::Torus(Surf), P, u, v);
+      break;
+    }
     default:
       break;
   }
   return (ComputeTransitionOnLine(SFunc, u, v, T));
+}
+
+//----------------------------------------------------------------------------------
+//-- Torus seen normal to its axis: its four contour circles (top, bottom and the two
+//-- meridians normal to the direction of view) meet at four points, where the
+//-- visibility of each of them changes. They are added to the circles as internal
+//-- points, as the walking algorithm gives them, so that the circles are split there.
+//----------------------------------------------------------------------------------
+
+static void AddTorusCrossings(const gp_Torus&           T,
+                              const gp_Dir&             D,
+                              Contap_TheSequenceOfLine& slin,
+                              const Standard_Integer    first)
+{
+  const gp_Dir& Axis = T.Axis().Direction();
+  if (!D.IsNormal(Axis, Precision::Angular()))
+  {
+    return;
+  }
+  const gp_Dir  Side = Axis.Crossed(D);
+  const gp_XYZ  Loc(T.Location().XYZ());
+  for (Standard_Integer l = first; l <= slin.Length(); l++)
+  {
+    Contap_Line& Line = slin.ChangeValue(l);
+    if (Line.TypeContour() != Contap_Circle)
+    {
+      continue;
+    }
+    const gp_Circ Circ(Line.Circle());
+    for (Standard_Integer s = -1; s <= 1; s += 2)
+    {
+      for (Standard_Integer t = -1; t <= 1; t += 2)
+      {
+        const gp_Pnt P(Loc + s * T.MajorRadius() * Side.XYZ() + t * T.MinorRadius() * Axis.XYZ());
+        if (ElCLib::Value(ElCLib::Parameter(Circ, P), Circ).Distance(P) > Precision::Confusion())
+        {
+          continue;
+        }
+        Standard_Real u, v;
+        ElSLib::Parameters(T, P, u, v);
+        Contap_Point Crossing(P, u, v);
+        Crossing.SetParameter(ElCLib::Parameter(Circ, P));
+        Crossing.SetInternal();
+        Line.Add(Crossing);
+      }
+    }
+  }
+}
+
+//----------------------------------------------------------------------------------
+//-- A contour circle of a torus that crosses no restriction (a torus seen along its
+//-- axis) has no vertex, and no edge would be made from it: it gets a first and a
+//-- last point, as a closed walking line does.
+//----------------------------------------------------------------------------------
+
+static void CloseTorusCircles(const gp_Torus& T, Contap_TheSequenceOfLine& slin)
+{
+  for (Standard_Integer l = 1; l <= slin.Length(); l++)
+  {
+    Contap_Line& Line = slin.ChangeValue(l);
+    if (Line.TypeContour() != Contap_Circle || Line.NbVertex() != 0)
+    {
+      continue;
+    }
+    const gp_Circ Circ(Line.Circle());
+    const gp_Pnt  P(ElCLib::Value(0., Circ));
+    Standard_Real u, v;
+    ElSLib::Parameters(T, P, u, v);
+    Contap_Point First(P, u, v);
+    First.SetParameter(0.);
+    Line.Add(First);
+    Contap_Point Last(P, u, v);
+    Last.SetParameter(M_PI + M_PI);
+    Line.Add(Last);
+  }
+}
+
+//----------------------------------------------------------------------------------
+//-- The points of the contour circles of a torus that lie on a restriction which is a
+//-- contour itself (the meeting points of the circles, on the edge between a fillet
+//-- and the face it is tangent to) are added to that restriction, as is done for the
+//-- ends of the walking lines, so that the restriction is split there too.
+//----------------------------------------------------------------------------------
+
+static void PutTorusPointsOnRestrictions(Contap_TheSequenceOfLine&        slin,
+                                         const Handle(Adaptor3d_Surface)& Surf)
+{
+  const Standard_Real Preci = Min(Adaptor3d_HSurfaceTool::UResolution(Surf, Precision::Confusion()),
+                                  Adaptor3d_HSurfaceTool::VResolution(Surf, Precision::Confusion()));
+  const Standard_Integer Nblines = slin.Length();
+  for (Standard_Integer j = 1; j <= Nblines; j++)
+  {
+    const Contap_Line& theli = slin(j);
+    if (theli.TypeContour() != Contap_Circle)
+    {
+      continue;
+    }
+    const gp_Circ Circ(theli.Circle());
+    for (Standard_Integer ivt = 1; ivt <= theli.NbVertex(); ivt++)
+    {
+      Contap_Point& ptvt = theli.Vertex(ivt);
+      if (ptvt.IsOnArc() || ptvt.IsMultiple())
+      {
+        continue;
+      }
+      Standard_Real Up, Vp;
+      ptvt.Parameters(Up, Vp);
+      const gp_Pnt2d toproj(Up, Vp);
+      for (Standard_Integer k = 1; k <= Nblines; k++)
+      {
+        if (slin(k).TypeContour() != Contap_Restriction)
+        {
+          continue;
+        }
+        const Handle(Adaptor2d_Curve2d)& thearc = slin(k).Arc();
+        Standard_Real                    paramproj;
+        gp_Pnt2d                         Ptproj;
+        if (!Contap_HContTool::Project(thearc, toproj, paramproj, Ptproj)
+            || Ptproj.Distance(toproj) > Preci)
+        {
+          continue;
+        }
+        gp_Vec2d d2d;
+        gp_Pnt   ptonsurf;
+        gp_Vec   d1u, d1v, normale, tgline;
+        Contap_HCurve2dTool::D1(thearc, paramproj, Ptproj, d2d);
+        Contap_SurfProps::DerivAndNorm(Surf, Ptproj.X(), Ptproj.Y(), ptonsurf, d1u, d1v, normale);
+        gp_Vec tgtrst = d2d.X() * d1u;
+        tgtrst.Add(d2d.Y() * d1v);
+        gp_Pnt bid;
+        ElCLib::D1(ptvt.ParameterOnLine(), Circ, bid, tgline);
+        IntSurf_Transition TLine, TArc;
+        IntSurf::MakeTransition(tgline, tgtrst, normale, TLine, TArc);
+        ptvt.SetArc(thearc, paramproj, TLine, TArc);
+        ptvt.SetMultiple();
+        // The same point may be given by two circles (a meridian and the circle on the
+        // restriction): added once.
+        Standard_Boolean known = Standard_False;
+        for (Standard_Integer v = 1; v <= slin(k).NbVertex() && !known; v++)
+        {
+          known = Abs(slin(k).Vertex(v).ParameterOnLine() - paramproj) <= Preci;
+        }
+        if (!known)
+        {
+          Contap_Point ptrst(ptonsurf, Ptproj.X(), Ptproj.Y());
+          ptrst.SetParameter(paramproj);
+          ptrst.SetMultiple();
+          slin(k).Add(ptrst);
+        }
+        break;
+      }
+    }
+  }
 }
 
 void Contap_Contour::PerformAna(const Handle(Adaptor3d_TopolTool)& Domain)
@@ -2256,6 +2459,14 @@ void Contap_Contour::PerformAna(const Handle(Adaptor3d_TopolTool)& Domain)
     }
     break;
 
+    case GeomAbs_Torus: {
+      if (TypeFunc == Contap_ContourStd)
+      {
+        contana.Perform(Adaptor3d_HSurfaceTool::Torus(Surf), mySFunc.Direction());
+      }
+    }
+    break;
+
     case GeomAbs_Cone: {
       switch (TypeFunc)
       {
@@ -2300,11 +2511,20 @@ void Contap_Contour::PerformAna(const Handle(Adaptor3d_TopolTool)& Domain)
     GeomAbs_CurveType typL = contana.TypeContour();
     if (typL == GeomAbs_Circle)
     {
-      theline.SetValue(contana.Circle());
-      IntSurf_TypeTrans TransCircle;
-      TransCircle = ComputeTransitionOngpCircle(mySFunc, contana.Circle());
-      theline.SetTransitionOnS(TransCircle);
-      slin.Append(theline);
+      const Standard_Integer first = slin.Length() + 1;
+      for (i = 1; i <= nbCont; i++)
+      {
+        theline.SetValue(contana.Circle(i));
+        IntSurf_TypeTrans TransCircle;
+        TransCircle = ComputeTransitionOngpCircle(mySFunc, contana.Circle(i));
+        theline.SetTransitionOnS(TransCircle);
+        slin.Append(theline);
+        theline.Clear();
+      }
+      if (typS == GeomAbs_Torus)
+      {
+        AddTorusCrossings(Adaptor3d_HSurfaceTool::Torus(Surf), mySFunc.Direction(), slin, first);
+      }
     }
     else if (typL == GeomAbs_Line)
     {
@@ -2352,6 +2572,15 @@ void Contap_Contour::PerformAna(const Handle(Adaptor3d_TopolTool)& Domain)
     if (solrst.NbSegments() != 0)
     {
       ProcessSegments(solrst, slin, TolArc, mySFunc, Domain);
+    }
+
+    if (typS == GeomAbs_Torus)
+    {
+      if (solrst.NbSegments() != 0)
+      {
+        PutTorusPointsOnRestrictions(slin, Surf);
+      }
+      CloseTorusCircles(Adaptor3d_HSurfaceTool::Torus(Surf), slin);
     }
 
     //-- lbr

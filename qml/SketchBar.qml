@@ -31,6 +31,10 @@ Item {
     // Another pick waiting for a click (New Component's parent, owner 2026-11-19): its words in the bar, Cancel sends this.
     property string pickText: ""
     signal pickCancelled()
+    // A pick that gathers several things (Fit Curved Surfaces' bodies, owner 2026-12-07): its go-ahead's word, a
+    // button beside Cancel (Enter does the same), and the bar wider while it's there.
+    property string pickDone: ""
+    signal pickConfirmed()
     signal findGaps()
 
     // Which of the two it shows, kept while fading out so it never flips on the way.
@@ -58,7 +62,7 @@ Item {
     // were said as it stopped (what it just made).
     onToolOnChanged: if (!toolOn && sketch.message && Date.now() - sketch.messageAt > 100) sketch.message = ""
 
-    width: 400
+    width: pickDone && !asSketch ? 560 : 400
     height: 40 + 8 + 30 + 8 + 30
 
     Rectangle {
@@ -243,7 +247,7 @@ Item {
         Text {
             anchors.left: parent.left
             anchors.leftMargin: 18
-            anchors.right: button.left
+            anchors.right: doneButton.visible ? doneButton.left : button.left
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
             visible: !bar.asSketch
@@ -251,6 +255,33 @@ Item {
             text: bar.pickText || "Click a plane or a flat face"
             color: bar.theme.textSecondary
             font.pixelSize: 13
+        }
+
+        Rectangle {
+            id: doneButton
+            objectName: "pickDone"
+            visible: bar.pickDone !== "" && !bar.asSketch
+            anchors.right: button.left
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            width: 110
+            height: 30
+            radius: height / 2
+            color: doneArea.containsMouse ? bar.theme.controlHover : bar.theme.controlBg
+            Behavior on color { ColorAnimation { duration: 120 } }
+            Text {
+                anchors.centerIn: parent
+                text: bar.pickDone + "   Enter"
+                color: bar.theme.textPrimary
+                font.pixelSize: 13
+            }
+            MouseArea {
+                id: doneArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: bar.pickConfirmed()
+            }
         }
 
         Rectangle {

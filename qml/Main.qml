@@ -12,6 +12,7 @@ import "ShapeTools.js" as Shapes
 import "Families.js" as Families
 import "SketchKeys.js" as SketchKeys
 import "DefaultKeys.js" as DefaultKeys
+import "Threads.js" as Threads
 
 // OmaMake's window: nothing but the 3D space, edge to edge. Every command lives
 // behind the command search (S, or Ctrl+Space anywhere; GB-087). Anything added later floats over the viewport and hides away.
@@ -230,6 +231,7 @@ Window {
                         materials: BodyMaterial {
                             roleOf: 0
                             tint: theme.model
+                            curveTint: doc.debugCurves ? 1 : 0        // TrueCurve test switch (OMAMAKE_DEBUG_CURVES)
                             metal: navigation.simpleLook ? 0.08 : 0.85   // Simple Look has no sky to reflect
                             rough: root.modelRough
                             region: extrudeTool.region
@@ -269,6 +271,17 @@ Window {
                             region: extrudeTool.region
                             regionMask: TextureInput { texture: cutMaskTexture }
                         }
+                    }
+                    // CNC threads' graphic (owner, 2026-12-10, as Fusion's cosmetic thread): see-through light and shade
+                    // bands at the thread's pitch on the drilled or turned face (Document::fillThreadMarks).
+                    Model {
+                        objectName: "threadMarks"
+                        geometry: MeshGeometry { id: threadMarks }
+                        castsShadows: false
+                        receivesShadows: false
+                        pickable: false
+                        depthBias: -40
+                        materials: ThreadSkinMaterial {}
                     }
                     Model {
                         geometry: MeshGeometry { id: edges; lines: true }
@@ -338,6 +351,19 @@ Window {
                             baseColor: theme.modelEdge
                         }
                     }
+                }
+
+                // The Thread tool's CNC graphic while it's open (ThreadTool.skinNow): over the preview once it's up,
+                // over the model as it is until then.
+                Model {
+                    objectName: "threadPreviewSkin"
+                    visible: threadTool.open && threadTool.cnc && root.bodyVisible && !rewind.showing && !rewind.framesShowing
+                    geometry: MeshGeometry { id: threadPreviewSkin }
+                    castsShadows: false
+                    receivesShadows: false
+                    pickable: false
+                    depthBias: -40
+                    materials: ThreadSkinMaterial {}
                 }
 
                 // A big preview in pieces (Document::setPreviewPieces): two sets, one shown (beside the preview's own Node,
@@ -1136,7 +1162,7 @@ Window {
             cutChoices: extrudeTool.open ? extrudeTool.cutChoices : null
             sketchPick: dxfTool.open ? dxfTool.toggle : null
             pickedSketches: dxfTool.pickedMap
-            bodyPick: stepTool.open ? stepTool.pick : null       // Export STEP: a body or component row is what's exported
+            bodyPick: stepTool.open ? stepTool.pick : root.fitPicking ? root.fitRowPicked : null       // Export STEP: a body or component row is what's exported; Fit: rows add their bodies
             componentPick: root.componentPicking ? root.componentPicked : null      // New Component: its parent
             dragAllowed: !root.toolInUse && !sketch.active && !doc.editing && !doc.working
             onMoveRequested: (key, into) => {
@@ -1177,7 +1203,7 @@ Window {
                 }
             }
             onSelectRequested: key => {
-                if (sketch.active || sketchTools.tool || stepTool.open)    // Export STEP: one click picks (bodyPick)
+                if (sketch.active || sketchTools.tool || stepTool.open || root.fitPicking)    // Export STEP, Fit: one click picks (bodyPick)
                     return
                 const id = parseInt(key.slice(1))
                 selection.selectBodies(key[0] === "b" ? [id] : doc.bodiesUnder(id))
@@ -1349,13 +1375,22 @@ Window {
                     importPanel.elapsed = 0
                 }
             }
-            function onFitFinished(why, seconds, cylinders, cones, spheres, bowls, trianglesLeft, worstMm) {
-                if (why)
+            function onFitFinished(why, seconds, cylinders, cones, spheres, bowls, trianglesLeft, worstMm, threads, fitted) {
+                if (why && !fitted)
                     return sketch.say(why)
+                // Several bodies (owner, 2026-12-07): how many, and those it couldn't fit with why.
+                const many = fitted > 1 ? fitted + " bodies: " : ""
+                const missed = why ? " · Couldn't fit " + why : ""
+                // The threads it found (owner, 2026-12-05): named with the closest standard; the Thread tool changes them.
+                const named = (threads || []).map(t => {
+                    const c = Threads.closestTo(t)
+                    return !c ? "a custom thread" : c.custom ? "a custom thread (closest " + c.name + ")" : "a " + c.name + " thread"
+                })
+                const said = named.length ? " · " + named.join(", ") + " (Thread changes it)" : ""
                 const made = [[cylinders, "cylinder"], [cones, "cone"], [spheres, "sphere"], [bowls, "smooth cap"]].filter(k => k[0]).map(k => k[0] + " " + k[1] + (k[0] > 1 ? "s" : ""))
                 if (!made.length)           // Low Poly: its facets joined into flats, no curves
-                    return sketch.say("Joined facets at nearly the same angle into flats in " + seconds.toFixed(1) + " s")
-                sketch.say("Fitted " + made.join(", ") + " in " + seconds.toFixed(1) + " s · at most " + (worstMm / 25.4).toFixed(4) + " in off · " + trianglesLeft.toLocaleString(Qt.locale(), "f", 0) + " triangles left as facets")
+                    return sketch.say(many + "Joined facets at nearly the same angle into flats in " + seconds.toFixed(1) + " s" + missed)
+                sketch.say(many + "Fitted " + made.join(", ") + " in " + seconds.toFixed(1) + " s · at most " + (worstMm / 25.4).toFixed(4) + " in off · " + trianglesLeft.toLocaleString(Qt.locale(), "f", 0) + " triangles left as facets" + said + missed)
             }
             function onImportFinished(why, seconds, faces, triangles) {
                 if (why)
@@ -1639,8 +1674,11 @@ Window {
             anchors.horizontalCenter: parent.horizontalCenter
             theme: theme
             sketch: sketch
-            pickText: root.componentPicking ? "Click the component to put the new one in (Browser, left)" : ""
-            onPickCancelled: root.endComponentPick()
+            pickText: root.componentPicking ? "Click the component to put the new one in (Browser, left)"
+                    : root.fitPicking ? "Select the components or bodies to fit curved surfaces to (Ctrl adds)" : ""
+            pickDone: root.fitPicking ? "Fit" : ""
+            onPickCancelled: root.componentPicking ? root.endComponentPick() : root.endFitPick()
+            onPickConfirmed: root.fitConfirm()
             toolName: sketchTools.toolName
             toolCount: sketchTools.tool === "project" ? sketchTools.projectCount : -1
             toolSkipped: sketchTools.tool === "project" ? sketchTools.projectSkipped.length : 0
@@ -2062,7 +2100,7 @@ Window {
                 { name: "Import Mesh", words: "insert open stl obj mesh triangles 3d print model file", hint: "Bring in an STL or OBJ as a solid, flats merged", group: "File", modes: ["model"], keys: "", run: () => root.importFrom("mesh") },
                 { name: "Export STEP", words: "export save step stp cad file send fusion body bodies component solid", hint: "Write a body, or every body in a component, to a STEP file: click it in the view or the Browser first", group: "File", modes: ["model"], keys: "", run: () => Qt.callLater(stepTool.begin) },
                 { name: "Export DXF", words: "export sketch sketches dxf drawing 2d save file fusion compare layers overlay", hint: "One sketch laid flat: which side faces you, a reference line for the bottom, dimensions optional; listed under the sketch to export again", group: "File", modes: ["model"], keys: "", run: () => Qt.callLater(dxfTool.begin) },
-                { name: "Fit Curved Surfaces", words: "facets mesh smooth round cylinder cone sphere convert repair triangles", hint: "Turn facets that follow a curve into true curved surfaces; undoable", group: "Modify", modes: ["model"], keys: "", run: () => meshAsk.ask() },
+                { name: "Fit Curved Surfaces", words: "facets mesh smooth round cylinder cone sphere convert repair triangles", hint: "Turn facets that follow a curve into true curved surfaces, on the bodies or components selected; undoable", group: "Modify", modes: ["model"], keys: "", run: () => root.startFit() },
                 { name: "Save As", hint: "Save the design under a new name", group: "File", modes: both, keys: "", run: () => root.saveAs() },
                 { name: "Quit OmaMake", hint: "Close the window", group: "App", modes: both, keys: "", run: () => Qt.quit() }
             ].filter(c => !c.onlyOmarchy || omarchyTheme.onOmarchy)
@@ -2531,12 +2569,14 @@ Window {
         ThreadTool {
             id: threadTool
             anchors.fill: parent
+            askFirst: (title, text, then) => askFirstPopup.ask(title, text, then)
             belowCube: viewCube.y + viewCube.height
             theme: theme
             selection: selection
             viewForward: () => camera.forward
             previewFaces: chamferFaces
             previewEdges: chamferEdges
+            previewSkin: threadPreviewSkin
             fadeMs: root.fadeMs
             z: 35
             onSay: (text, ms) => sketch.say(text, ms)
@@ -3260,8 +3300,10 @@ Window {
                 redoing = null
                 if (redo && style === (redo.style || "detailed"))
                     root.redoNow(redo)
+                else if (redo)      // fitted again with other answers: the bodies it fitted before (none named: the newest)
+                    doc.fitSurfaces(style, (redo.fits || []).map(f => f.from))
                 else
-                    doc.fitSurfaces(style)
+                    doc.fitSurfaces(style, root.fitBodies)
             }
             Rectangle {
                 anchors.fill: parent
@@ -3281,7 +3323,7 @@ Window {
                     x: 22
                     y: 20
                     width: parent.width - 44
-                    text: (meshAsk.shown && doc.fitName() ? "Fit " + doc.fitName() + "\n" : "") + (meshAsk.step === 0 ? "Is this a Low Poly styled model?"
+                    text: (meshAsk.shown && doc.fitName(meshAsk.redoing ? [] : root.fitBodies) ? "Fit " + doc.fitName(meshAsk.redoing ? [] : root.fitBodies) + "\n" : "") + (meshAsk.step === 0 ? "Is this a Low Poly styled model?"
                                              : "Was it exported at a low resolution (a coarse mesh)?")
                     color: theme.textPrimary
                     font.pixelSize: 14
@@ -3306,7 +3348,7 @@ Window {
                     anchors.bottomMargin: 16
                     spacing: 10
                     Repeater {
-                        model: [{ label: "No", yes: false }, { label: "Yes", yes: true }]
+                        model: [{ label: "Yes", yes: true }, { label: "No", yes: false }]   // Yes first, as most apps (owner, 2026-12-07)
                         delegate: Rectangle {
                             required property var modelData
                             objectName: "meshAsk" + modelData.label
@@ -3531,6 +3573,107 @@ Window {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: memoryAborted.answer(parent.modelData.ok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A question before a tool goes on (owner, 2026-12-09: a warning before changing a custom thread Fit built, "If
+        // they click OK then it will allow editing"): Cancel / OK, as the memory popup above looks. Nothing behind it
+        // can be clicked while it shows; Escape is Cancel.
+        Item {
+            id: askFirstPopup
+            objectName: "askFirst"
+            property string title: ""
+            property string text: ""
+            property bool shown: false
+            property var then: null
+            anchors.fill: parent
+            z: 999
+            visible: shown
+            function ask(t, words, after) {
+                title = t
+                text = words
+                then = after
+                shown = true
+                forceActiveFocus()
+            }
+            function answer(ok) {
+                shown = false
+                const f = then
+                then = null
+                if (f)
+                    f(ok)
+            }
+            Keys.onEscapePressed: answer(false)
+            Keys.onReturnPressed: answer(true)
+            Rectangle {
+                anchors.fill: parent
+                color: Qt.rgba(0, 0, 0, 0.35)
+                MouseArea { anchors.fill: parent }
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: 460
+                height: askFirstTitle.implicitHeight + askFirstText.implicitHeight + 104
+                radius: 12
+                color: theme.panelBg
+                border.color: theme.danger
+                border.width: 2
+                Text {
+                    id: askFirstTitle
+                    x: 22
+                    y: 20
+                    width: parent.width - 44
+                    text: askFirstPopup.title
+                    color: theme.danger
+                    font.pixelSize: 18
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                }
+                Text {
+                    id: askFirstText
+                    x: 22
+                    anchors.top: askFirstTitle.bottom
+                    anchors.topMargin: 10
+                    width: parent.width - 44
+                    text: askFirstPopup.text
+                    color: theme.textPrimary
+                    font.pixelSize: 13
+                    wrapMode: Text.WordWrap
+                }
+                Row {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 18
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 16
+                    spacing: 10
+                    Repeater {
+                        model: [{ label: "Cancel", ok: false }, { label: "OK", ok: true }]
+                        delegate: Rectangle {
+                            required property var modelData
+                            objectName: "askFirst" + modelData.label
+                            width: 84
+                            height: 32
+                            radius: 8
+                            color: askFirstArea.containsMouse ? theme.controlHover : Qt.rgba(theme.panelRaised.r, theme.panelRaised.g, theme.panelRaised.b, 1)
+                            border.width: 1.5
+                            border.color: theme.border
+                            Text {
+                                anchors.centerIn: parent
+                                text: parent.modelData.label
+                                color: theme.textPrimary
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            MouseArea {
+                                id: askFirstArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: askFirstPopup.answer(parent.modelData.ok)
                             }
                         }
                     }
@@ -4101,13 +4244,15 @@ Window {
     // with no part of it changing ahead of the rest. Moving the view ends it early, so the
     // snapshot never lags behind the camera.
     function crossfade(change) {
-        view.grabToImage(result => {
+        // The grab can't always start (owner, 2026-12-10: Ctrl+Z then did nothing at all): the change made all the same, unfaded.
+        if (!view.grabToImage(result => {
             beforeShot.source = result.url
             fading.progress = 0
             fading.on = true
             change()
             fadeAway.restart()
-        })
+        }))
+            change()
     }
 
     readonly property real spaceOpacity: root.active ? transparency.focused : transparency.unfocused
@@ -4839,9 +4984,11 @@ Window {
 
 
 
-    function fillModel() { doc.fillSplit(faces, edges, outsideFaces, outsideEdges) }
+    function fillModel() { doc.fillSplit(faces, edges, outsideFaces, outsideEdges); doc.fillThreadMarks(threadMarks) }
 
     Component.onCompleted: {
+        for (const p of [extrudeTool, revolveTool, planeTool, chamferTool, filletTool, threadTool, dxfTool, stepTool])   // keysBackFrom
+            p.openChanged.connect(() => root.keysBackFrom(p))
         root.fillModel()
         refreshCplanes()
         if (doc.openMeshComing())
@@ -4869,6 +5016,7 @@ Window {
     // One Esc. True when something was stepped out of.
     function escStep() {
         if (componentPicking) { endComponentPick(); return true }      // New Component's pick: one Esc is enough
+        if (fitPicking) { endFitPick(); return true }                  // Fit's pick: one Esc too
         if (search.open) { search.open = false; return true }
         if (modeMenu.open) { modeMenu.close(); return true }
         if (planeMenu.open) { planeMenu.close(); return true }
@@ -4940,7 +5088,7 @@ Window {
     // (escExit below; keep the two in step when a tool is added) plus a file dialog or an import on its way.
     // The search keys (S, Ctrl+Space) are off while it's true: finish or cancel the tool first. One Esc uses it
     // too (escStep: with no tool on, the selection is cleared). In a sketch with no sketch tool on it's false.
-    readonly property bool toolInUse: parametersWindow.open || threadWindow.open || keyBindingsWindow.open || breakAsk.shown || meshAsk.shown || sketch.picking || componentPicking
+    readonly property bool toolInUse: parametersWindow.open || threadWindow.open || keyBindingsWindow.open || breakAsk.shown || meshAsk.shown || sketch.picking || componentPicking || fitPicking
                                       || deleteAsk.shown
                                       || extrudeTool.open || revolveTool.open || planeTool.open || dxfTool.open || stepTool.open || chamferTool.open || filletTool.open || threadTool.open
                                       || dimInput.open || sketchTools.tool !== "" || !!textEdit.curve
@@ -5108,6 +5256,42 @@ Window {
     // Ctrl+Z: take back the newest action in the document's history, in Model and Sketch
     // mode alike, one at a time in the order they were done (owner, 2026-10-29). The
     // window follows: undoing a finish reopens that sketch, undoing a start leaves it.
+    // Closing a tool panel hands the keys back to the window: a hidden box kept them and swallowed the next key
+    // (an E after Extrude, owner 2026-11-03; Ctrl+Z after a Thread change, taken as the box's own text undo,
+    // owner 2026-12-10). One rule for every panel.
+    function keysBackFrom(panel) {
+        if (panel.open)
+            return
+        for (let f = root.activeFocusItem; f; f = f.parent)
+            if (f === panel) {
+                enterKey.forceActiveFocus()
+                return
+            }
+    }
+
+    // Ctrl+Z presses waiting for running work or a reopened file's rebuild (undoLast); each done in turn when it can be.
+    property int undoWaiting: 0
+    function undoWhenReady() {
+        if (undoWaiting <= 0)
+            return
+        const wait = doc.undoWait()
+        if (wait === "busy" || wait === "building")
+            return
+        undoWaiting -= 1
+        const left = undoWaiting
+        undoWaiting = 0              // undoLast counts this press again if it has to wait after all
+        undoLast()
+        undoWaiting += left
+        if (undoWaiting > 0)
+            Qt.callLater(undoWhenReady)
+    }
+    Connections {
+        target: doc
+        function onWorkingChanged() { Qt.callLater(root.undoWhenReady) }
+        function onImportChanged() { Qt.callLater(root.undoWhenReady) }
+        function onBuildChanged() { Qt.callLater(root.undoWhenReady) }
+    }
+
     function undoLast() {
         // Ctrl+Z in the middle of an operation (owner, 2026-11-19): it's let go of, as Esc does, and nothing else is
         // taken back: a tool open (a Timeline edit's too: cancelled, the design as it was), a pick waiting, a question.
@@ -5121,6 +5305,23 @@ Window {
         if (sketch.active && doc.editing && doc.history.length <= editBase) {
             sketchTools.reset()
             sketch.leave()
+            return
+        }
+        // Never dropped (owner, 2026-12-10: Ctrl+Z must ALWAYS work): pressed while work runs, or before a reopened
+        // file's rebuild has reached the step, it waits and is done the moment it can be; otherwise it says why not.
+        const wait = doc.undoWait()
+        if (wait === "busy" || wait === "building") {
+            undoWaiting += 1
+            sketch.say("Undo" + (undoWaiting > 1 ? " ×" + undoWaiting : "") + " will happen as soon as "
+                       + (wait === "busy" ? (doc.workingWhat || "the work").toLowerCase() + " is done" : "the file's steps are rebuilt"), 0)
+            return
+        }
+        if (wait === "failed") {
+            sketch.say("Can't undo this step: the file's steps couldn't be rebuilt" + (doc.buildWhy() ? " (" + doc.buildWhy() + ")" : ""), 8000)
+            return
+        }
+        if (wait === "none") {
+            sketch.say("Nothing to undo", 3000)
             return
         }
         sketch.picking = false
@@ -5166,6 +5367,7 @@ Window {
     // The window follows, the other way round from undo: redoing a sketch's start or an Edit Sketch
     // goes into it, redoing a finish leaves it.
     function redoLast() {
+        undoWaiting = 0          // Ctrl+Y after a waiting Ctrl+Z: the wait let go of, nothing taken back
         sketch.picking = false
         sketchTools.reset()
         if (doc.redoIsEdit()) {
@@ -5211,6 +5413,71 @@ Window {
     property var editSketches: []                 // an extrude's sketches, shown while it is edited
     readonly property bool editHeld: root.toolInUse || sketch.active
     property int editBase: 0               // the history's length when a Timeline edit began (Ctrl+Z out of its sketch)
+    // Fit Curved Surfaces on what is selected (owner, 2026-12-07): whole bodies (picked in the view or the Browser) and
+    // the Browser's component row, never faces, edges or points alone. Nothing such selected: the bar asks for them,
+    // a click picks a body (Ctrl or Shift adds or takes one off), a Browser row adds its bodies or takes them off, and
+    // Enter (or the bar's Fit) goes on to the two questions; Esc or Cancel leaves it.
+    property bool fitPicking: false
+    property var fitBodies: []
+    function fitKeys() {
+        const keys = selection.selected.filter(p => p.kind === "body").map(p => "b" + p.index)
+        const row = browserTree.selectedKey
+        if (row && (row[0] === "b" || row[0] === "c"))
+            keys.push(row)
+        return keys
+    }
+    function startFit() {
+        const bodies = doc.fitBodiesOf(fitKeys())
+        if (bodies.length) {
+            fitBodies = bodies
+            return meshAsk.ask()
+        }
+        selection.clear()
+        browserTree.selectedKey = ""
+        browserWasShown = browserTree.shown
+        browserTree.shown = true
+        selection.clickHook = fitClicked
+        fitPicking = true
+    }
+    function endFitPick() {
+        fitPicking = false
+        if (selection.clickHook === fitClicked)
+            selection.clickHook = null
+        browserTree.shown = browserWasShown
+    }
+    function pickedBodies() { return selection.selected.filter(p => p.kind === "body").map(p => p.index) }
+    function fitClicked(part, adding) {
+        const ok = part && (part.kind === "face" || part.kind === "edge" || part.kind === "point" || part.kind === "body")
+        const body = !ok ? 0 : part.kind === "body" ? part.index : (part.body || doc.currentBody())
+        if (!body) {
+            if (!adding)
+                selection.clear()
+            return
+        }
+        const now = pickedBodies()
+        if (!adding)
+            return selection.selectBodies([body])
+        selection.selectBodies(now.includes(body) ? now.filter(b => b !== body) : now.concat([body]))
+    }
+    function fitRowPicked(key, name) {
+        const ids = key[0] === "b" ? [parseInt(key.slice(1))] : doc.bodiesUnder(parseInt(key.slice(1)))
+        const now = pickedBodies()
+        const all = ids.every(b => now.includes(b))
+        selection.selectBodies(all ? now.filter(b => !ids.includes(b)) : now.concat(ids.filter(b => !now.includes(b))))
+    }
+    function fitConfirm() {
+        const bodies = pickedBodies()
+        if (!bodies.length)
+            return sketch.say("Select a component or body to fit curved surfaces to first", 3000)
+        endFitPick()
+        fitBodies = bodies
+        meshAsk.ask()
+    }
+    Shortcut {
+        sequences: ["Return", "Enter"]
+        enabled: root.fitPicking && !search.open
+        onActivated: root.fitConfirm()
+    }
     // New Component's parent pick (owner, 2026-11-19).
     property bool componentPicking: false
     property bool browserWasShown: true

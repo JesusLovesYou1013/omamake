@@ -11,6 +11,7 @@ CustomMaterial {
     property color tint: "grey"
     property real metal: 0.85
     property real rough: 0.28
+    property real curveTint: 0              // TrueCurve debug tint (doc.debugCurves): the mesh's own colours
     property var region: null
     property TextureInput regionMask: TextureInput { }      // Main gives the cut mask's texture
     readonly property bool on: !!(region && region.on)

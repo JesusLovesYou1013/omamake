@@ -26,11 +26,13 @@ public:
     // How much slower than the reference machine the processor measured (1 = as fast or faster, up to 4): long Heavy
     // steps' time limits grow by it (Thread: 60 s here).
     double slowness() const { return m_slowness; }
+    double cpu() const { return m_cpu; }   // the processor score measured or remembered (0: unknown)
 
 private:
     static double cpuScore();
     static double gpuMs(const QString &qmlDir, QString *renderer);
     bool m_low = false;
     double m_slowness = 1;
+    double m_cpu = 0;
     QString m_summary;
 };

@@ -181,8 +181,317 @@ static std::vector<Profile> untangled(Profile p, double touching) {
     return out.empty() ? std::vector<Profile>{std::move(p)} : out;
 }
 
-Result find(const std::vector<Path> &paths, double gapMax, double touching, const std::vector<int> &groups) {
+
+// An outline with the spikes taken out (2026-12-01): stretches that go out along some points and come back along the
+// same ones (a curve laid twice, by Project from two neighbouring faces: the way round goes down one copy and back up
+// the other, and every point is both copies' joined point), and closed bits of no area on the way. Any part of the
+// way round that comes back to a point it already passed and encloses less than `touching` times its length goes;
+// a pinch that encloses something stays. A point met only once and not a spike's tip is taken as the start, so no
+// spike is cut in two by where the loop begins; none such: left as found.
+static Path withoutSpikes(const Path &loop, double touching) {
+    const std::size_t n = loop.size();
+    if (n < 4)
+        return loop;
+    std::map<std::pair<double, double>, int> seen;
+    for (const P &p : loop)
+        ++seen[{p.u, p.v}];
+    const auto same = [](const P &a, const P &b) { return a.u == b.u && a.v == b.v; };
+    std::size_t start = n;
+    for (std::size_t i = 0; i < n && start == n; ++i)
+        if (seen[{loop[i].u, loop[i].v}] == 1 && !same(loop[(i + n - 1) % n], loop[(i + 1) % n]))
+            start = i;
+    if (start == n || std::all_of(seen.begin(), seen.end(), [](const auto &e) { return e.second == 1; }))
+        return loop;
+    Path out;
+    std::map<std::pair<double, double>, std::size_t> where;   // each point kept, where it is in `out`
+    for (std::size_t k = 0; k <= n; ++k) {
+        const P &p = loop[(start + k) % n];
+        const auto at = where.find({p.u, p.v});
+        if (at != where.end()) {
+            Path bit(out.begin() + std::ptrdiff_t(at->second), out.end());
+            double around = 0;
+            for (std::size_t j = 0; j < bit.size(); ++j)
+                around += gap(bit[j], bit[(j + 1) % bit.size()]);
+            if (std::abs(signedArea(bit)) <= touching * around) {
+                for (std::size_t j = at->second + 1; j < out.size(); ++j)
+                    where.erase({out[j].u, out[j].v});
+                out.resize(at->second + 1);
+                continue;
+            }
+        }
+        if (k == n)
+            break;
+        where[{p.u, p.v}] = out.size();
+        out.push_back(p);
+    }
+    return out.size() >= 3 ? out : loop;
+}
+
+// Copies of one piece (2026-12-01): a line, arc or curve lying along an earlier one (or the earlier one along it) to
+// within `copyGap` over its whole length is that piece laid twice: Project lays an edge two faces share once for each
+// face, as two fits each within kProjectFit (0.00001 mm) of the edge, so up to 0.00002 mm apart. Kept both, their drawn
+// steps cross each other over and over at shallow angles (true crossings of the two fits), and which areas come out
+// between them depends on which copy is listed first: a 0.13 mm2 sliver in one engine's sketch, none in the other's. The
+// shorter goes (its points emptied); its two ends are put on the one kept, at their true places on it, so whatever met
+// the copy there meets the kept piece. `place` comes back with each point's s on its true curve (refined() goes on
+// from there). Text letters are left alone.
+constexpr double copyGap = 2e-5;
+static std::vector<Path> withoutCopies(const std::vector<Path> &paths, const std::vector<Exact> &exact, const std::vector<int> &groups,
+                                       std::vector<std::vector<double>> &place, std::size_t &dropped) {
+    std::vector<Path> out = paths;
+    place.assign(paths.size(), {});
+    for (std::size_t k = 0; k < paths.size(); ++k) {
+        place[k].resize(paths[k].size());
+        std::iota(place[k].begin(), place[k].end(), 0.0);
+    }
+    const auto curved = [&](std::size_t k) { return k < exact.size() && bool(exact[k]); };
+    const auto at = [&](std::size_t k, double s) {
+        if (curved(k))
+            return exact[k](s);
+        const Path &p = paths[k];
+        const std::size_t i = std::min(std::size_t(std::max(s, 0.0)), p.size() - 2);
+        return along(p[i], p[i + 1], std::clamp(s - double(i), 0.0, 1.0));
+    };
+    struct Box { double lu, lv, hu, hv; };
+    std::vector<Box> box(paths.size());
+    for (std::size_t k = 0; k < paths.size(); ++k) {
+        Box b{1e300, 1e300, -1e300, -1e300};
+        for (const P &q : paths[k])
+            b = {std::min(b.lu, q.u), std::min(b.lv, q.v), std::max(b.hu, q.u), std::max(b.hv, q.v)};
+        box[k] = b;
+    }
+    // How far q is from path k's true curve, and where on it (s): the nearest drawn step, then golden section on the
+    // curve over that step and its neighbours.
+    const auto nearest = [&](std::size_t k, const P &q, double &s) {
+        const Path &p = paths[k];
+        double best = 1e300;
+        std::size_t seg = 0;
+        for (std::size_t i = 0; i + 1 < p.size(); ++i) {
+            const double d = gap(q, along(p[i], p[i + 1], nearestOn(p[i], p[i + 1], q)));
+            if (d < best) { best = d; seg = i; }
+        }
+        if (!curved(k)) {
+            s = double(seg) + nearestOn(p[seg], p[seg + 1], q);
+            return best;
+        }
+        double a = std::max(0.0, double(seg) - 1), b = std::min(double(p.size() - 1), double(seg) + 2);
+        const double g = (std::sqrt(5.0) - 1) / 2;
+        const auto off = [&](double t) { return gap(at(k, t), q); };
+        double x1 = b - g * (b - a), x2 = a + g * (b - a), f1 = off(x1), f2 = off(x2);
+        for (int it = 0; it < 90 && b - a > 1e-13; ++it) {
+            if (f1 < f2) { b = x2; x2 = x1; f2 = f1; x1 = b - g * (b - a); f1 = off(x1); }
+            else { a = x1; x1 = x2; f1 = f2; x2 = a + g * (b - a); f2 = off(x2); }
+        }
+        s = (a + b) / 2;
+        return std::min(off(s), std::min(off(a), off(b)));
+    };
+    // Does path i lie along path k (every point and every step's middle on its true curve within copyGap)?
+    const auto along_ = [&](std::size_t i, std::size_t k) {
+        const Box &a = box[i], &b = box[k];
+        const double pad = 0.01;            // a true curve bows past its drawn steps' box
+        if (a.lu < b.lu - pad || a.hu > b.hu + pad || a.lv < b.lv - pad || a.hv > b.hv + pad)
+            return false;
+        double s;
+        const Path &p = paths[i];
+        if (nearest(k, p.front(), s) > copyGap || nearest(k, p.back(), s) > copyGap)
+            return false;                   // the ends first: most pairs stop here
+        for (std::size_t j = 0; j < p.size(); ++j) {
+            if (nearest(k, p[j], s) > copyGap)
+                return false;
+            if (j + 1 < p.size() && nearest(k, at(i, double(j) + 0.5), s) > copyGap)
+                return false;
+        }
+        return true;
+    };
+    const auto length = [&](std::size_t k) {
+        double l = 0;
+        for (std::size_t i = 0; i + 1 < paths[k].size(); ++i)
+            l += gap(paths[k][i], paths[k][i + 1]);
+        return l;
+    };
+    std::vector<bool> gone(paths.size(), false);
+    // put p (path i's end) on path k at its true place, unless a point of k is already within copyGap of it
+    const auto putOn = [&](std::size_t k, const P &q) {
+        double s;
+        nearest(k, q, s);
+        auto &pts = out[k];
+        auto &pl = place[k];
+        const std::size_t i = std::size_t(std::upper_bound(pl.begin(), pl.end(), s) - pl.begin());
+        if ((i > 0 && std::abs(pl[i - 1] - s) < 1e-9) || (i < pl.size() && std::abs(pl[i] - s) < 1e-9))
+            return;
+        if ((i > 0 && gap(pts[i - 1], q) <= copyGap) || (i < pts.size() && gap(pts[i], q) <= copyGap))
+            return;
+        if (i == 0 || i >= pts.size())
+            return;                         // past an end: that end is within copyGap of it already
+        pts.insert(pts.begin() + std::ptrdiff_t(i), at(k, s));
+        pl.insert(pl.begin() + std::ptrdiff_t(i), s);
+    };
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (paths[i].size() < 2 || (i < groups.size() && groups[i] != 0))
+            continue;
+        for (std::size_t k = 0; k < i; ++k) {
+            if (gone[k] || paths[k].size() < 2 || (k < groups.size() && groups[k] != 0))
+                continue;
+            // the shorter of the two goes, onto the longer
+            const bool iShorter = length(i) <= length(k);
+            const std::size_t drop = iShorter ? i : k, keep = iShorter ? k : i;
+            if (!along_(drop, keep))
+                continue;
+            putOn(keep, paths[drop].front());
+            putOn(keep, paths[drop].back());
+            out[drop].clear();
+            place[drop].clear();
+            gone[drop] = true;
+            ++dropped;
+            if (drop == i)
+                break;
+        }
+    }
+    return out;
+}
+
+// Steps whose straight lines cross where their true curves don't, split at true points until they don't (find(),
+// exact given). Only the steps at such a crossing are split, each round: the rest of the sketch is drawn as before.
+// A true crossing (Newton on the two true curves from the drawn one, within a few steps of it, crossing at an angle)
+// is left alone. A step whose curve bows less than half `touching` from it is not split again: it is the curve to within
+// the distance points join at, so what it crosses is crossed there. And never more than kMostAdded points.
+// paths: as drawn (s counts their points); out, place: where to start from (withoutCopies()), each point's s.
+static std::vector<Path> refined(const std::vector<Path> &paths, const std::vector<Exact> &exact, double touching,
+                                 std::vector<Path> out, std::vector<std::vector<double>> place, std::size_t &added, int &rounds) {
+    constexpr std::size_t kMostAdded = 200000;
+    constexpr int kMostRounds = 40;
+    const auto curved = [&](std::size_t k) { return k < exact.size() && bool(exact[k]); };
+    const auto at = [&](std::size_t k, double s) {
+        if (curved(k))
+            return exact[k](s);
+        const Path &p = paths[k];          // as drawn
+        const std::size_t i = std::min(std::size_t(std::max(s, 0.0)), p.size() - 2);
+        return along(p[i], p[i + 1], std::clamp(s - double(i), 0.0, 1.0));
+    };
+    // Is there a true crossing of paths a and b near s and t (each within `reach` of where it started)?
+    const auto crossTruly = [&](std::size_t a, double s, std::size_t b, double t, double reachA, double reachB) {
+        const double s0 = s, t0 = t, sMax = double(paths[a].size() - 1), tMax = double(paths[b].size() - 1);
+        for (int it = 0; it < 60; ++it) {
+            const P pa = at(a, s), pb = at(b, t), f = minus(pa, pb);
+            const double ha = 1e-6, hb = 1e-6;
+            const P da = {(at(a, std::min(s + ha, sMax)).u - at(a, std::max(s - ha, 0.0)).u) / (std::min(s + ha, sMax) - std::max(s - ha, 0.0)),
+                          (at(a, std::min(s + ha, sMax)).v - at(a, std::max(s - ha, 0.0)).v) / (std::min(s + ha, sMax) - std::max(s - ha, 0.0))};
+            const P db = {(at(b, std::min(t + hb, tMax)).u - at(b, std::max(t - hb, 0.0)).u) / (std::min(t + hb, tMax) - std::max(t - hb, 0.0)),
+                          (at(b, std::min(t + hb, tMax)).v - at(b, std::max(t - hb, 0.0)).v) / (std::min(t + hb, tMax) - std::max(t - hb, 0.0))};
+            const double la = length(da), lb = length(db);
+            if (la <= 0 || lb <= 0)
+                return false;
+            const double sine = cross(da, db) / (la * lb);
+            if (length(f) <= 1e-10 * (1 + std::abs(pa.u) + std::abs(pa.v)))
+                return std::abs(sine) > 1e-6;       // there, and across (not two curves only touching)
+            // da ds - db dt = -f
+            const double det = -cross(da, db);
+            if (std::abs(det) < 1e-14 * la * lb)
+                return false;                        // side by side: no crossing to find
+            const double ds = (-f.u * -db.v - -db.u * -f.v) / det, dt = (da.u * -f.v - -f.u * da.v) / det;
+            s = std::clamp(s + ds, 0.0, sMax);
+            t = std::clamp(t + dt, 0.0, tMax);
+            if (std::abs(s - s0) > reachA || std::abs(t - t0) > reachB)
+                return false;
+        }
+        return false;
+    };
+    struct Step { std::size_t path, i; P a, b; };
+    std::vector<std::pair<P, P>> boxes;          // where last round split steps: only there can new crossings be
+    for (rounds = 0; rounds < kMostRounds && added < kMostAdded; ++rounds) {
+        std::vector<Step> steps;
+        for (std::size_t k = 0; k < out.size(); ++k)
+            for (std::size_t i = 0; i + 1 < out[k].size(); ++i) {
+                const Step st{k, i, out[k][i], out[k][i + 1]};
+                if (rounds > 0) {
+                    const double lu = std::min(st.a.u, st.b.u), hu = std::max(st.a.u, st.b.u), lv = std::min(st.a.v, st.b.v), hv = std::max(st.a.v, st.b.v);
+                    if (std::none_of(boxes.begin(), boxes.end(), [&](const auto &bx) {
+                            return hu >= bx.first.u && lu <= bx.second.u && hv >= bx.first.v && lv <= bx.second.v; }))
+                        continue;
+                }
+                steps.push_back(st);
+            }
+        std::sort(steps.begin(), steps.end(), [](const Step &x, const Step &y) { return std::min(x.a.u, x.b.u) < std::min(y.a.u, y.b.u); });
+        std::vector<std::set<std::size_t>> split(out.size());
+        for (std::size_t x = 0; x < steps.size(); ++x) {
+            const Step &s = steps[x];
+            const double sHi = std::max(s.a.u, s.b.u), sLoV = std::min(s.a.v, s.b.v), sHiV = std::max(s.a.v, s.b.v);
+            for (std::size_t y = x + 1; y < steps.size() && std::min(steps[y].a.u, steps[y].b.u) <= sHi; ++y) {
+                const Step &q = steps[y];
+                if (q.path == s.path || std::max(q.a.v, q.b.v) < sLoV || std::min(q.a.v, q.b.v) > sHiV)
+                    continue;
+                if (!curved(s.path) && !curved(q.path))
+                    continue;                        // two straight lines cross where drawn
+                const P r = minus(s.b, s.a), d = minus(q.b, q.a);
+                const double den = cross(r, d);
+                if (std::abs(den) <= 1e-12 * length(r) * length(d))
+                    continue;
+                const P ca = minus(q.a, s.a);
+                const double t = cross(ca, d) / den, u = cross(ca, r) / den;
+                if (!(t > 1e-9 && t < 1 - 1e-9 && u > 1e-9 && u < 1 - 1e-9))
+                    continue;                        // not across (ends on the other: a meeting, not a crossing)
+                const auto &ps = place[s.path], &pq = place[q.path];
+                const double sa = ps[s.i] + t * (ps[s.i + 1] - ps[s.i]), sb = pq[q.i] + u * (pq[q.i + 1] - pq[q.i]);
+                if (crossTruly(s.path, sa, q.path, sb, 4.0, 4.0))
+                    continue;
+                const auto bows = [&](const Step &st) {
+                    if (!curved(st.path))
+                        return false;
+                    const auto &pl = place[st.path];
+                    return gap(at(st.path, (pl[st.i] + pl[st.i + 1]) / 2), along(st.a, st.b, 0.5)) > touching / 2;
+                };
+                if (bows(s))
+                    split[s.path].insert(s.i);
+                if (bows(q))
+                    split[q.path].insert(q.i);
+            }
+        }
+        boxes.clear();
+        bool any = false;
+        for (std::size_t k = 0; k < out.size(); ++k) {
+            if (split[k].empty())
+                continue;
+            any = true;
+            Path pts;
+            std::vector<double> where;
+            for (std::size_t i = 0; i < out[k].size(); ++i) {
+                pts.push_back(out[k][i]);
+                where.push_back(place[k][i]);
+                if (split[k].count(i)) {
+                    const double m = (place[k][i] + place[k][i + 1]) / 2;
+                    const P mid = at(k, m);
+                    // the step's box, widened by how far its curve bows past it
+                    const P a = out[k][i], b = out[k][i + 1];
+                    const double bow = gap(mid, along(a, b, 0.5)) * 1.5 + touching;
+                    boxes.push_back({{std::min({a.u, b.u, mid.u}) - bow, std::min({a.v, b.v, mid.v}) - bow},
+                                     {std::max({a.u, b.u, mid.u}) + bow, std::max({a.v, b.v, mid.v}) + bow}});
+                    pts.push_back(mid);
+                    where.push_back(m);
+                    ++added;
+                }
+            }
+            out[k] = std::move(pts);
+            place[k] = std::move(where);
+        }
+        if (!any)
+            break;
+    }
+    return out;
+}
+
+Result find(const std::vector<Path> &given, double gapMax, double touching, const std::vector<int> &groups,
+            const std::vector<Exact> &exact) {
     Result result;
+    // 0. Copies of one piece taken out, then steps that cross only as drawn split on their true curves until they
+    //    don't (exact given).
+    const bool check = std::any_of(exact.begin(), exact.end(), [](const Exact &e) { return bool(e); });
+    std::vector<Path> refinedPaths;
+    if (check) {
+        std::vector<std::vector<double>> place;
+        std::vector<Path> start = withoutCopies(given, exact, groups, place, result.copies);
+        refinedPaths = refined(given, exact, touching, std::move(start), std::move(place), result.added, result.rounds);
+    }
+    const std::vector<Path> &paths = check ? refinedPaths : given;
 
     // 1. Every piece of every path, split wherever another crosses it or ends on it.
     std::vector<Segment> segs;
@@ -660,7 +969,9 @@ Result find(const std::vector<Path> &paths, double gapMax, double touching, cons
             holes[in].push_back(o.loop);
     }
     for (std::size_t i = 0; i < areas.size(); ++i) {
-        Profile p{areas[i].loop, holes[i], areas[i].area};
+        Profile p{withoutSpikes(areas[i].loop, touching), holes[i], areas[i].area};
+        for (Path &h : p.holes)
+            h = withoutSpikes(h, touching);
         for (const Path &h : holes[i])
             p.area -= std::abs(signedArea(h));
         // 7. An outline that runs back and forth across itself (owner, 2026-11-26: a shaded wedge across a projected

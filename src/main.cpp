@@ -81,6 +81,7 @@ int main(int argc, char *argv[]) {
     MachineCheck machine;
     machine.decide(qmlDir());
     omamake::machineSlowness() = machine.slowness();
+    omamake::machineCpuScore() = machine.cpu();
     const QString engineAsked = qEnvironmentVariable("OMAMAKE_ENGINE");
     const bool lite = engineAsked == QLatin1String("lite") || (engineAsked != QLatin1String("heavy") && machine.lowPower());
     omamake::liteLowPower() = lite && machine.lowPower();   // lighter drawing while viewing and editing (cores.h)

@@ -6,9 +6,9 @@ HERE=$(dirname "$(realpath "$0")")
 OUT=$(realpath "$HERE/..")/build/third_party
 JOBS=${JOBS:-3}
 
-mkdir -p "$OUT/manifold" "$OUT/occt"
-cd "$OUT/manifold"
-qmake6 "$HERE/manifold.pro" > qmake.log
+mkdir -p "$OUT/truecurve" "$OUT/occt"
+cd "$OUT/truecurve"
+qmake6 "$HERE/truecurve.pro" > qmake.log
 make -j"$JOBS" -s
 
 cd "$OUT/occt"

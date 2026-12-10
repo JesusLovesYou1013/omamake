@@ -1339,13 +1339,83 @@ std::vector<std::vector<SketchGeometry::Point>> SketchGeometry::arcPath(int arc)
     double sweep = k.circle() ? 2 * M_PI : std::atan2(b.v - c.v, b.u - c.u) - from;
     while (sweep <= 0)
         sweep += 2 * M_PI;
-    const int steps = std::max(8, int(std::ceil(sweep / (2 * M_PI) * 96)));
-    std::vector<Point> out;
-    for (int i = 0; i <= steps; ++i) {
-        const double t = from + sweep * i / steps;
-        out.push_back({c.u + r * std::cos(t), c.v + r * std::sin(t)});
-    }
+    // Steps on fixed angles, 96 to the circle from the sketch's own x way, and the arc's ends (2026-12-01): every
+    // arc of one circle then draws the same steps where they overlap. Each drawn from its own start, two copies of
+    // a projected thread's root circle (a whole circle and an arc of it) crossed at false corners up to 0.0067 mm
+    // inside it, and the extrude of those areas couldn't be built. A step is never over 3.75 degrees (arcCentres).
+    const double step = 2 * M_PI / 96, end = from + sweep, near = 1e-9;
+    std::vector<Point> out{{c.u + r * std::cos(from), c.v + r * std::sin(from)}};
+    for (double k = std::floor(from / step) + 1; k * step < end - near; ++k)
+        if (k * step > from + near)
+            out.push_back({c.u + r * std::cos(k * step), c.v + r * std::sin(k * step)});
+    out.push_back({c.u + r * std::cos(end), c.v + r * std::sin(end)});
     return {out};
+}
+
+std::function<SketchGeometry::Point(double)> SketchGeometry::arcAt(int arc) const {
+    // arcPath's angles (fixed steps and the arc's ends), unwound; between two, the angle in proportion.
+    const auto paths = arcPath(arc);
+    if (paths.size() != 1 || paths[0].size() < 2)
+        return {};
+    const Arc &k = arcs.at(arc);
+    const Point c = point(k.c), a = point(k.a);
+    const double r = std::hypot(a.u - c.u, a.v - c.v);
+    std::vector<double> angle;
+    for (const Point &p : paths[0]) {
+        double t = std::atan2(p.v - c.v, p.u - c.u);
+        if (!angle.empty()) {
+            while (t < angle.back() - 1e-9) t += 2 * M_PI;      // round the way the arc goes (anticlockwise)
+            while (t > angle.back() + M_PI) t -= 2 * M_PI;
+        }
+        angle.push_back(t);
+    }
+    if (k.circle())
+        angle.back() = angle.front() + 2 * M_PI;
+    return [c, r, angle](double s) {
+        const double at = std::clamp(s, 0.0, double(angle.size() - 1));
+        const std::size_t i = std::min(std::size_t(at), angle.size() - 2);
+        const double t = angle[i] + (at - double(i)) * (angle[i + 1] - angle[i]);
+        return Point{c.u + r * std::cos(t), c.v + r * std::sin(t)};
+    };
+}
+
+std::function<SketchGeometry::Point(double)> SketchGeometry::curveAt(int curve) const {
+    // A control point spline: curvePath draws it at 24 samples a control point, evenly along its parameter
+    // (bspline() below), so s is that parameter times the samples.
+    const Curve &k = curves.at(curve);
+    if (k.type != QLatin1String("controlspline") || k.points.size() < 2)
+        return {};
+    std::vector<Point> ctrl;
+    for (const int id : k.points)
+        ctrl.push_back(point(id));
+    const int n = int(ctrl.size()), p = std::min(3, n - 1), samples = 24 * n;
+    std::vector<double> knots;
+    for (int i = 0; i <= p; ++i)
+        knots.push_back(0);
+    for (int i = 1; i < n - p; ++i)
+        knots.push_back(double(i) / (n - p));
+    for (int i = 0; i <= p; ++i)
+        knots.push_back(1);
+    return [ctrl, knots, n, p, samples](double s) {
+        if (s >= samples)
+            return ctrl.back();         // as curvePath's last point
+        const double t = std::min(std::clamp(s / samples, 0.0, 1.0), 1.0 - 1e-12);
+        int k = p;
+        while (k < n - 1 && t >= knots[std::size_t(k + 1)])
+            ++k;
+        std::vector<Point> d;
+        for (int j = 0; j <= p; ++j)
+            d.push_back(ctrl[std::size_t(k - p + j)]);
+        for (int r = 1; r <= p; ++r)
+            for (int j = p; j >= r; --j) {
+                const int i = k - p + j;
+                const double span = knots[std::size_t(i + p - r + 1)] - knots[std::size_t(i)];
+                const double alpha = span < 1e-12 ? 0 : (t - knots[std::size_t(i)]) / span;
+                d[std::size_t(j)] = {(1 - alpha) * d[std::size_t(j - 1)].u + alpha * d[std::size_t(j)].u,
+                                     (1 - alpha) * d[std::size_t(j - 1)].v + alpha * d[std::size_t(j)].v};
+            }
+        return d[std::size_t(p)];
+    };
 }
 
 namespace {

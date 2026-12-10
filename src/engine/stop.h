@@ -18,9 +18,15 @@ namespace omamake {
 
 // The work on this thread should stop: the memory guard asked, or this thread's StopScope ran out of time.
 bool stopAsked();
+// Why this thread was asked to stop, for the log ("" when it wasn't): never silent.
+const char *stopWhy();
 // Asked by the memory guard (every job stops; the window then closes).
 void requestMemoryStop();
 bool memoryStopRequested();
+// The window is closing (owner, 2026-12-02: closed while Done was still working, the program crashed as its parts went
+// with a worker still using them): every job stops as for memory, and the window waits for them before it goes.
+void requestQuitStop();
+bool quitStopRequested();
 // The memory stop lifted (owner, 2026-11-21: "force stop the operation, and give a large toast ... instead of fully
 // closing"): the stopped jobs have ended and memory is back, so work may run again.
 void clearMemoryStop();
