@@ -601,6 +601,13 @@ TopoDS_Shape wedge(const TopoDS_Shape &body, const Item &it, bool &cut, std::str
 // the Boolean, which meets whatever it hits exactly. A point counts only where it lies on the face's own surface
 // (a band across a curved face leaves the surface at once and says nothing) and outside its outline. Not at the
 // edge's ends, where the faces round its corners take over.
+// Owner, 2026-12-10 (a Fusion STEP's 0.03 in straight lip over a 0.4 degree drafted side, rounded 0.1 in): a point
+// past the face's outline that is still in the body's material (or on its skin) isn't the band running into a hole
+// or a neighbouring round: the face just goes on as the next face (the lip into the drafted side), and OpenCascade's
+// own round carries across it exactly (0.36 and 3 degree drafts: within 4e-9 of the volume worked out by hand;
+// sweeping it through instead took the lip's wall as going straight on, 1.5 mm3 off, and on the lobed top cut
+// every edge separately). Only a point in the air counts. Where OpenCascade can't (steeper drafts) it still runs
+// through, as before.
 bool leavesFaces(const TopoDS_Shape &body, const Item &it) {
     try {
         const TopoDS_Face other = otherFace(body, it.edge, it.ref);
@@ -612,6 +619,7 @@ bool leavesFaces(const TopoDS_Shape &body, const Item &it) {
         const Handle(Geom_Surface) geom[2] = {BRep_Tool::Surface(it.ref), BRep_Tool::Surface(other)};
         BRepTopAdaptor_FClass2d inside0(it.ref, 1e-7), inside1(other, 1e-7);
         BRepTopAdaptor_FClass2d *inside[2] = {&inside0, &inside1};
+        BRepClass3d_SolidClassifier material(body);
         const int n = 16, m = 8;
         for (int k = 1; k < n; ++k) {
             Section sec;
@@ -627,8 +635,11 @@ bool leavesFaces(const TopoDS_Shape &body, const Item &it) {
                         break;                  // off the surface (a curved face): nothing more to tell here
                     double u, v;
                     onto.LowerDistanceParameters(u, v);
-                    if (inside[f]->Perform(gp_Pnt2d(u, v)) == TopAbs_OUT)
-                        return true;
+                    if (inside[f]->Perform(gp_Pnt2d(u, v)) == TopAbs_OUT) {
+                        material.Perform(q, tol);
+                        if (material.State() == TopAbs_OUT)
+                            return true;          // in the air: a hole or a neighbouring round's face
+                    }
                 }
             }
         }

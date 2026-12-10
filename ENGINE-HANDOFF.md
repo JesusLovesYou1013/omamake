@@ -2199,3 +2199,15 @@ Stock: Manifold Booleans, `BRepPrimAPI_MakeCylinder`. Ours: everything above. UI
   - Box: 9 faces, 1e-15 off, written in 29 ms.
   - Crossed holes + post: 14 faces, 3e-8 off, edges within 0.000015 mm, 250 ms. Heavy reads Lite's file as 14 faces (8 plane, 4 cylinder, 1 cone, 1 torus), 8941.893739 mm3; Heavy's own file gives 8941.893744.
   - Threaded file: kept exact solid, as before.
+
+## Fillet/Chamfer: a round over a short straight lip onto a drafted side (2026-12-10)
+
+- **Problem (owner's Fusion STEP):** the side is drafted 0.40 degrees, with a straight band 0.03 in (0.762 mm) tall under the top. That band is its own faces, so the file has an edge round it. Rounding the top face's 16 edges at 0.1 in (2.54 mm) gave chopped, unblended geometry ("2 edges left sharp, 14 run on through").
+- **Why:** GB-063's `chamfer::leavesFaces` saw each round's band run off the 0.762 mm band face, so it sent every edge to the swept run-through cuts. Those are swept edge by edge, and they take the band's wall as going straight on.
+- **Changed (`src/engine/heavy/chamfer.cpp`, `leavesFaces`):** a band point past the face's outline counts only when it is in the air (`BRepClass3d_SolidClassifier` OUT): a hole or a neighbouring round's face, the GB-063 cases. A point still in the body's material (or on its skin) just means the face goes on as the next face, and OpenCascade's own round carries across it.
+- **Checks:**
+  - Drafted round post with a 0.762 mm lip, rounded 2.54 mm. OpenCascade's own result is within 4e-9 of the volume worked out by hand at 0.36 and 3 degree drafts, and refuses at 10 degrees and up (then it runs through as before). That post still runs through: its circular rim would come back freeform, which the exact-rim rule refuses, as before.
+  - The owner's file: all 16 edges in one go, 1.7 s; 260 faces (16 round faces as splines); volume 11947.267 to 11821.982 mm3.
+  - Probes: history/tools/probes/parity4/filletlip.qml, filletsprue.qml; standalone history/tools/probes/sprue/ (post.cpp, exact.py, plain.cpp).
+- **Not changed:** threads, Fit and CNC don't use this code. Lite's own round over the same lip is still off (7 mm3 on the post; 0.36 mm3 even at 0.5 mm with no lip involved): a Lite fillet gap, open.
+- **UI:** Fillet and Chamfer tools (no change).
