@@ -1,8 +1,13 @@
 #include "engine/lite/liteimport.h"
+#include "engine/lite/litecurves.h"
 
 #include "engine/lite/litetopo.h"
+#include "engine/heavy/meshsolid.h"
 
 #include <algorithm>
+#include <set>
+#include <map>
+#include <functional>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -255,6 +260,7 @@ void dropDoubles(Soup &m) {
     };
     std::vector<char> gone(m.tris.size(), 0);
     bool any = false;
+    std::size_t told = 0;
     for (std::size_t i = 0; i < byCorners.size();) {
         std::size_t j = i;
         while (j < byCorners.size() && byCorners[j].first == byCorners[i].first)
@@ -263,6 +269,15 @@ void dropDoubles(Soup &m) {
             std::vector<std::uint32_t> up, down;
             for (std::size_t k = i; k < j; ++k)
                 (turn(byCorners[k].second) ? up : down).push_back(byCorners[k].second);
+            // Where, and on which faces (2026-12-04, owner: logs detailed enough to troubleshoot from).
+            if (told++ < 8) {
+                const Point &p = m.points[byCorners[i].first[0]];
+                std::string faces;
+                for (std::size_t k = i; k < j; ++k)
+                    faces += (faces.empty() ? "" : ", ") + std::to_string(m.face.empty() ? 0u : m.face[byCorners[k].second])
+                           + (turn(byCorners[k].second) ? " (one way)" : " (the other)");
+                std::fprintf(stderr, "liteimport:   doubled triangle x%zu near (%.4f, %.4f, %.4f), faces %s\n", j - i, p[0], p[1], p[2], faces.c_str());
+            }
             const std::size_t pairs = std::min(up.size(), down.size());
             for (std::size_t k = 0; k < pairs; ++k)
                 gone[up[k]] = gone[down[k]] = 1;
@@ -413,59 +428,9 @@ std::size_t dropDetachedSpecks(Soup &m) {
     return dropped;
 }
 
-// Faces as the Heavy engine's flatAreas makes them: from the biggest triangle down, joined triangles within
-// kMeshFlatDegrees of the area's first one and none of their corners further than max(0.02 mm, size / 100000) off
-// its plane; a triangle no area takes is a face by itself.
-std::vector<std::uint32_t> flatFaces(const Soup &m, double size) {
-    const std::size_t n = m.tris.size();
-    std::vector<Point> normal(n);
-    std::vector<double> area(n);
-    for (std::size_t t = 0; t < n; ++t) {
-        const Point c = cross(minus(m.points[m.tris[t][1]], m.points[m.tris[t][0]]), minus(m.points[m.tris[t][2]], m.points[m.tris[t][0]]));
-        const double l = length(c);
-        area[t] = l / 2;
-        normal[t] = l > 0 ? Point{c[0] / l, c[1] / l, c[2] / l} : Point{0, 0, 0};
-    }
-    const auto sides = sidesOf(m.tris);
-    const double offPlane = std::max(0.02, size * 1e-5), cosLimit = std::cos(kMeshFlatDegrees * M_PI / 180);
-    std::vector<std::uint32_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return area[a] > area[b]; });
-    std::vector<std::uint32_t> label(n, UINT32_MAX), stack;
-    std::uint32_t faces = 0;
-    for (const std::uint32_t seed : order) {
-        if (label[seed] != UINT32_MAX)
-            continue;
-        const std::uint32_t face = faces++;
-        const Point axis = normal[seed], origin = m.points[m.tris[seed][0]];
-        label[seed] = face;
-        stack = {seed};
-        while (!stack.empty()) {
-            const std::uint32_t t = stack.back();
-            stack.pop_back();
-            for (int k = 0; k < 3; ++k) {
-                const auto [lo, hi] = onSide(sides, sideKey(m.tris[t][std::size_t(k)], m.tris[t][std::size_t((k + 1) % 3)]));
-                if (hi - lo != 2)
-                    continue;
-                const std::uint32_t other = sides[lo].second == t ? sides[lo + 1].second : sides[lo].second;
-                if (label[other] != UINT32_MAX || dot(normal[other], axis) < cosLimit)
-                    continue;
-                bool on = true;
-                for (const std::uint32_t p : m.tris[other])
-                    on = on && std::abs(dot(minus(m.points[p], origin), axis)) < offPlane;
-                if (on) {
-                    label[other] = face;
-                    stack.push_back(other);
-                }
-            }
-        }
-    }
-    return label;
-}
-
 } // namespace
 
-bool readMeshFile(const std::string &path, FacedTriangles &out, std::string &why) {
+bool readMeshFile(const std::string &path, FacedTriangles &out, std::string &why, FacedTriangles *source) {
     out = {};
     Soup m;
     std::string lower = path;
@@ -482,16 +447,241 @@ bool readMeshFile(const std::string &path, FacedTriangles &out, std::string &why
         why = "That file holds no triangles.";
         return false;
     }
-    out.face = flatFaces(m, reach(m));
-    std::fprintf(stderr, "liteimport: %zu points, %zu triangles, %u faces; detached pieces under %.3f mm dropped: %zu\n",
-                 m.points.size(), m.tris.size(), *std::max_element(out.face.begin(), out.face.end()) + 1, kDetachedSpeck, specks);
-    out.points.reserve(m.points.size() * 3);
-    for (const auto &p : m.points)
-        out.points.insert(out.points.end(), p.begin(), p.end());
-    out.corners.reserve(m.tris.size() * 3);
+    if (source) {
+        *source = {};
+        source->points.reserve(m.points.size() * 3);
+        for (const auto &p : m.points)
+            source->points.insert(source->points.end(), p.begin(), p.end());
+        source->corners.reserve(m.tris.size() * 3);
+        for (const auto &t : m.tris)
+            source->corners.insert(source->corners.end(), t.begin(), t.end());
+    }
+    // The Heavy engine's own layout (its flat areas, points on their planes, pinched flats split), so the faces are
+    // the same in both engines (2026-12-04; Lite's own flatFaces left the points where the file had them and kept a
+    // pinched flat whole: 538 faces against 550 on a rounded cylinder, 0.028 mm3 apart).
+    meshsolid::Mesh mesh;
+    mesh.points = m.points;
+    mesh.triangles.reserve(m.tris.size());
     for (const auto &t : m.tris)
-        out.corners.insert(out.corners.end(), t.begin(), t.end());
+        mesh.triangles.push_back({int(t[0]), int(t[1]), int(t[2])});
+    m = {};
+    meshsolid::FlatLayout laid = meshsolid::flatLayout(mesh);
+    mesh = {};
+    std::fprintf(stderr, "liteimport: %zu points, %zu triangles, %zu faces (the Heavy engine's flat layout); detached pieces under %.3f mm dropped: %zu\n",
+                 laid.mesh.points.size(), laid.mesh.triangles.size(), laid.planes.size(), kDetachedSpeck, specks);
+    out.points.reserve(laid.mesh.points.size() * 3);
+    for (const auto &p : laid.mesh.points)
+        out.points.insert(out.points.end(), p.begin(), p.end());
+    out.corners.reserve(laid.mesh.triangles.size() * 3);
+    for (const auto &t : laid.mesh.triangles)
+        out.corners.insert(out.corners.end(), {std::uint64_t(t[0]), std::uint64_t(t[1]), std::uint64_t(t[2])});
+    out.face.assign(laid.face.begin(), laid.face.end());
+    out.surfaces.resize(laid.planes.size());
+    for (std::size_t f = 0; f < laid.planes.size(); ++f) {
+        ExactSurface &x = out.surfaces[f];
+        x.kind = ExactSurface::Plane;
+        for (int k = 0; k < 3; ++k)
+            x.c[k] = laid.planes[f][std::size_t(k)], x.d[k] = laid.planes[f][std::size_t(k) + 3];
+    }
     return true;
+}
+
+// Two sheets of a solid touching along a line (2026-12-04: the speaker mount's fitted solid, where a cone face and a thin
+// face beside it lie back to back along a ring): their side is on four triangles, which the Heavy engine's solid allows
+// and Lite's triangles can't hold. Round each such side the triangles are paired as the solid lies (each pair bounds the
+// solid between them, found by the angle of their third corners round the side), and its two ends are given one copy
+// per sheet, so each sheet closes by itself: the same shape, every side on two triangles. Returns the sides parted.
+std::size_t partTouching(Soup &m) {
+    const auto sides = sidesOf(m.tris);
+    std::map<std::uint64_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>> pairs;   // crowded side -> its pairs
+    std::size_t parted = 0;
+    for (std::size_t k = 0; k < sides.size();) {
+        std::size_t e = k;
+        while (e < sides.size() && sides[e].first == sides[k].first)
+            ++e;
+        if (e - k > 2 && (e - k) % 2 == 0) {
+            const std::uint32_t a = std::uint32_t(sides[k].first >> 32), b = std::uint32_t(sides[k].first & 0xffffffffu);
+            const Point d0 = minus(m.points[b], m.points[a]);
+            const double len = length(d0);
+            if (len > 0) {
+                const Point d{d0[0] / len, d0[1] / len, d0[2] / len};
+                Point e1 = cross(d, std::abs(d[0]) < 0.9 ? Point{1, 0, 0} : Point{0, 1, 0});
+                const double l1 = length(e1);
+                e1 = {e1[0] / l1, e1[1] / l1, e1[2] / l1};
+                const Point e2 = cross(d, e1);
+                struct Round { double angle; int way; std::uint32_t tri; };   // way +1: runs a to b (solid at smaller angles)
+                std::vector<Round> round;
+                for (std::size_t i = k; i < e; ++i) {
+                    const Tri &t = m.tris[sides[i].second];
+                    std::uint32_t third = t[0];
+                    int way = 0;
+                    for (int c = 0; c < 3; ++c) {
+                        const std::uint32_t u = t[std::size_t(c)], v = t[std::size_t((c + 1) % 3)];
+                        if (u == a && v == b)
+                            way = 1;
+                        else if (u == b && v == a)
+                            way = -1;
+                        if (u != a && u != b)
+                            third = u;
+                    }
+                    const Point w = minus(m.points[third], m.points[a]);
+                    round.push_back({std::atan2(dot(w, e2), dot(w, e1)), way, sides[i].second});
+                }
+                std::sort(round.begin(), round.end(), [](const Round &x, const Round &y) { return x.angle < y.angle; });
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> these;
+                const std::size_t n = round.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    const Round &lo = round[i], &hi = round[(i + 1) % n];
+                    if (lo.way == -1 && hi.way == 1)   // the solid lies between them
+                        these.push_back({lo.tri, hi.tri});
+                }
+                if (these.size() * 2 == n) {
+                    pairs[sides[k].first] = std::move(these);
+                    ++parted;
+                }
+            }
+        }
+        k = e;
+    }
+    if (pairs.empty())
+        return 0;
+    // Each end of a parted side: its triangles joined across ordinary sides and across the pairs; one copy per group.
+    std::set<std::uint32_t> ends;
+    for (const auto &[key, list] : pairs)
+        ends.insert(std::uint32_t(key >> 32)), ends.insert(std::uint32_t(key & 0xffffffffu));
+    std::map<std::uint32_t, std::vector<std::uint32_t>> round;   // end -> its triangles
+    for (std::size_t t = 0; t < m.tris.size(); ++t)
+        for (const std::uint32_t v : m.tris[t])
+            if (ends.count(v))
+                round[v].push_back(std::uint32_t(t));
+    for (const auto &[v, tris] : round) {
+        std::map<std::uint32_t, std::uint32_t> parent;
+        for (const std::uint32_t t : tris)
+            parent[t] = t;
+        const std::function<std::uint32_t(std::uint32_t)> top = [&](std::uint32_t x) { return parent[x] == x ? x : parent[x] = top(parent[x]); };
+        std::map<std::uint64_t, std::vector<std::uint32_t>> bySide;   // sides through v -> triangles here on them
+        for (const std::uint32_t t : tris)
+            for (const std::uint32_t u : m.tris[t])
+                if (u != v)
+                    bySide[sideKey(u, v)].push_back(t);
+        for (const auto &[key, on] : bySide) {
+            const auto found = pairs.find(key);
+            if (found != pairs.end()) {
+                for (const auto &[x, y] : found->second)
+                    parent[top(x)] = top(y);
+            } else if (on.size() == 2) {
+                parent[top(on[0])] = top(on[1]);
+            }
+        }
+        std::map<std::uint32_t, std::uint32_t> copyOf;   // group -> its point
+        for (const std::uint32_t t : tris) {
+            const auto [it, fresh] = copyOf.emplace(top(t), copyOf.empty() ? v : std::uint32_t(m.points.size()));
+            if (fresh && it->second != v)
+                m.points.push_back(m.points[v]);
+            for (std::uint32_t &u : m.tris[t])
+                if (u == v)
+                    u = it->second;
+        }
+    }
+    return parted;
+}
+
+// Where the triangles don't close (2026-12-04: the speaker mount's fitted solid, where a cone face and a thin face beside
+// it lie back to back along a ring): triangles of no area (corners in a line) taken out, then each open side that has
+// another open side's corner on it is split there, until the open sides meet their partners; triangles then back to
+// back taken out (dropDoubles). The shape is the same: only zero-width pieces go. Returns the triangles taken out and
+// the sides split.
+std::pair<std::size_t, std::size_t> closeCracks(Soup &m, double size) {
+    const double thin = std::max(1e-9, size * 1e-12);
+    std::size_t flat = 0;
+    for (int pass = 0; pass < 64; ++pass) {   // taking one out can leave the next one in line at a fault
+        std::vector<char> gone(m.tris.size(), 0);
+        std::size_t here = 0;
+        const auto sides = sidesOf(m.tris);
+        for (std::size_t t = 0; t < m.tris.size(); ++t) {
+            const Tri &tri = m.tris[t];
+            double longest = 0;
+            for (int i = 0; i < 3; ++i)
+                longest = std::max(longest, length(minus(m.points[tri[std::size_t((i + 1) % 3)]], m.points[tri[std::size_t(i)]])));
+            const double area2 = length(cross(minus(m.points[tri[1]], m.points[tri[0]]), minus(m.points[tri[2]], m.points[tri[0]])));
+            if (longest > 0 && area2 / longest > thin)
+                continue;
+            // Only where it touches a fault: a side on other than two triangles.
+            bool faulty = false;
+            for (int i = 0; i < 3; ++i) {
+                const auto [lo, hi] = onSide(sides, sideKey(tri[std::size_t(i)], tri[std::size_t((i + 1) % 3)]));
+                faulty = faulty || hi - lo != 2;
+            }
+            if (faulty)
+                gone[t] = 1, ++here;
+        }
+        if (!here)
+            break;
+        flat += here;
+        keepTris(m, gone);
+    }
+    std::size_t split = 0;
+    for (int pass = 0; pass < 64; ++pass) {
+        const auto sides = sidesOf(m.tris);
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> open;   // (triangle, its corner the open side starts at)
+        std::set<std::uint32_t> openPoints;
+        for (std::size_t k = 0; k < sides.size();) {
+            std::size_t e = k;
+            while (e < sides.size() && sides[e].first == sides[k].first)
+                ++e;
+            if (e - k == 1) {
+                const std::uint32_t t = sides[k].second;
+                const std::uint32_t a = std::uint32_t(sides[k].first >> 32), b = std::uint32_t(sides[k].first & 0xffffffffu);
+                open.push_back({t, a});
+                openPoints.insert(a), openPoints.insert(b);
+            }
+            k = e;
+        }
+        if (open.empty())
+            break;
+        std::vector<char> done(m.tris.size(), 0), drop(m.tris.size(), 0);
+        std::vector<Tri> added;
+        std::vector<std::uint32_t> addedFace;
+        for (const auto &[t, any] : open) {
+            if (done[t])
+                continue;
+            const Tri tri = m.tris[t];
+            for (int i = 0; i < 3 && !done[t]; ++i) {
+                const std::uint32_t u = tri[std::size_t(i)], v = tri[std::size_t((i + 1) % 3)], x = tri[std::size_t((i + 2) % 3)];
+                const auto [lo, hi] = onSide(sides, sideKey(u, v));
+                if (hi - lo != 1)
+                    continue;
+                const Point uv = minus(m.points[v], m.points[u]);
+                const double l2 = dot(uv, uv);
+                if (!(l2 > 0))
+                    continue;
+                std::uint32_t best = u;
+                double bestAt = 2;
+                for (const std::uint32_t w : openPoints) {
+                    if (w == u || w == v || w == x)
+                        continue;
+                    const Point uw = minus(m.points[w], m.points[u]);
+                    const double at = dot(uw, uv) / l2;
+                    if (at <= 1e-9 || at >= 1 - 1e-9 || length(cross(uv, uw)) / std::sqrt(l2) > thin)
+                        continue;
+                    if (at < bestAt)
+                        bestAt = at, best = w;
+                }
+                if (best == u)
+                    continue;
+                done[t] = drop[t] = 1;
+                added.push_back({u, best, x});
+                added.push_back({best, v, x});
+                if (!m.face.empty())
+                    addedFace.insert(addedFace.end(), {m.face[t], m.face[t]});
+                ++split;
+            }
+        }
+        if (added.empty())
+            break;
+        keepTris(m, drop, std::move(added), std::move(addedFace));
+    }
+    return {flat, split};
 }
 
 manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
@@ -505,6 +695,7 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
             hi[std::size_t(c)] = std::max(hi[std::size_t(c)], t.points[i + std::size_t(c)]);
     const double hair = std::clamp(length(minus(hi, lo)) / 50000, 0.01, 0.5) * 0.1;
     Soup soup;
+    std::vector<ExactSurface> surfaces;
     {
         manifold::MeshGL64 m;
         m.numProp = 3;
@@ -523,6 +714,7 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
         for (std::size_t k = 0; k < soup.tris.size(); ++k)
             soup.tris[k] = {std::uint32_t(to[m.triVerts[3 * k]]), std::uint32_t(to[m.triVerts[3 * k + 1]]), std::uint32_t(to[m.triVerts[3 * k + 2]])};
         soup.face = std::move(t.face);
+        surfaces = std::move(t.surfaces);
         t = {};
     }
     // The cleaning Import Mesh does (the Heavy engine's meshsolid::read, as readMeshFile redoes it): triangles
@@ -534,8 +726,33 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
     dropDoubles(soup);
     const std::size_t doubles = beforeDoubles - soup.tris.size(), beforeSlivers = soup.tris.size();
     dropSlivers(soup, length(minus(hi, lo)));
+    const std::ptrdiff_t slivers = std::ptrdiff_t(soup.tris.size()) - std::ptrdiff_t(beforeSlivers);
+    // Splitting slivers can leave triangles back to back again (two sheets touching): taken out as above.
+    const std::size_t beforeDoublesAgain = soup.tris.size();
+    dropDoubles(soup);
+    const std::size_t doublesAgain = beforeDoublesAgain - soup.tris.size();
+    std::pair<std::size_t, std::size_t> cracks{0, 0};
+    {
+        const auto sides = sidesOf(soup.tris);
+        bool closed = true;
+        for (std::size_t k = 0; k < sides.size() && closed;) {
+            std::size_t e = k;
+            while (e < sides.size() && sides[e].first == sides[k].first)
+                ++e;
+            closed = e - k == 2;
+            k = e;
+        }
+        if (!closed) {
+            cracks = closeCracks(soup, length(minus(hi, lo)));
+            const std::size_t before = soup.tris.size();
+            dropDoubles(soup);
+            cracks.first += before - soup.tris.size();
+        }
+    }
+    const std::size_t touching = partTouching(soup);
     std::fprintf(stderr, "liteimport: solid from %zu points, %zu triangles: joined within %.4g mm; collapsed triangles dropped %zu, "
-                 "doubled %zu, slivers split %zd\n", pointsIn, trianglesIn, hair, collapsed, doubles, std::ptrdiff_t(soup.tris.size()) - std::ptrdiff_t(beforeSlivers));
+                 "doubled %zu (+%zu after slivers), slivers split %zd; cracks: %zu zero-width triangles out, %zu sides split; sides where two "
+                 "sheets touch parted %zu\n", pointsIn, trianglesIn, hair, collapsed, doubles, doublesAgain, slivers, cracks.first, cracks.second, touching);
     // Every side on exactly two triangles, or it isn't a solid: if not, every fault written out (never quietly).
     {
         const auto sides = sidesOf(soup.tris);
@@ -550,10 +767,29 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
                 const Tri &tri = soup.tris[sides[k].second];
                 const std::uint32_t a = std::uint32_t(sides[k].first >> 32), b = std::uint32_t(sides[k].first & 0xffffffffu);
                 const Point &p = soup.points[a], &q = soup.points[b];
-                if (shown++ < 40)
+                if (shown++ < 40) {
                     std::fprintf(stderr, "liteimport:   %s side (%.4f, %.4f, %.4f)-(%.4f, %.4f, %.4f), %.4f mm long, on %zu triangle(s), face %u\n",
                                  e - k == 1 ? "open" : "crowded", p[0], p[1], p[2], q[0], q[1], q[2], length(minus(q, p)), e - k,
                                  soup.face.empty() ? 0u : soup.face[sides[k].second]);
+                    // Every triangle on it: its face, that face's surface, its third corner (2026-12-04: troubleshooting).
+                    for (std::size_t i = k; i < e && i < k + 8; ++i) {
+                        const std::size_t ti = sides[i].second;
+                        const Tri &on = soup.tris[ti];
+                        std::uint32_t third = on[0];
+                        for (const std::uint32_t v : on)
+                            if (v != a && v != b)
+                                third = v;
+                        const std::uint32_t f = soup.face.empty() ? 0u : soup.face[ti];
+                        static const char *kinds[] = {"plane", "cylinder", "cone", "sphere", "torus", "other", "extrusion", "revolution", "helical", "spline"};
+                        const int kind = f < surfaces.size() ? int(surfaces[f].kind) : -1;
+                        const Point &r = soup.points[third];
+                        const Point side = minus(q, p), rel = minus(r, p);
+                        const double off = length(cross(side, rel)) / std::max(length(side), 1e-300);
+                        std::fprintf(stderr, "liteimport:     triangle %zu, face %u (%s), third corner (%.4f, %.4f, %.4f) %.3g mm off the side, runs %s\n",
+                                     ti, f, kind >= 0 && kind < 10 ? kinds[kind] : "unmarked", r[0], r[1], r[2], off,
+                                     (on[0] == a && on[1] == b) || (on[1] == a && on[2] == b) || (on[2] == a && on[0] == b) ? "a to b" : "b to a");
+                    }
+                }
                 if (where.empty()) {
                     char at[96];
                     std::snprintf(at, sizeof at, "the first near (%.2f, %.2f, %.2f) mm", p[0], p[1], p[2]);
@@ -600,6 +836,21 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
         return {};
     }
     markFaceted(shape);
+    // Curve marks (TrueCurve, 2026-12-01): a STEP file's, a fitted solid's or a saved exact solid's faces are known
+    // exactly (OpenCascade's surfaces, shapeTriangles): each face's row is its surface (its face ID is already its
+    // face number), a spline face's unknown. A mesh file's faces are its flat faces' planes (2026-12-04, as the Heavy
+    // engine's); nothing says which facets stand for a curve until Fit Curved Surfaces fits them.
+    if (!surfaces.empty()) {
+        std::vector<curves::Surface> rows(surfaces.size());
+        std::size_t known = 0;
+        for (std::size_t f = 0; f < surfaces.size(); ++f) {
+            rows[f] = curves::fromExact(surfaces[f]);
+            known += rows[f].kind != curves::Surface::Unknown;
+        }
+        curves::keepTable(shape, std::move(rows));
+        curves::check(body, "imported");
+        std::fprintf(stderr, "liteimport: curve marks: %zu of %zu faces known exactly\n", known, surfaces.size());
+    }
     return body;
 }
 

@@ -210,6 +210,7 @@ std::string clearWallsOn(Profile &profile, const Placement &place, double from, 
         if (count < 3)
             continue;
         const bool arcs = i < profile.centres.size() && profile.centres[i].size() == count;
+        const bool sized = arcs && i < profile.radii.size() && profile.radii[i].size() == count;
         const bool tagged = i < profile.onCurve.size() && profile.onCurve[i].size() == count && i < profile.along.size()
                             && profile.along[i].size() == count;
         std::vector<char> fixed(count, 0);
@@ -318,6 +319,7 @@ std::string clearWallsOn(Profile &profile, const Placement &place, double from, 
         // The loop again: each corner where the steps either side meet once moved; where they can't meet
         // near it (parallel, a long spike, or an arc's end that must stay), a short step joins them.
         std::vector<Point2> pts, centres;
+        std::vector<double> radii;
         std::vector<int> onCurve;
         std::vector<std::pair<double, double>> along;
         const Point2 straightCentre{std::nan(""), std::nan("")};
@@ -325,12 +327,14 @@ std::string clearWallsOn(Profile &profile, const Placement &place, double from, 
             if (!pts.empty() && std::abs(pts.back().x - at.x) < 1e-12 && std::abs(pts.back().y - at.y) < 1e-12) {
                 if (own) {              // the same point: it takes the step's own kind
                     if (arcs) centres.back() = profile.centres[i][k];
+                    if (sized) radii.back() = profile.radii[i][k];
                     if (tagged) { onCurve.back() = profile.onCurve[i][k]; along.back() = profile.along[i][k]; }
                 }
                 return;
             }
             pts.push_back(at);
             if (arcs) centres.push_back(own ? profile.centres[i][k] : straightCentre);
+            if (sized) radii.push_back(own ? profile.radii[i][k] : std::nan(""));
             if (tagged) {
                 onCurve.push_back(own ? profile.onCurve[i][k] : -1);
                 along.push_back(own ? profile.along[i][k] : std::make_pair(0.0, 0.0));
@@ -368,6 +372,7 @@ std::string clearWallsOn(Profile &profile, const Placement &place, double from, 
         if (pts.size() > 1 && std::abs(pts.front().x - pts.back().x) < 1e-12 && std::abs(pts.front().y - pts.back().y) < 1e-12) {
             pts.pop_back();
             if (arcs) centres.pop_back();
+            if (sized) radii.pop_back();
             if (tagged) { onCurve.pop_back(); along.pop_back(); }
         }
         // Kept only if the loop still runs the same way round and its area changed by no more than the
@@ -388,6 +393,7 @@ std::string clearWallsOn(Profile &profile, const Placement &place, double from, 
         }
         loop = std::move(pts);
         if (arcs) profile.centres[i] = std::move(centres);
+        if (sized) profile.radii[i] = std::move(radii);
         if (tagged) { profile.onCurve[i] = std::move(onCurve); profile.along[i] = std::move(along); }
     }
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

@@ -14,7 +14,7 @@ class BreakCheck : public Message_ProgressIndicator {
 public:
     BreakCheck() : m_deadline(omamake::stopDeadline()), m_cancel(omamake::cancelFlag()) {}
     Standard_Boolean UserBreak() override {
-        return omamake::memoryStopRequested() || (m_cancel && m_cancel->load()) || std::chrono::steady_clock::now() > m_deadline;
+        return omamake::memoryStopRequested() || omamake::quitStopRequested() || (m_cancel && m_cancel->load()) || std::chrono::steady_clock::now() > m_deadline;
     }
     void Show(const Message_ProgressScope &, const Standard_Boolean) override {}
 private:

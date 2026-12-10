@@ -21,7 +21,9 @@
 #include <gp_Lin.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 #include <gp_XYZ.hxx>
+#include <Precision.hxx>
 #include <Standard_DomainError.hxx>
 #include <Standard_OutOfRange.hxx>
 #include <StdFail_NotDone.hxx>
@@ -452,6 +454,87 @@ void Contap_ContAna::Perform(const gp_Cone& C, const gp_Pnt& Eye)
     nbSol = 0;
   }
   done = Standard_True;
+}
+
+Standard_Boolean Contap_ContAna::HasCircles(const gp_Torus& T, const gp_Dir& D)
+{
+  if (T.MajorRadius() - T.MinorRadius() <= Precision::Confusion())
+  {
+    return Standard_False;
+  }
+  const gp_Dir& Axis = T.Axis().Direction();
+  return D.IsParallel(Axis, Precision::Angular()) || D.IsNormal(Axis, Precision::Angular());
+}
+
+void Contap_ContAna::Perform(const gp_Torus& T, const gp_Dir& D)
+{
+  done  = Standard_False;
+  nbSol = 0;
+  if (!HasCircles(T, D))
+  {
+    return;
+  }
+  typL = GeomAbs_Circle;
+
+  const gp_Dir& Axis = T.Axis().Direction();
+  const gp_XYZ  Loc(T.Location().XYZ());
+  const Standard_Real R = T.MajorRadius();
+  const Standard_Real r = T.MinorRadius();
+
+  if (D.IsParallel(Axis, Precision::Angular()))
+  {
+    // The normal is normal to the axis: the outer and inner equators.
+    pt1  = T.Location();
+    dir1 = Axis;
+    dir2 = T.XAxis().Direction();
+    prm  = R + r;
+    circ2 = gp_Circ(gp_Ax2(pt1, dir1, dir2), R - r);
+    nbSol = 2;
+  }
+  else
+  {
+    // The normal is parallel to the axis (the top and bottom circles), or
+    // normal to both the axis and D (the two meridians normal to D).
+    // Each circle starts away from the points where two of them meet.
+    const gp_Dir Side = Axis.Crossed(D);
+    pt1.SetXYZ(Loc + r * Axis.XYZ());
+    dir1 = Axis;
+    dir2 = D;
+    prm  = R;
+    circ2 = gp_Circ(gp_Ax2(gp_Pnt(Loc - r * Axis.XYZ()), Axis, D), R);
+    circ3 = gp_Circ(gp_Ax2(gp_Pnt(Loc + R * Side.XYZ()), D, Side), r);
+    circ4 = gp_Circ(gp_Ax2(gp_Pnt(Loc - R * Side.XYZ()), D, Side.Reversed()), r);
+    nbSol = 4;
+  }
+  done = Standard_True;
+}
+
+gp_Circ Contap_ContAna::Circle(const Standard_Integer Index) const
+{
+  if (!done)
+  {
+    throw StdFail_NotDone();
+  }
+  if (typL != GeomAbs_Circle || nbSol == 0)
+  {
+    throw Standard_DomainError();
+  }
+  if (Index <= 0 || Index > nbSol)
+  {
+    throw Standard_OutOfRange();
+  }
+  switch (Index)
+  {
+    case 1:
+      return Circle();
+    case 2:
+      return circ2;
+    case 3:
+      return circ3;
+    case 4:
+      return circ4;
+  }
+  throw Standard_OutOfRange("Program error in Contap_ContAna");
 }
 
 gp_Lin Contap_ContAna::Line(const Standard_Integer Index) const

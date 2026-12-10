@@ -20,6 +20,13 @@ Item {
     required property var theme
     required property var selection
     required property var previewFaces
+    // CNC's graphic in the preview (owner, 2026-12-10): filled at once from the settings, so 3D Printed / CNC shows
+    // its look straight away (Document::fillThreadSpecMarks); none unless CNC.
+    property var previewSkin: null
+    function skinNow() {
+        if (previewSkin)
+            doc.fillThreadSpecMarks(previewSkin, open && ready && cnc && !showPicks ? spec() : ({ sets: [] }))
+    }
     required property var previewEdges
     property int fadeMs: 250
     property var place: ({ country: "" })
@@ -27,12 +34,15 @@ Item {
 
     property bool open: false
     onOpenChanged: {
+        skinNow()   // CNC's preview graphic gone with the tool
         selection.clickHook = open ? viewClicked : null
         selection.boxHook = open ? boxPicked : null
         if (!open)
             listOpen = false
     }
     signal say(string text, int ms)
+    // Asks before going on (Main's askFirst popup: Cancel / OK); `then(ok)` runs with the answer. Unset: goes on.
+    property var askFirst: null
     signal finished()
     function readingMs(text) { return Math.min(60000, 2000 + 70 * text.length) }
 
@@ -42,11 +52,24 @@ Item {
 
     // Each pick: { index (the face's number on the model), body, face, internal, diameter (mm), length, openStart, openEnd }
     property var picks: []
+    // A thread made before, being changed (owner, 2026-12-04: click its crest, root or flank): {body, step, set, face,
+    // site, fromEnd} from doc.threadEditBegin; null otherwise. Its one pick is the round face it was made on, shown
+    // with the thread taken off; Done makes the change as a new step.
+    property var editing: null
     property string key: ""                       // the chosen thread (Threads.byKey)
     property string kind: "standard"
     property string startText: "0 in"            // from the head's floor when there is one
     property string endText: ""                   // blank: to the far end
     property bool bore: true
+    // A hole's thread Extending or Inset (owner, 2026-12-10, "PERHAPS we could have a settings to tell it whether we
+    // want the threads to be Inset, or extending"): Extending (the default, as the measured cap's) takes the hole picked
+    // as the thread's root, its teeth standing in from that wall; above a lowered Start the wall stays at the root, so
+    // a screw reaches the thread. Inset takes it as the tap drill: the grooves cut out into it, the drilled size left
+    // above Start unless the Bore Clearance is on. Either way the hole is made to the size's own spec (crest and root).
+    // Inset is gone (owner, 2026-12-10): a hole's thread is always Extending (the wall at the root, the teeth standing
+    // out of it), the style a printed hole and a real bolt both take best.
+    readonly property string holeStyle: "extending"
+    readonly property bool inset: false
     property bool flipEnds: false
     property var viewForward: null        // () -> the camera's forward (scene)
     // Counterbore / countersink (owner, 2026-11-21): a socket head cap screw's counterbore or a flat head's
@@ -63,10 +86,22 @@ Item {
     property bool headDiaEdited: false            // typed by the person: kept when the size changes
     property bool headDepthEdited: false
     property bool headAngleEdited: false
-    // The clearance bore's extra over the screw's size (owner, 2026-11-21: "industry accepted standard to be the
-    // default", ASME B18.2.8 normal / ISO 273 medium, Threads.clearExtra), in a box under its pill; typed: kept.
+    // The clearance bore's extra over the thread (owner, 2026-12-10: 0 by default, a smooth bore at the grooves'
+    // floor above a lowered Start, as the measured cap's; "not forcing the user to put some amount of clearance in").
+    // The standard screw clearance (ASME B18.2.8 normal / ISO 273 medium, Threads.clearExtra) is typed in if wanted.
     property string clearText: ""
     property bool clearEdited: false
+    // The tooth's Taper (owner, 2026-12-10): a hole's lowered Start has the tooth start as a point there, the whole
+    // tooth growing to full over this many degrees round (45, as the measured cap's). Under the Bore Clearance: it
+    // needs that bore's air above the Start. 0: the tooth starts square, as before.
+    property string taperText: "45°"
+    // A thread Fit made, being changed (or a change of one, opened again): where its grooves sit, kept (the set's
+    // "anchor", a point a groove's middle runs through), so it stays where Fit put it (2026-12-10).
+    property var keepAnchor: null
+    readonly property var taper: {
+        const v = Number(String(taperText).replace(/[°\s]|deg/g, ""))
+        return { ok: String(taperText).trim() !== "" && isFinite(v) && v >= 0 && v < 360, deg: v }
+    }
     readonly property var heads: Threads.headsFor(thread)
     readonly property var headDia: parseLen(headDiaText, false)
     readonly property var headDepthIn: parseLen(headDepthText, false)
@@ -75,13 +110,27 @@ Item {
         return { ok: String(headAngleText).trim() !== "" && isFinite(v) && v > 0 && v < 180, deg: v }
     }
     readonly property var clearParsed: parseLen(clearText, true)
-    readonly property real clearExtraMm: clearParsed.ok && !clearParsed.blank ? clearParsed.mm : Threads.clearExtra(thread)
-    readonly property real clearRadius: thread ? thread.major / 2 + clearExtraMm / 2 : 0
+    readonly property real clearExtraMm: clearParsed.ok && !clearParsed.blank ? clearParsed.mm : 0
+    // Measured over the hole's cut crest (its grooves' floor: the fit's allowance and any 3D printing one on the
+    // major), not the nominal size (2026-12-09, owner: the thread "coming out of the wall" where it should be a smooth
+    // bore up to its start; an M24 x 1.5's grooves reach 12.049 mm, a 12 mm bore left them 0.049 proud of it). 0 puts
+    // the bore on the crest itself, the engines' "relief at the root" rule (grooves stop at its floor, one clean edge).
+    readonly property real holeCrest: {
+        if (!thread)
+            return 0
+        const c = Threads.cutFor(thread, false, looseMm, fit)
+        return c.profile.reduce((m, q) => Math.max(m, q[0]), 0)
+    }
+    readonly property real clearRadius: thread ? holeCrest + clearExtraMm / 2 : 0
     // How deep the head goes: the counterbore's Depth; the countersink's from its diameter and angle.
     readonly property real headDepthMm: headMode === "cbore" ? (headDepthIn.ok ? headDepthIn.mm : 0)
                                       : headMode === "csink" && headDia.ok && headAngle.ok
                                         ? Math.max(0, (headDia.mm / 2 - clearRadius) / Math.tan(headAngle.deg / 2 * Math.PI / 180)) : 0
-    readonly property bool headOk: !headMode || (headDia.ok && headDia.mm / 2 > clearRadius + 1e-6 && headDepthMm > 0)
+    // Any size taken (owner, 2026-12-09: durable "like the real chamfer tool"): a head wider than the body cuts on down
+    // into it; one no wider than the Bore Clearance under it lies wholly in the hole, so there's nothing for it to cut
+    // and the hole is threaded with no head (`headCuts`), said in the summary.
+    readonly property bool headOk: !headMode || (headDia.ok && headDia.mm > 0 && (headMode === "cbore" ? headDepthIn.ok : headAngle.ok))
+    readonly property bool headCuts: !!headMode && headOk && headDia.mm / 2 > clearRadius + 1e-6 && headDepthMm > 0
     // Where the thread starts, from the hole's mouth: under the head when there is one.
     readonly property real holeFrom: (headMode ? headDepthMm : 0) + (start.ok ? start.mm : 0)
     function unitOf() { return thread && thread.system === "metric" ? "mm" : "in" }
@@ -98,7 +147,7 @@ Item {
         if (!headAngleEdited)
             headAngleText = h.csink.angle + "°"
         if (!clearEdited)
-            clearText = Units.plain(Threads.clearExtra(thread), u)
+            clearText = Units.plain(0, u)
     }
     function setHead(mode) {
         headMode = headMode === mode ? "" : mode
@@ -150,9 +199,14 @@ Item {
         if (!runoutWidthEdited)
             runoutWidthText = Units.plain(3 * t.pitch, u)
     }
-    // 3D printing (owner, 2026-11-20): holes made bigger and shafts smaller by `looseText` on the diameter.
-    property bool printing: false
-    property string looseText: ""                 // blank: the thread's own default (0.2 mm / 0.008 in)
+    // 3D Printed or CNC (owner, 2026-12-10). 3D Printed (the default): the thread modelled, Extending, made `looseText`
+    // percent bigger in a hole and smaller on a shaft, on the diameter only (the pitch never changes). CNC: nothing
+    // modelled, as Fusion's cosmetic thread: a hole drilled to `tapDrillText` down to the thread's end (below it as it
+    // was), a shaft turned to the thread's major; the thread drawn on it and kept in full in the step for drawings and CAM.
+    property bool cnc: false
+    readonly property bool printing: !cnc
+    property string looseText: ""                 // blank: 1 %
+    property string tapDrillText: ""              // blank: the thread's standard tap drill (Threads.tapDrill)
     // The class of fit (owner, 2026-11-20): the standard's, at the middle of its band; the last one picked for each
     // kind (Unified, ISO metric) remembered between launches (Main.qml's Settings, "thread").
     property string fit: ""
@@ -184,9 +238,11 @@ Item {
     readonly property var first: picks.length ? picks[0] : null
     readonly property int holes: picks.filter(p => p.internal).length
     readonly property int shafts: picks.length - holes
-    readonly property bool ready: picks.length > 0 && !!thread && startOk && endOk && looseParsed.ok && headOk
+    readonly property bool tapDrillOk: !cnc || !holes || (tapDrillIn.ok && tapDrillMm > 0)
+    readonly property bool ready: picks.length > 0 && !!thread && startOk && endOk && (cnc || looseParsed.ok) && tapDrillOk && headOk && (cnc || !holes || taper.ok)
     readonly property real rowsBottom: open ? options.y + options.height : 0
-    readonly property var rows: Threads.listFor(first ? first.diameter : 0, metric, place.country, query, kind)
+    // The drop-down: SAE, Metric, Hydraulic, smallest to biggest (owner, 2026-12-05); the picked size is highlighted in it.
+    readonly property var rows: Threads.listed(query, kind)
     readonly property bool bothOpen: picks.some(p => p.openStart && p.openEnd)
 
     function parseLen(text, blankOk) {
@@ -205,8 +261,19 @@ Item {
     }
     readonly property var start: parseLen(startText, true)
     readonly property var end: parseLen(endText, true)
-    readonly property var looseParsed: parseLen(looseText, true)
-    readonly property real looseMm: !printing ? 0 : looseParsed.blank ? (thread && thread.system === "metric" ? 0.2 : 0.008 * 25.4) : looseParsed.mm
+    // The allowance in percent of the thread's major diameter ("1", "1 %", "1.5%"; blank 1 %), so no unit to change.
+    readonly property var looseParsed: {
+        const t = String(looseText).trim()
+        if (t === "")
+            return { ok: true, blank: true, pct: 1 }
+        const m = /^(\d+(?:\.\d*)?|\.\d+)\s*%?$/.exec(t)
+        return m ? { ok: true, blank: false, pct: parseFloat(m[1]) } : { ok: false, blank: false, pct: 0 }
+    }
+    readonly property real loosePct: looseParsed.ok ? looseParsed.pct : 0
+    readonly property real looseMm: !printing || !thread ? 0 : thread.major * loosePct / 100
+    readonly property var tapDrillStd: Threads.tapDrill(thread)
+    readonly property var tapDrillIn: parseLen(tapDrillText, true)
+    readonly property real tapDrillMm: !tapDrillIn.ok ? 0 : tapDrillIn.blank ? tapDrillStd.mm : tapDrillIn.mm
     readonly property bool startOk: start.ok
     readonly property bool endOk: end.ok && (end.blank || end.mm > (holes ? holeFrom : start.mm))
 
@@ -215,8 +282,8 @@ Item {
     readonly property var nearChips: {
         if (!first)
             return []
-        const own = Threads.listFor(first.diameter, metric, place.country, "", kind).filter(r => !r.sep && r.group === 0).slice(0, 3)
-        const other = Threads.listFor(first.diameter, !metric, place.country, "", kind)
+        const own = Threads.listFor(first.diameter, metric, place.country, "", kind, first.internal && holeStyle === "inset").filter(r => !r.sep && r.group === 0).slice(0, 3)
+        const other = Threads.listFor(first.diameter, !metric, place.country, "", kind, first.internal && holeStyle === "inset")
                           .filter(r => !r.sep && r.group === 0 && !r.pipe && !own.some(o => o.key === r.key)).slice(0, 2)
         return own.concat(other)
     }
@@ -228,24 +295,43 @@ Item {
             return { thread: true, sets: [] }
         const sets = []
         for (const shaft of [false, true]) {
-            const faces = picks.filter(p => p.internal === !shaft).map(p => ({ body: p.body, face: p.face, fromEnd: flipEnds && p.openStart && p.openEnd, shaft: shaft }))
-            if (!faces.length)
+            const faces = editing ? [] : picks.filter(p => p.internal === !shaft).map(p => ({ body: p.body, face: p.face, fromEnd: flipEnds && p.openStart && p.openEnd, shaft: shaft, diameter: p.diameter, length: p.length }))
+            const edits = editing && editing.site.internal === !shaft
+                ? [Object.assign({}, editing.edit, { site: editing.site, fromEnd: flipEnds && picks[0].openStart && picks[0].openEnd, shaft: shaft })] : []
+            if (!faces.length && !edits.length)
                 continue
             const c = Threads.cutFor(t, shaft, looseMm, fit)
-            const head = shaft || !headOk ? "" : headMode
+            const head = shaft || !headCuts ? "" : headMode
             const below = start.mm > 0
-            sets.push(Object.assign(c, { left: leftHand, name: leftHand ? c.name + "-LH" : c.name, faces: faces, key: t.key, fitId: fit, printing: printing, loose: looseMm,
+            // Extending with Start lowered: the wall above it at the grooves' floor (the root), Bore Clearance or not.
+            const rootWall = !shaft && !inset && below
+            sets.push(Object.assign(c, { left: leftHand, name: leftHand ? c.name + "-LH" : c.name, faces: faces, edits: edits, key: t.key, fitId: fit, printing: printing, loose: looseMm,
                                          from: shaft ? start.mm : (head ? headDepthMm : 0) + start.mm, to: end.blank ? 0 : end.mm,
-                                         boreRadius: shaft ? 0 : head === "cbore" ? headDia.mm / 2 : head === "csink" || (bore && below) ? clearRadius : 0,
+                                         boreRadius: shaft ? 0 : head === "cbore" ? headDia.mm / 2 : head === "csink" || (bore && below) ? clearRadius : rootWall ? holeCrest : 0,
                                          boreTopRadius: head === "csink" ? headDia.mm / 2 : 0,
-                                         headTo: head ? headDepthMm : 0, clearRadius: head && bore && below ? clearRadius : 0,
+                                         headTo: head ? headDepthMm : 0, clearRadius: head && bore && below ? clearRadius : head && rootWall ? holeCrest : 0,
+                                         holeStyle: shaft ? "" : holeStyle, bore: !shaft && bore,
                                          head: head, headDia: head ? headDia.mm : 0, headDepth: head === "cbore" ? headDepthMm : 0,
                                          headAngle: head === "csink" ? headAngle.deg : 0, clearExtra: shaft ? 0 : clearExtraMm, chamfer: shaft && chamfer,
+                                         // Extending: the tooth tapers at both its ends, wherever they are; Inset: at a lowered Start under the bore
+                                         toothTaper: shaft || !taper.ok ? 0 : !inset || (bore && below) ? taper.deg : 0,
+                                         anchor: editing && keepAnchor ? keepAnchor : undefined,
                                          ends: shaft, chamferSize: shaft && chamfer && chamferIn.ok ? chamferIn.mm : 0,
                                          headJoin: !shaft ? 0 : headStyle === "runout" ? 2 : 1,
                                          joinSize: shaft && joinIn.ok ? joinIn.mm : 0,
                                          runoutDepth: shaft && runoutDepthIn.ok ? runoutDepthIn.mm : 0,
-                                         runoutWidth: shaft && runoutWidthIn.ok ? runoutWidthIn.mm : 0 }))
+                                         runoutWidth: shaft && runoutWidthIn.ok ? runoutWidthIn.mm : 0 },
+                                       // CNC (owner, 2026-12-10): nothing modelled; a hole drilled to the tap drill down to the
+                                       // thread's end, a shaft turned to its major. Both modes keep every detail below (drawings, CAM).
+                                       cnc ? { modeled: false, radiusTo: shaft ? Threads.cutFor(t, true, 0, fit).radiusTo : tapDrillMm / 2, toothTaper: 0 }
+                                           : { modeled: true },
+                                       { loosePct: loosePct, tapDrill: tapDrillMm, tapDrillStd: tapDrillStd.mm, tapDrillLabel: tapDrillIn.blank ? tapDrillStd.label : "",
+                                         tapDrillTyped: !tapDrillIn.blank,
+                                         info: { family: t.family, designation: t.name + (leftHand ? "-LH" : ""), size: t.nominal || "", system: t.system,
+                                                 fitClass: c.fitLabel || "", hand: leftHand ? "left" : "right", angle: t.angle, pitch: t.pitch, tpi: t.tpi || 0,
+                                                 starts: t.starts || 1, major: t.major, minor: shaft ? t.shaftMinor : t.holeMinor, pitchDiameter: t.pd,
+                                                 taper: t.taper || 0, internal: !shaft, threadFrom: shaft ? start.mm : (head ? headDepthMm : 0) + start.mm,
+                                                 threadTo: end.blank ? 0 : end.mm, fullLength: start.mm <= 0 && end.blank } }))
         }
         return { thread: true, sets: sets }
     }
@@ -254,19 +340,45 @@ Item {
     function viewClicked(part, adding) {
         if (!part)
             return
+        // An edge of a thread made before (owner, 2026-12-06: its crest or root edge): that thread picked up to change,
+        // as a click on a face of it is.
+        if (part.kind === "edge") {
+            const er = doc.edgeRef(part.index)
+            if (er && er.body) {
+                const tags = doc.threadTagsOf(er.body)
+                const f = doc.edgeFaces(er.body, er.edge).find(k => tags.faces && tags.faces[k] >= 0)
+                if (f !== undefined)
+                    return editThread({ body: er.body, face: f })
+            }
+        }
         if (part.kind !== "face") {
             say("Click the round face of a hole or a shaft to thread it.", 0)
             return
         }
         const i = picks.findIndex(p => p.index === part.index)
+        if (i >= 0 && editing) {   // the thread being changed, clicked again: put back as it was, nothing changed
+            endEdit()
+            say("Left as it was. Click a thread to change it, or round faces to thread.", 0)
+            return
+        }
         if (i >= 0) {
             picks = picks.filter((p, k) => k !== i)
             return
         }
         const ref = doc.faceRef(part.index)
+        // A thread made before (owner, 2026-12-04): its crest, root, flank, end chamfer or runout groove picks it up to
+        // change, as if being made anew, as a step of its own. Asked first (2026-12-06): a fitted hole's crest is its
+        // whole bore, a round face of its own, and was taken as a fresh pick.
+        const tags = doc.threadTagsOf(ref.body, ref.face)
+        if (!editing && tags.faces && tags.faces[ref.face] >= 0)
+            return editThread(ref)
         const s = doc.threadSite(ref.body, ref.face)
         if (!s.ok) {
             say("That face isn't a whole round hole or shaft.", 0)
+            return
+        }
+        if (editing) {
+            say("A thread being changed is a step of its own: Done or Cancel it first.", 0)
             return
         }
         // Holes or shafts in one step, never both (owner, 2026-11-20: Start from the hole's floor, the clearance bore
@@ -294,6 +406,8 @@ Item {
         flipEnds = d[0] * f.x + d[1] * -f.z + d[2] * f.y < 0
     }
     function boxPicked(parts, mode) {
+        if (editing)
+            return say("A thread being changed is a step of its own: Done or Cancel it first.", 0)
         const faces = parts.filter(p => p.kind === "face")
         if (mode === "remove") {
             const before = picks.length
@@ -321,22 +435,25 @@ Item {
                     + (other ? "; " + other + (kind === "hole" ? " shaft(s) left for a step of their own" : " hole(s) left for a step of their own") : "")
                   : "The box took no round hole or shaft", 0)
     }
-    function clearPicks() { picks = [] }
+    function clearPicks() { if (editing) endEdit(); picks = [] }
     function fitsOf(t) { return Threads.fitsFor(t) }
     function catalogue() { return Threads.everything() }          // every thread (the tests walk it)
     function cutOf(key, shaft, loose, fit) { const t = Threads.byKey(key); return t ? Threads.cutFor(t, shaft, loose, fit) : null }
     function pickTop() {
         // Worked out here, not from `rows`: that binding may not have caught up with the new pick yet.
-        const top = first ? Threads.listFor(first.diameter, metric, place.country, "", kind).find(r => !r.sep) : null
+        const top = first ? Threads.listFor(first.diameter, metric, place.country, "", kind, first.internal && holeStyle === "inset").find(r => !r.sep) : null
         key = top ? top.key : ""
     }
     // The first pick sets the thread (the top match for its size); later picks keep it.
     onFirstChanged: if (first) pickTop()
     onKindChanged: if (first) pickTop()
+    // The hole taken as the root or as the tap drill: the top match for that again (not while changing a thread made before)
+    onHoleStyleChanged: if (first && first.internal && !editing) pickTop()
 
     function begin() {
         place = doc.systemPlace()
         const pre = selection.selected.filter(p => p.kind === "face")
+        endEdit()
         picks = []
         key = ""
         kind = "standard"
@@ -348,6 +465,8 @@ Item {
         headDepthText = ""
         headAngleText = ""
         clearText = ""
+        taperText = "45°"
+        keepAnchor = null
         headDiaEdited = headDepthEdited = headAngleEdited = clearEdited = false
         flipEnds = false
         leftHand = false
@@ -355,8 +474,9 @@ Item {
         headStyle = "join"
         chamferText = joinText = runoutDepthText = runoutWidthText = ""
         chamferEdited = joinEdited = runoutDepthEdited = runoutWidthEdited = false
-        printing = false
+        cnc = false
         looseText = ""
+        tapDrillText = ""
         query = ""
         listOpen = false
         stopPreview()
@@ -365,6 +485,82 @@ Item {
             viewClicked(p, true)
         if (!picks.length)
             say("Click the round faces of holes or shafts to thread; click one again to take it away.", 0)
+    }
+    // A thread made before, picked up to change (owner, 2026-12-04): shown with it taken off, its round face picked
+    // and every setting as it was made (size, pitch, Start and End, chamfer, runout, head), as if being made anew.
+    // Changed by a later step: said, nothing picked up (the owner's words: move the marker back and change it there).
+    function editThread(ref) {
+        if (picks.length && !editing) {
+            say("A thread being changed is a step of its own: ✕ clears the picks first.", 0)
+            return
+        }
+        if (editing)
+            endEdit()
+        const e = doc.threadEditBegin(ref.body, ref.face)
+        if (!e.ok) {
+            say(e.why, e.modified ? readingMs(e.why) : 0)
+            return
+        }
+        const site = doc.threadSite(e.body, e.face, !!e.fromEnd)
+        // A thread Fit built that nothing in the catalogue screws onto (owner, 2026-12-09): asked first, as changing
+        // it here cuts it again from the tool's settings and its measured custom shape is gone. Cancel: left as it is.
+        const nearest = !e.settings.key && e.settings.measured ? Threads.closestTo(e.settings.measured) : null
+        if (nearest && nearest.custom && askFirst) {
+            const site0 = site
+            askFirst("This is a custom thread",
+                     "Fit measured this thread and nothing in the thread list matches it (" + nearest.why + "), so it was built as a custom thread."
+                     + "\n\nChanging it with the Thread tool cuts it again from the tool's settings, and its custom shape is lost."
+                     + "\n\nOK: change it. Cancel: leave it as it is.",
+                     ok => {
+                         if (!ok) {   // nothing was picked up yet: the edit given back unchanged
+                             doc.threadEditEnd(false)
+                             say("Click the round faces of holes or shafts to thread; click one again to take it away.", 0)
+                             return
+                         }
+                         editOpened(e, site0)
+                     })
+            return
+        }
+        editOpened(e, site)
+    }
+    // The edit's settings shown, once it may go ahead (editThread).
+    function editOpened(e, site) {
+        editing = { edit: e.edit, site: e.site }
+        // Picked first, then its settings (as editFrom): the first pick's own size pick would undo them.
+        picks = [{ index: e.global, body: e.body, face: e.face, internal: !!e.site.internal, diameter: site.ok ? site.diameter : 2 * e.site.r,
+                   length: site.ok ? site.length : e.site.length, openStart: site.ok ? !!site.openStart : !!e.site.openStart,
+                   openEnd: site.ok ? !!site.openEnd : !!e.site.openEnd }]
+        flipEnds = !!e.fromEnd
+        // A thread Fit built (2026-12-06): the closest standard to what it measured, the rest as Fit found it.
+        const settings = Object.assign({}, e.settings)
+        let note = ""
+        // Since 2026-12-09 (owner: "Tool tooth, measured size"): the tool's own tooth at the measured sizes, as Fit cut
+        // it (Threads.measuredThread), tagged custom until another size is picked; the closest standard if none.
+        if (!settings.key && settings.measured) {
+            settings.fromFit = true                    // loadSets: bored to its floor above its start, no clearance
+            const m = Threads.measuredThread(settings.measured, !e.site.internal)
+            const c = m ? null : Threads.closestTo(settings.measured)
+            if (m) {
+                settings.key = m.key
+                settings.name = m.name
+            } else if (c) {
+                settings.key = c.key
+                settings.name = c.name
+                if (c.custom)
+                    note = " (measured " + c.why + ")"
+            }
+        }
+        loadSets([Object.assign(settings, { faces: [{ body: e.body, face: e.face, fromEnd: !!e.fromEnd, shaft: !e.site.internal }] })])
+        refresh()
+        say("Changing " + (settings.name || "this thread") + note + ": set it as if making it anew, then Done.", 0)
+    }
+    function endEdit() {
+        if (!editing)
+            return
+        stopPreview()
+        editing = null
+        picks = []
+        doc.threadEditEnd(false)
     }
     // Opened again from the Timeline (Main.editStep), with what it was made with; its faces picked again on the
     // design as it was then.
@@ -384,7 +580,41 @@ Item {
                 if (r.fromEnd)
                     flipEnds = true
             }
+        // A step that changed a thread Fit built (2026-12-08): it keeps the thread it changes (edits), no faces, and
+        // opened from the Timeline the tool had nothing picked (no preview, Done did nothing, in either engine). That
+        // thread picked up as a click on it does (editThread), the step's own settings loaded on it.
+        if (!list.length) {
+            for (const one of sets)
+                for (const ed of one.edits || []) {
+                    if (editing)
+                        break
+                    const tags = doc.threadTagsOf(ed.body)
+                    const k = (tags.threads || []).findIndex(t => t.step === ed.step && t.set === ed.set)
+                    const f = k >= 0 && tags.faces ? tags.faces.indexOf(k) : -1
+                    if (f < 0) {
+                        say("The thread this step changes isn't on the model before it.", 0)
+                        continue
+                    }
+                    const e = doc.threadEditBegin(ed.body, f)
+                    if (!e.ok) {
+                        say(e.why, e.modified ? readingMs(e.why) : 0)
+                        continue
+                    }
+                    const site = doc.threadSite(e.body, e.face, !!e.fromEnd)
+                    editing = { edit: e.edit, site: e.site }
+                    list.push({ index: e.global, body: e.body, face: e.face, internal: !!e.site.internal, diameter: site.ok ? site.diameter : 2 * e.site.r,
+                                length: site.ok ? site.length : e.site.length, openStart: site.ok ? !!site.openStart : !!e.site.openStart,
+                                openEnd: site.ok ? !!site.openEnd : !!e.site.openEnd })
+                    flipEnds = !!ed.fromEnd
+                    one.faces = [{ body: e.body, face: e.face, fromEnd: !!ed.fromEnd, shaft: !e.site.internal }]
+                }
+        }
         picks = list
+        loadSets(sets.filter(x => (x.faces || []).length))
+        refresh()
+    }
+    // A step's sets' settings into the tool (editFrom, editThread).
+    function loadSets(sets) {
         if (sets.length) {
             key = sets[0].key || key
             fit = sets[0].fitId || ""                 // made before classes: the basic size, as it was
@@ -396,7 +626,7 @@ Item {
             const headTo = hs ? (hs.headTo > 0 ? hs.headTo : hs.from || 0) : 0
             startText = Units.plain(Math.max(0, ((hole || sets[0]).from || 0) - headTo), u)
             endText = sets[0].to > 0 ? Units.plain(sets[0].to, u) : ""
-            printing = !!sets[0].printing
+            cnc = sets[0].modeled === false
             leftHand = !!sets[0].left
             chamfer = sets.some(x => x.faces[0].shaft && x.chamfer)
             const sh = sets.find(x => x.faces[0].shaft)
@@ -410,8 +640,11 @@ Item {
             runoutWidthEdited = !!sh && sh.runoutWidth > 0
             runoutWidthText = runoutWidthEdited ? Units.plain(sh.runoutWidth, u) : ""
             applyShaft()
-            looseText = printing ? Units.plain(sets[0].loose || 0, u) : ""
-            bore = sets.every(x => x.faces[0].shaft || (x.head ? !(x.from > headTo + 1e-6) || x.clearRadius > 0 : !(x.from > 0) || x.boreRadius > 0))
+            looseText = sets[0].loosePct !== undefined && sets[0].loosePct !== 1 ? +(+sets[0].loosePct).toFixed(3) + " %" : ""
+            tapDrillText = sets[0].tapDrillTyped && sets[0].tapDrill > 0 ? Units.plain(sets[0].tapDrill, u) : ""
+            // A thread Fit made (its measured size kept) is bored to its grooves' floor above its start: on, at 0.
+            bore = sets.every(x => x.faces[0].shaft || x.fromFit || (x.bore !== undefined ? !!x.bore
+                                   : x.head ? !(x.from > headTo + 1e-6) || x.clearRadius > 0 : !(x.from > 0) || x.boreRadius > 0))
             headMode = hs ? hs.head : ""
             headDiaText = hs ? Units.plain(hs.headDia, u) : ""
             headDiaEdited = !!hs
@@ -419,21 +652,30 @@ Item {
             headDepthText = headDepthEdited ? Units.plain(hs.headDepth > 0 ? hs.headDepth : headTo, u) : ""
             headAngleEdited = !!hs && hs.head === "csink"
             headAngleText = headAngleEdited ? +(hs.headAngle > 0 ? hs.headAngle : 2 * Math.atan((hs.headDia / 2 - hs.boreRadius) / headTo) * 180 / Math.PI).toFixed(2) + "°" : ""
-            // The clearance as it was made: its extra as saved, else read off the bore (an older file's).
-            const made = hole && thread ? (hole.clearExtra > 0 ? hole.clearExtra
+            // The clearance as it was made: its extra as saved, else read off the bore (an older file's). A thread Fit
+            // measured (owner, 2026-12-09: the Bore Clearance is how much it's over the thread, kept when the size
+            // changes): over the measured thread, 0 when it's the thread's own size.
+            const measured = hole && hole.measured && hole.measured.major > 0 && hole.clearRadius > 0 ? hole.measured.major : 0
+            // A thread Fit made with no clearance bore (2026-12-10: the 2 mm standard came up instead): 0.
+            const fitPlain = !!(hole && hole.fromFit && !(hole.clearRadius > 0))
+            const made = hole && thread && !fitPlain ? (measured ? Math.max(0, 2 * hole.clearRadius - measured)
+                                           : hole.clearExtra > 0 ? hole.clearExtra
                                            : hole.clearRadius > 0 ? 2 * hole.clearRadius - thread.major
                                            : hole.head !== "cbore" && hole.boreRadius > 0 ? 2 * hole.boreRadius - thread.major : 0) : 0
-            clearEdited = made > 0
+            clearEdited = made > 0 || measured > 0 || fitPlain
             clearText = clearEdited ? Units.plain(made, u) : ""
+            keepAnchor = sets[0].anchor && sets[0].anchor.length === 3 ? sets[0].anchor : null
+            // Its Taper as made; one made before the Taper (none saved) square, as it was.
+            taperText = hole ? +(hole.toothTaper > 0 ? hole.toothTaper : 0).toFixed(2) + "°" : "45°"
             applyHead()
         }
-        refresh()
     }
     function cancel() {
         if (!open)
             return
         open = false
         stopPreview()
+        endEdit()
         selection.clear()
         finished()
     }
@@ -448,15 +690,26 @@ Item {
     function done() {
         if (!ready) {
             if (!picks.length) { cancel(); return }
-            say(!thread ? "Pick a thread size first." : !startOk ? "Start isn't a length." : "End must be past Start (or blank for the whole length).", 0)
+            // Each reason said as it is (2026-12-09: a head narrower than the Bore Clearance under it said "End must be past Start").
+            say(!thread ? "Pick a thread size first." : !startOk ? "Start isn't a length."
+                : !headOk ? (headMode === "cbore" ? "The counterbore needs a diameter and depth." : "The countersink needs a diameter and angle.")
+                : !cnc && !looseParsed.ok ? "The Allowance must be a percent (1 for 1 %)."
+                : !tapDrillOk ? "The Tap Drill must be a length over 0."
+                : !cnc && holes && !taper.ok ? "The Taper must be degrees round, 0 to under 360." : "End must be past Start (or blank for the whole length).", 0)
             return
         }
         if (stale && !computing && !redo) {
             say((previewNote || "This thread can't be cut here.") + " Change the thread or the picks, then Done.", readingMs(previewNote))
             return
         }
+        const changing = !!editing
         const r = doc.chamferInBackground(spec())
+        editing = null              // the document shows the design's own body again either way
         if (!r.ok) {
+            if (changing) {
+                picks = []
+                doc.threadEditEnd(false)   // still shown with it off (Still working…): shown as it is again
+            }
             say(r.why, 0)
             return
         }
@@ -516,12 +769,15 @@ Item {
     onRunoutWidthTextChanged: Qt.callLater(refresh)
     onPrintingChanged: Qt.callLater(refresh)
     onLooseTextChanged: Qt.callLater(refresh)
+    onTapDrillTextChanged: Qt.callLater(refresh)
     onHeadModeChanged: Qt.callLater(refresh)     // a counterbore / countersink, or its size: a new preview
     onHeadDiaTextChanged: Qt.callLater(refresh)
     onHeadDepthTextChanged: Qt.callLater(refresh)
     onHeadAngleTextChanged: Qt.callLater(refresh)
     onClearTextChanged: Qt.callLater(refresh)
+    onTaperTextChanged: Qt.callLater(refresh)
     function refresh() {
+        skinNow()
         if (!open)
             return
         // The picks lit while Ctrl/Shift shows the model as it is, or while there's nothing to preview yet.
@@ -616,17 +872,32 @@ Item {
         const parts = [t.name + (leftHand ? "-LH" : ""), "pitch " + (t.tpi ? t.tpi + " TPI" : size(t.pitch, t))]
         const fitName = (fits.find(f => f.id === fit) || {}).label
         parts.push(fitName ? "fit " + fitName : "basic size")
-        if (holes)
-            parts.push("holes made " + size(2 * Threads.cutFor(t, false, 0, fit).radiusTo, t) + " (tap drill)")
-        if (shafts)
-            parts.push("shafts made " + size(2 * Threads.cutFor(t, true, 0, fit).radiusTo, t))
+        if (cnc) {
+            parts.push("CNC: not modelled, the thread drawn and kept for drawings and CAM")
+            if (holes)
+                parts.push("holes drilled " + size(tapDrillMm, t) + (tapDrillIn.blank && tapDrillStd.label ? " (" + tapDrillStd.label + ")" : "") + " tap drill" + (end.blank ? "" : " down to the thread's end"))
+            if (shafts)
+                parts.push("shafts turned to " + size(2 * Threads.cutFor(t, true, 0, fit).radiusTo, t))
+        } else if (holes) {
+            const hc = Threads.cutFor(t, false, looseMm, fit), rootR = hc.profile.reduce((m, q) => Math.max(m, q[0]), 0)
+            parts.push(inset ? "holes made " + size(2 * hc.radiusTo, t) + " (tap drill), grooves out to " + size(2 * rootR, t)
+                             : "hole wall " + size(2 * rootR, t) + " (root), teeth in to " + size(2 * hc.radiusTo, t)
+                               + (start.mm > 0 && !bore ? ", the root on up to the mouth" : ""))
+        }
+        if (shafts && !cnc)
+            parts.push("shafts made " + size(2 * Threads.cutFor(t, true, looseMm, fit).radiusTo, t))
         if (printing && looseMm > 0)
-            parts.push("3D printing: " + (holes ? "holes " + size(looseMm, t) + " bigger" : "") + (holes && shafts ? ", " : "") + (shafts ? "shafts " + size(looseMm, t) + " smaller" : ""))
-        if (holes && headMode && headOk)
+            parts.push("3D printed: " + (holes ? "holes " : "") + (holes && shafts ? "and " : "") + (shafts ? "shafts " : "") + +loosePct.toFixed(3) + " % "
+                       + (holes && shafts ? "looser" : holes ? "bigger" : "smaller") + " on the diameter (" + size(looseMm, t) + ")")
+        if (holes && headMode && headOk && !headCuts)
+            parts.push((headMode === "cbore" ? "counterbore " : "countersink ") + size(headDia.mm, t) + " across lies inside the hole: nothing to cut")
+        if (holes && headCuts)
             parts.push((headMode === "cbore" ? "counterbore " : "countersink ") + size(headDia.mm, t) + " across" +
                        (headMode === "csink" ? " at " + +headAngle.deg.toFixed(2) + "°" : "") + ", " + size(headDepthMm, t) + " deep")
         if (holes && bore && start.mm > 0)
-            parts.push("clearance bore " + size(2 * clearRadius, t) + " (" + size(clearExtraMm, t) + " over)" + (headMode ? " under it" : "") + " down to the thread")
+            parts.push("bore clearance " + size(2 * clearRadius, t) + " (" + size(clearExtraMm, t) + " over)" + (headMode ? " under it" : "") + " down to the thread")
+        if (!cnc && holes && taper.ok && taper.deg > 0 && (!inset || (bore && start.mm > 0)))
+            parts.push(inset ? "tooth tapering in over " + +taper.deg.toFixed(2) + "°" : "tooth tapering to a point at both ends over " + +taper.deg.toFixed(2) + "°")
         if (shafts && chamfer && chamferIn.ok)
             parts.push("free ends chamfered 45° × " + size(chamferIn.mm, t))
         if (shafts && hasHead)
@@ -887,33 +1158,41 @@ Item {
                     if (tool.listOpen) {
                         tool.query = ""
                         tool.highlight = Math.max(0, tool.rows.findIndex(r => !r.sep && r.key === tool.key))
-                        Qt.callLater(() => searchBox.input.forceActiveFocus())
+                        Qt.callLater(() => { searchBox.input.forceActiveFocus(); listView.positionViewAtIndex(tool.highlight, ListView.Center) })
                     }
                 }
             }
         }
-        // 3D printing: the fit, kept in its own row so nothing shifts when it's switched on.
-        Row {
-            x: (options.width - width) / 2
-            spacing: 8
-            Chip {
-                objectName: "threadPrinting"
-                label: "3D printing"
-                toggle: true
-                minWidth: 140
-                on: tool.printing
-                onClicked: tool.printing = !tool.printing
-            }
-            Box {
-                objectName: "threadLoose"
-                width: 300
-                tag: "Holes bigger, shafts smaller by"
-                text: tool.looseText
-                good: tool.looseParsed.ok
-                placeholder: tool.thread && tool.thread.system === "metric" ? "0.2 mm" : "0.008 in"
-                opacity: tool.printing ? 1 : 0.45
-                enabled: tool.printing
-                onEdited: t => tool.looseText = t
+        // 3D Printed or CNC (owner, 2026-12-10), its boxes just under it: 3D Printed's Allowance (and a hole's tooth
+        // Taper), CNC's Tap Drill. The room for two rows is kept, so nothing below moves when it's switched.
+        Item {
+            width: options.width
+            height: 34 + 76
+            DrawerPill {
+                x: (parent.width - width) / 2
+                label: "3D Printed"; rightLabel: "CNC"; pillName: "threadMode"
+                minWidth: 300
+                rows: tool.cnc ? 1 : (tool.holes || !tool.picks.length ? 2 : 1)
+                on: tool.cnc
+                open: !tool.cnc || tool.holes || !tool.picks.length
+                onClicked: tool.cnc = !tool.cnc
+                Box {
+                    objectName: tool.cnc ? "threadTapDrill" : "threadLoose"; width: parent.width
+                    tag: tool.cnc ? "Tap Drill" : "Allowance"
+                    text: tool.cnc ? tool.tapDrillText : tool.looseText
+                    good: tool.cnc ? tool.tapDrillIn.ok && tool.tapDrillMm > 0 : tool.looseParsed.ok
+                    placeholder: tool.cnc ? (tool.thread ? tool.size(tool.tapDrillStd.mm, tool.thread) + (tool.tapDrillStd.label ? " (" + tool.tapDrillStd.label + ")" : "") : "")
+                                          : "1 %"
+                    onEdited: t => { if (tool.cnc) tool.tapDrillText = t; else tool.looseText = t }
+                }
+                // Its Taper (owner, 2026-12-10): the tooth tapers to a point at both its ends, wherever they are.
+                Box {
+                    objectName: "threadTaper"; width: parent.width; tag: "Taper"
+                    visible: !tool.cnc && (tool.holes || !tool.picks.length)
+                    text: tool.taperText
+                    good: tool.taper.ok
+                    onEdited: t => { tool.taperText = t }
+                }
             }
         }
         // The nearest sizes and Left hand, the thread's own choices (owner, 2026-11-21). Always there (Left hand
@@ -1036,7 +1315,7 @@ Item {
                     }
                 }
                 DrawerPill {
-                    label: "Clearance bore"; pillName: "threadBore"
+                    label: "Bore Clearance"; pillName: "threadBore"
                     visible: tool.holes || !tool.picks.length
                     on: tool.bore
                     dim: !tool.holes || !(tool.start.mm > 0)
@@ -1045,7 +1324,7 @@ Item {
                     Box {
                         objectName: "threadBoreExtra"; width: parent.width; tag: "Extra"
                         text: tool.clearText
-                        good: tool.clearParsed.ok && tool.clearExtraMm > 0
+                        good: tool.clearParsed.ok && tool.clearExtraMm >= 0
                         onEdited: t => { tool.clearText = t; tool.clearEdited = true }
                     }
                 }

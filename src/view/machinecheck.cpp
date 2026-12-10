@@ -46,13 +46,7 @@ double memoryMb() {
 
 // A fixed piece of arithmetic and memory traffic, like geometry work; the compiler can't drop it (the sum is used).
 double workUnit(int round) {
-    static thread_local std::vector<double> v(4096, 1.0);
-    double sum = 0;
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        v[i] = std::sqrt(v[i] * 0.5 + double(i) * 1e-3 + double(round));
-        sum += v[i];
-    }
-    return sum;
+    return omamake::cpuWorkUnit(round);
 }
 
 } // namespace
@@ -135,6 +129,7 @@ void MachineCheck::decide(const QString &qmlDir) {
         m_low = forced == QLatin1String("low");
         // The processor still measured (about 0.5 s, no window), so time limits grow on a slow machine here too.
         const double cpu = cpuScore();
+        m_cpu = cpu;
         m_slowness = cpu > 0 ? std::clamp(kRefCpu / cpu, 1.0, 4.0) : 1.0;
         m_summary = QStringLiteral("%1 power (OMAMAKE_MACHINE); processor %2, time limits x%3")
                         .arg(m_low ? QStringLiteral("low") : QStringLiteral("full")).arg(cpu, 0, 'f', 2).arg(m_slowness, 0, 'f', 2);
@@ -154,6 +149,7 @@ void MachineCheck::decide(const QString &qmlDir) {
         std::abs(conf.value(QStringLiteral("memoryMb")).toDouble() - memory) < 256 && conf.contains(QStringLiteral("low"))) {
         m_low = conf.value(QStringLiteral("low")).toBool();
         m_slowness = std::clamp(conf.value(QStringLiteral("slowness"), 1.0).toDouble(), 1.0, 4.0);
+        m_cpu = conf.value(QStringLiteral("cpu"), 0.0).toDouble();
         m_summary = conf.value(QStringLiteral("summary")).toString();
         std::fprintf(stderr, "machine: %s (remembered)\n", qPrintable(m_summary));
         return;
@@ -181,6 +177,7 @@ void MachineCheck::decide(const QString &qmlDir) {
         why << QStringLiteral("graphics %1x the reference's time").arg(gpuTimes, 0, 'f', 1);
     m_low = !why.isEmpty();
     m_slowness = cpuShare > 0 ? std::clamp(1.0 / cpuShare, 1.0, 4.0) : 1.0;
+    m_cpu = cpu;
     m_summary = QStringLiteral("%1 power: processor %2 (%3 cores), graphics %4 ms a frame (%5), memory %6 GB%7")
                     .arg(m_low ? QStringLiteral("low") : QStringLiteral("full"))
                     .arg(cpu, 0, 'f', 2).arg(cores)

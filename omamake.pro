@@ -11,6 +11,17 @@ QMAKE_LINK = g++
 QMAKE_LFLAGS += -fuse-ld=mold
 
 INCLUDEPATH += src
+
+# Every header a file includes rebuilds it when it changes (2026-12-02). qmake lists each file's headers only when qmake
+# runs, so a file that gains an #include later isn't rebuilt when that header changes: litethread.cpp took
+# litecurves.h on 12-01, the Makefile never listed it, and after Surface changed the program mixed the old and new
+# layouts (every Lite thread died in tagFitted, bad_alloc). The compiler writes each object's real list (name.d, -MMD;
+# -MP: a removed header no error) and GNU make reads them all: it reads GNUmakefile first, which takes in qmake's
+# Makefile and the lists.
+QMAKE_CXXFLAGS += -MMD -MP
+DEPEND_LINES = "include Makefile" "-include $(wildcard *.d)"
+write_file($$OUT_PWD/GNUmakefile, DEPEND_LINES)|error("couldn't write $$OUT_PWD/GNUmakefile")
+
 # The two engines are OmaMake's own frozen copies (owner, 2026-11-26: "hard fork the engines and keep their current
 # states so that we won't be getting unexpected bugs due to upstreamed updates"), built into the program from
 # third_party/ (third_party/build.sh first; third_party/README.md says what and how): Manifold 3.4.1 (Lite) and
@@ -19,9 +30,9 @@ INCLUDEPATH += src
 isEmpty(OMAMAKE_SYSTEM_ENGINES):OMAMAKE_SYSTEM_ENGINES = $$(OMAMAKE_SYSTEM_ENGINES)
 isEmpty(OMAMAKE_SYSTEM_ENGINES) {
     FROZEN = $$PWD/build/third_party
-    INCLUDEPATH += $$PWD/third_party/manifold-3.4.1/include $$FROZEN/occt/inc
-    LIBS += $$FROZEN/manifold/libmanifold-frozen.a $$FROZEN/occt/libocct-frozen.a
-    PRE_TARGETDEPS += $$FROZEN/manifold/libmanifold-frozen.a $$FROZEN/occt/libocct-frozen.a
+    INCLUDEPATH += $$PWD/third_party/truecurve/include $$FROZEN/occt/inc
+    LIBS += $$FROZEN/truecurve/libtruecurve.a $$FROZEN/occt/libocct-frozen.a
+    PRE_TARGETDEPS += $$FROZEN/truecurve/libtruecurve.a $$FROZEN/occt/libocct-frozen.a
     LIBS += -ltbb   # the one library they take from the system (threads across cores, as most Linux apps)
 } else {
     LIBS += -lmanifold -ltbb
@@ -46,6 +57,11 @@ HEADERS += \
     src/engine/lite/liteexact.h \
     src/engine/lite/litetopo.h \
     src/engine/lite/litechamfer.h \
+    src/engine/lite/litecurves.h \
+    src/engine/lite/litevolume.h \
+    src/engine/exactflat.h \
+    src/engine/blendcorner.h \
+    src/engine/exactcurve.h \
     src/document/document.h \
     src/document/expression.h \
     src/document/parameterfile.h \
@@ -60,6 +76,8 @@ HEADERS += \
     src/engine/engine.h \
     src/engine/heavy/meshsolid.h \
     src/engine/heavy/steptriangles.h \
+    src/engine/heavy/stepwrite.h \
+    src/engine/exactstep.h \
     src/engine/lite/liteimport.h \
     src/engine/heavy/refine.h \
     src/engine/heavy/pushface.h \
@@ -101,8 +119,14 @@ SOURCES += \
     src/engine/lite/liteexact.cpp \
     src/engine/lite/litetopo.cpp \
     src/engine/lite/litechamfer.cpp \
+    src/engine/lite/litecurves.cpp \
+    src/engine/lite/litevolume.cpp \
+    src/engine/exactflat.cpp \
+    src/engine/blendcorner.cpp \
+    src/engine/exactcurve.cpp \
     src/engine/lite/liteimport.cpp \
     src/engine/heavy/heavyengine.cpp \
+    src/engine/heavy/exactstep.cpp \
     src/engine/heavy/meshsolid.cpp \
     src/engine/heavy/refine.cpp \
     src/engine/heavy/pushface.cpp \

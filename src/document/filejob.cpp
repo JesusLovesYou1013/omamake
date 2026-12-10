@@ -12,6 +12,7 @@
 // file that was there before is put back. The window is free again the moment Stop is answered.
 #include "document/document.h"
 #include "document/pack.h"
+#include "engine/exactstep.h"
 
 #include <QDebug>
 #include <QDir>
@@ -314,18 +315,59 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
     std::vector<ExportBody> exacts;
     std::shared_ptr<const void> plan;
     QString numberedBy;
-    if (lite) {
-        bool lacking = false;
+    // Lite writes the file itself (2026-12-10, parity item 4): its body's true faces, edges and corners (exactShape),
+    // with points along each edge that is neither a line nor a circle. The Heavy engine is the fallback, the reason
+    // logged. Several bodies are joined first, as the Heavy engine joins them for the file. Bodies that all carry their
+    // exact solid (exactOf: Fit, an import) are written from it, as before: nothing to make again.
+    std::vector<omamake::ExactStepBody> direct;
+    QString directWhy, planWhy;   // why Lite doesn't write it itself; why the Heavy engine can't make it again
+    const auto readBegan = std::chrono::steady_clock::now();
+    bool lacking = false;
+    if (lite)
         for (const int id : ids) {
             const Named &named = m_bodies.at(id);
             exacts.push_back({id, named.name, named.component, m_engine->exactOf(omamake::BodyId(id))});
             lacking = lacking || exacts.back().exact.empty();
         }
+    if (lite && !lacking) {
+        directWhy = QStringLiteral("every body carries its exact solid");
+    } else if (lite) {
+        omamake::ExactStepBody b;
+        omamake::BodyId id = omamake::BodyId(ids.front()), joined = 0;
+        if (ids.size() > 1) {
+            std::vector<omamake::BodyId> rest;
+            for (std::size_t i = 1; i < ids.size(); ++i)
+                rest.push_back(omamake::BodyId(ids[i]));
+            joined = id = m_engine->combine(id, rest, omamake::Combine::Join);
+        }
+        if (!id) {
+            directWhy = QStringLiteral("its %1 bodies couldn't be joined in Lite").arg(ids.size());
+        } else if (!m_engine->exactShape(id, b.shape)) {
+            directWhy = QStringLiteral("its faces and edges couldn't be read");
+        } else if (const auto odd = std::find_if(b.shape.faces.begin(), b.shape.faces.end(), [](const omamake::ExactSurface &f) {
+                       return f.kind > omamake::ExactSurface::Torus; });
+                   odd != b.shape.faces.end()) {
+            // A face Lite doesn't write yet (a thread's flank, a freeform face): straight to the Heavy engine,
+            // without reading the edges.
+            directWhy = QStringLiteral("face %1 isn't a plane, cylinder, cone, sphere or torus (Lite writes those itself so far)")
+                            .arg(odd - b.shape.faces.begin());
+        } else {
+            b.edgePoints.resize(b.shape.edges.size());
+            for (std::size_t e = 0; e < b.shape.edges.size(); ++e)
+                if (b.shape.edges[e].kind != omamake::ExactCurve::Line)
+                    b.edgePoints[e] = m_engine->exactEdgePoints(id, e);
+            b.volume = m_engine->volume(id);
+            direct.push_back(std::move(b));
+        }
+        if (joined)
+            m_engine->release(joined);
+    }
+    const auto readMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readBegan).count();
+    if (lite) {
         if (lacking) {
-            QString why;
-            plan = planDesign(why);
-            if (!plan)
-                return QStringLiteral("The design can't be made with exact surfaces for the STEP file: %1").arg(why);
+            plan = planDesign(planWhy);
+            if (!plan && direct.empty())
+                return QStringLiteral("The design can't be made with exact surfaces for the STEP file: %1").arg(planWhy);
         }
         // The steps' faces as their engine numbered them: a file's (m_numberedBy) or, made here, Lite's.
         numberedBy = m_numberedBy.isEmpty() ? QStringLiteral("Lite") : m_numberedBy;
@@ -337,10 +379,14 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
                 return QStringLiteral("Body %1 can't be handed to the export (this engine can't save it).").arg(id);
         }
     }
-    qInfo().noquote() << QStringLiteral("export: started %1 | engine %2 | bodies %3 | Stop after 30 s%4")
+    const auto planMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readBegan).count() - readMs;
+    qInfo().noquote() << QStringLiteral("export: started %1 | engine %2 | bodies %3 | Stop after 30 s%4%5")
                              .arg(target, QString::fromStdString(m_engine->name())).arg(ids.size())
-                             .arg(lite ? (plan ? QStringLiteral(" | through the Heavy engine, the design made again") : QStringLiteral(" | through the Heavy engine, the bodies' exact solids")) : QString());
-    return startFileWorker(job, [this, job, lite, handed = std::move(handed), exacts = std::move(exacts), plan, numberedBy](FileJob &) -> QString {
+                             .arg(lite ? (!direct.empty() ? QStringLiteral(" | Lite writes it from its true surfaces")
+                                         : plan ? QStringLiteral(" | through the Heavy engine, the design made again (%1)").arg(directWhy)
+                                                : QStringLiteral(" | through the Heavy engine, the bodies' exact solids (%1)").arg(directWhy)) : QString())
+                             .arg(lite ? QStringLiteral(" | read %1 ms, steps for the fallback %2 ms").arg(readMs).arg(planMs) : QString());
+    return startFileWorker(job, [this, job, lite, handed = std::move(handed), exacts = std::move(exacts), plan, planWhy, numberedBy, direct = std::move(direct)](FileJob &) -> QString {
         const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
         const auto stopped = [&] { return job->stop->load() || omamake::stopAsked(); };
         const auto stopWhy = [&] {
@@ -350,7 +396,7 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
         };
         // The joined body written: a file already there is moved aside, put back if this doesn't finish (the STEP
         // writer puts the name it's given in the file, so it writes the target itself, as before).
-        const auto write = [&](omamake::GeometryEngine &engine, omamake::BodyId all) -> QString {
+        const auto writeWith = [&](const std::function<bool(const std::string &, std::string &)> &writer) -> QString {
             if (stopped())
                 return stopWhy();
             const std::string to = job->target.toStdString();
@@ -367,7 +413,7 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
                 { putBack(); return kStopped; }
             setFileJobStage(job, QStringLiteral("Writing the STEP file"));
             std::string why;
-            const bool ok = engine.exportStep(all, to, why);
+            const bool ok = writer(to, why);
             if (stopped()) {
                 putBack();
                 return stopWhy();
@@ -380,6 +426,27 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
                 std::remove(aside.c_str());
             return QString();
         };
+        const auto write = [&](omamake::GeometryEngine &engine, omamake::BodyId all) -> QString {
+            return writeWith([&](const std::string &to, std::string &why) { return engine.exportStep(all, to, why); });
+        };
+        if (lite && !direct.empty()) {
+            setFileJobStage(job, QStringLiteral("Writing the STEP file from the true surfaces"));
+            std::string log;
+            const auto began = std::chrono::steady_clock::now();
+            const QString why = writeWith([&](const std::string &to, std::string &w) { return omamake::writeExactStep(direct, to, w, log); });
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            if (why.isEmpty()) {
+                qInfo().noquote() << QStringLiteral("export: Lite wrote it from its true surfaces in %1 ms | %2").arg(ms).arg(QString::fromStdString(log));
+                return QString();
+            }
+            if (stopped())
+                return stopWhy();
+            qWarning().noquote() << QStringLiteral("export: Lite couldn't write it itself (%1 ms): %2%3 | %4")
+                                        .arg(ms).arg(why, log.empty() ? QString() : QStringLiteral(" | ") + QString::fromStdString(log),
+                                             plan ? QStringLiteral("through the Heavy engine instead") : QStringLiteral("and the Heavy engine can't make it again: ") + planWhy);
+            if (!plan)
+                return QStringLiteral("Lite couldn't write the STEP file itself (%1), and the design can't be made with exact surfaces for it: %2").arg(why, planWhy);
+        }
         if (lite) {
             const QString why = heavyExport(plan, numberedBy, exacts, stopped, [&](const QString &stage) { setFileJobStage(job, stage); }, write);
             return stopped() && why.isEmpty() ? stopWhy() : why;

@@ -104,6 +104,7 @@ struct CDelaBella : IDelaBella
   {
     Unsigned28 z;
     Face*      sew;
+    int        round; // OmaMake: the point whose cone last put this vertex on the silhouette (-1: none yet)
 
     Vect operator-(const Vert& v) const // diff
     {
@@ -201,6 +202,17 @@ struct CDelaBella : IDelaBella
   void* errlog_file;
 
   virtual ~CDelaBella() {}
+
+  // OmaMake (2026-12-02): a triangulation given up part way, said; nothing is returned (0 points).
+  int failed(int point, const char* why)
+  {
+    if (errlog_proc)
+      errlog_proc(errlog_file, "[ERR] triangulation given up at point %d of %d: %s\n", point, inp_verts, why);
+    first_dela_face = 0;
+    first_hull_face = 0;
+    first_hull_vert = 0;
+    return 0;
+  }
 
   int Triangulate()
   {
@@ -596,8 +608,14 @@ struct CDelaBella : IDelaBella
     /////////////////////////////////////////////////////////////////////////
     // ACTUAL ALGORITHM
 
+    // OmaMake (2026-12-02): which vertices each point's silhouette holds, so a broken one is caught (see 3. below).
+    for (int k = 0; k < points; k++)
+      vert_alloc[k].round = -1;
+
     for (; i < points; i++)
     {
+      int silhouette = 0; // OmaMake: edges put on this point's silhouette
+      int removed    = 0; // OmaMake: faces this point sees, taken away
       // ValidateHull(alloc, 2 * i - 4);
 
       Vert* _q = vert_alloc + i;
@@ -644,6 +662,7 @@ struct CDelaBella : IDelaBella
 
         // delete visible face
         _f->Free(&cache);
+        removed++;
 
         // check all 3 neighbors
         for (int e = 0; e < 3; e++)
@@ -681,8 +700,10 @@ struct CDelaBella : IDelaBella
                 assert(0);
 
               // build silhouette needed for sewing sides in the second pass
-              a->sew  = s;
-              a->next = b;
+              a->sew   = s;
+              a->next  = b;
+              a->round = i;
+              silhouette++;
             }
             else
             {
@@ -708,17 +729,32 @@ struct CDelaBella : IDelaBella
 
       // 3. SEW SIDES OF CONE BUILT ON SLIHOUTTE SEGMENTS
 
+      // OmaMake (2026-12-02): the faces this point sees must be one patch (a disc): then the cone has two faces more
+      // than it replaces. Not so on some faces (the patch in pieces or with a hole): the last face made wasn't where
+      // the hull below looks for it, nor the silhouette one loop, and memory never set was read (a crash).
+      if (silhouette != removed + 2)
+        return failed(i, "the faces it sees aren't one patch");
+
       hull = face_alloc + 2 * i - 4 + 1; // last added face
 
       // last face must contain part of the silhouette
       // (edge between its v[0] and v[1])
       Vert* entry = (Vert*)hull->v[0];
 
-      Vert* pr = entry;
+      // OmaMake (2026-12-02): the silhouette must be one closed loop of this point's vertices. On some faces it
+      // wasn't (the visible faces' region not in one piece): the walk reached a vertex never put on it this round
+      // and followed its "sew", never set (memory not cleared), and the program crashed. Now the face is left
+      // untriangulated, said; OmaMake meshes it again with OpenCascade's standard mesher.
+      if (entry->round != i)
+        return failed(i, "its silhouette has no start");
+      Vert* pr     = entry;
+      int   walked = 0;
       do
       {
         // sew pr<->nx
-        Vert* nx      = (Vert*)pr->next;
+        Vert* nx = (Vert*)pr->next;
+        if (!nx || nx->round != i || ++walked > silhouette)
+          return failed(i, "its silhouette isn't one closed loop");
         pr->sew->f[0] = nx->sew;
         nx->sew->f[1] = pr->sew;
         pr            = nx;

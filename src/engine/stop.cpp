@@ -5,6 +5,7 @@ namespace omamake {
 
 namespace {
 std::atomic_bool g_memoryStop{false};
+std::atomic_bool g_quitStop{false};
 std::atomic_int g_heavy{0};
 thread_local std::chrono::steady_clock::time_point t_deadline = std::chrono::steady_clock::time_point::max();
 thread_local CancelFlag t_cancel;
@@ -25,13 +26,26 @@ StopCarry::Scope::~Scope() {
 }
 
 bool stopAsked() {
-    return g_memoryStop.load(std::memory_order_relaxed) || (t_cancel && t_cancel->load(std::memory_order_relaxed)) ||
+    return g_memoryStop.load(std::memory_order_relaxed) || g_quitStop.load(std::memory_order_relaxed) || (t_cancel && t_cancel->load(std::memory_order_relaxed)) ||
            std::chrono::steady_clock::now() > t_deadline;
 }
 
 void requestMemoryStop() { g_memoryStop = true; }
 bool memoryStopRequested() { return g_memoryStop.load(); }
 void clearMemoryStop() { g_memoryStop = false; }
+const char *stopWhy() {
+    if (g_memoryStop.load())
+        return "the memory guard asked";
+    if (g_quitStop.load())
+        return "the window is closing";
+    if (t_cancel && t_cancel->load())
+        return "a newer one replaced it";
+    if (std::chrono::steady_clock::now() > t_deadline)
+        return "its time limit ran out";
+    return "";
+}
+void requestQuitStop() { g_quitStop = true; }
+bool quitStopRequested() { return g_quitStop.load(); }
 std::chrono::steady_clock::time_point stopDeadline() { return t_deadline; }
 
 thread_local int t_noTimeLimit = 0;

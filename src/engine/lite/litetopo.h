@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace omamake::lite {
@@ -34,8 +35,21 @@ struct Topo {
     std::vector<std::uint32_t> face;        // each triangle's face number
     std::uint32_t faceCount = 0;
     double size = 0;                        // the body's box diagonal (mm): how finely its rounds are made
+    int rule = 2;                           // the face rule it was grouped by (setFaceRule)
     std::vector<std::vector<std::uint64_t>> edges;   // vertex chains; a loop ends on its first vertex again
     std::vector<std::uint64_t> points;
+    // A corner's true place (2026-12-02): where the three marked surfaces round it meet, worked out on them
+    // (curves::cornerOf), as Heavy's exact corner; only those that differ from their vertex are kept. A thread's flank
+    // meets a circle almost edge on, so its triangles' 0.015 mm sag slides the vertex about 0.3 mm round the circle;
+    // the corner a person sees, picks and measures is this one. at() gives it (the vertex itself if none).
+    std::unordered_map<std::uint64_t, manifold::vec3> corner;
+    // Sliver triangles joined to a neighbouring face (2026-12-02): each takes the true surface of the triangle named
+    // here (litetopo.cpp, "Slivers"). Read a body's marks through marksOf (liteengine.cpp), never surfacesOf alone.
+    std::unordered_map<std::uint32_t, std::uint32_t> markFrom;
+    manifold::vec3 at(std::uint64_t v) const {
+        const auto found = corner.find(v);
+        return found == corner.end() ? pos[v] : found->second;
+    }
     // The triangles on the line between two vertices (one each side; one alone on a free line).
     std::vector<std::size_t> trianglesOn(std::uint64_t a, std::uint64_t b) const;
     // The triangles round a vertex.

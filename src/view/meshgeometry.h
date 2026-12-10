@@ -27,12 +27,16 @@ public:
         QByteArray vertices, indices;
         QVector3D min, max;
         bool lines = false;
+        bool tinted = false;    // a colour after each normal (TrueCurve debug tint)
     };
     static Packed pack(const omamake::Mesh &mesh, bool lines);
     // The triangles cut into pieces of about `bytes` each (each piece its own corners, renumbered), so the graphics card
     // can take one in per frame (owner, 2026-11-25: 25 MB at once held one frame 110-130 ms). Any thread.
     static std::vector<Packed> packPieces(const omamake::Mesh &mesh, std::size_t bytes);
     void setPacked(const Packed &packed);
+    // A CNC thread's shaded skin (Document::fillThreadMarks): triangles, each corner position, normal and its place
+    // across the thread's bands (UV0.x, in pitches), for ThreadSkinMaterial.
+    void setSkin(const std::vector<float> &posNormalBand, const std::vector<std::uint32_t> &indices, const QVector3D &min, const QVector3D &max);
 
 signals:
     void linesChanged();

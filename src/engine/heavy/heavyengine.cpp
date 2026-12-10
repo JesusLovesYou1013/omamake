@@ -3,9 +3,12 @@
 
 #include "engine/engine.h"
 #include "engine/heavy/meshsolid.h"
+#include "engine/lite/litethread.h"
+#include "engine/exactcurve.h"
 
 #include <BinTools.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_CompCurve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
@@ -28,6 +31,10 @@
 #include <OSD_Parallel.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Circ.hxx>
+#include <gp_Cone.hxx>
+#include <gp_Cylinder.hxx>
+#include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <malloc.h>
 #include <unistd.h>
@@ -38,7 +45,10 @@
 #include <TopTools_ListOfShape.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <ShapeFix_Face.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepLib_ToolTriangulatedShape.hxx>
@@ -52,6 +62,13 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRep_Tool.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <BRepGProp_VinertGK.hxx>
+#include <BRepGProp_Vinert.hxx>
+#include <BRepGProp_Domain.hxx>
+#include <BRepGProp_Face.hxx>
+#include <ShapeAnalysis_Surface.hxx>
 #include <Bnd_Box.hxx>
 #include <IMeshTools_Parameters.hxx>
 #include <Poly_PolygonOnTriangulation.hxx>
@@ -102,6 +119,7 @@
 #include <ShapeFix_FixSmallFace.hxx>
 #include <BRepLib.hxx>
 #include <BRep_Builder.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <BRep_TEdge.hxx>
 #include <BRep_TVertex.hxx>
 #include <GeomAPI_ProjectPointOnCurve.hxx>
@@ -144,6 +162,7 @@
 #include <mutex>
 #include <cstring>
 #include "engine/stop.h"
+#include "engine/heavy/stepwrite.h"
 #include "engine/heavy/steptriangles.h"
 #include "engine/wallclear.h"
 #include "engine/cores.h"
@@ -318,6 +337,10 @@ constexpr double kAngle = 0.2;
 constexpr double kInteriorShare = 5;
 // Closer than this (mm), two faces are the same place in a join, cut or intersect.
 constexpr double kTouching = 1e-5;
+// A Boolean that said done but left the body as it was, though its tools reach it (combineAt, 2026-12-09).
+// Cuts with up to this many tools checked against the volume the tools share with the body (combineAt, 2026-12-09).
+constexpr std::size_t kCheckedTools = 8;
+constexpr const char *kUnchangedWhy = "the shapes came back unchanged where they meet";
 // Faces of one surface within these (mm, radians) merge into one after a join, cut or intersect. The
 // angle holds 0.00001 in over a 20 ft face (0.00006 mm); 0.000001 rad leaned it 0.006 mm there.
 constexpr double kMergeLinear = 1e-4;
@@ -357,6 +380,33 @@ static void engineLog(const char *format, ...) {
     std::fputs(line.c_str(), stderr);
     const std::lock_guard<std::mutex> hold(g_traceLock);
     g_trace += line;
+}
+// A cut that left metal its tools take (2026-12-09; combineAt and the thread's head cut). OpenCascade's cut at 0.00001 mm
+// can drop a tool whole with no error or warning: the volume the tools share with the body asked with one exact Boolean,
+// and the result has to be short of the body by it, within 0.5 % (volumes of long free-form faces can be out by a
+// little; the faults seen are far past it). True when it isn't, said in the log with `what`.
+bool cutLeftOut(const TopoDS_Shape &body, const TopTools_ListOfShape &tools, const TopoDS_Shape &result, const char *what) {
+    GProp_GProps before, after;
+    BRepGProp::VolumeProperties(body, before);
+    BRepGProp::VolumeProperties(result, after);
+    const double scale = std::max(1.0, std::abs(before.Mass()));
+    TopTools_ListOfShape args;
+    args.Append(body);
+    BRepAlgoAPI_Common shared;
+    shared.SetArguments(args);
+    shared.SetTools(tools);
+    shared.SetRunParallel(true);
+    shared.Build();
+    if (!shared.IsDone() || shared.HasErrors())
+        return false;
+    GProp_GProps g;
+    BRepGProp::VolumeProperties(shared.Shape(), g);
+    const double want = before.Mass() - g.Mass();
+    if (!(after.Mass() > want + 5e-3 * scale))
+        return false;
+    engineLog("engine: %s with %d tool(s): %.4f mm3 left, but the tools share %.4f of the body's %.4f (%.4f should be left); not used\n",
+              what, tools.Extent(), after.Mass(), g.Mass(), before.Mass(), want);
+    return true;
 }
 // Freed memory handed back to the system (owner, 2026-11-24: "reduce the peak usage all together"). The allocator
 // keeps what's freed for the next ask, so a finished step's scratch went on counting against the machine (and the memory
@@ -398,9 +448,63 @@ static std::pair<long, long> memoryMb() {
 // points on the first face that holds it. A seam (where a cylinder's surface wraps round onto itself)
 // is no edge to the user: left out, as in Fusion. Needs the shape meshed (edges without a drawn line
 // are left out too). Shared by mesh() and reach(), so a picked edge is always the same edge.
-struct ShownEdge { TopoDS_Edge edge; TopoDS_Face face; };
+// An edge OpenCascade cut in two only where a round face's seam ends on it (a cone's base circle, the line a
+// thread runs into a bevel along) is one edge to the user, as in Lite and Fusion (owner, 2026-12-02: "the edges
+// at the base of those chamfers not being all one"): `pieces` holds every part in order along it, `edge` the first.
+struct ShownEdge {
+    TopoDS_Edge edge;
+    TopoDS_Face face;
+    std::vector<TopoDS_Edge> pieces;    // the parts along it in order (just `edge` when it is one)
+};
+
+namespace {
+// The point where two edges carry on as one: exactly two shown edges meet there (seams aside), on the same two faces,
+// going on the same way (tangent). Such a point is no corner: where a seam ends, or where one was before two faces of
+// a round surface were joined across it (a thread chamfer's, 2026-12-02: its edge along the flank left in two at the
+// old seam's end; Lite and Fusion have one).
+bool seamJoin(const TopoDS_Vertex &v, const TopTools_ListOfShape &edges, const TopTools_IndexedMapOfShape &seams,
+              const TopTools_IndexedDataMapOfShapeListOfShape &edgeFaces, TopoDS_Edge &a, TopoDS_Edge &b) {
+    TopTools_IndexedMapOfShape distinct;
+    for (const TopoDS_Shape &e : edges) {
+        if (BRep_Tool::Degenerated(TopoDS::Edge(e)))
+            return false;
+        if (!seams.Contains(e))
+            distinct.Add(e);
+    }
+    if (distinct.Extent() != 2 || distinct(1).IsSame(distinct(2)))
+        return false;
+    a = TopoDS::Edge(distinct(1));
+    b = TopoDS::Edge(distinct(2));
+    if (!edgeFaces.Contains(a) || !edgeFaces.Contains(b))
+        return false;
+    TopTools_IndexedMapOfShape fa, fb;
+    for (const TopoDS_Shape &f : edgeFaces.FindFromKey(a))
+        fa.Add(f);
+    for (const TopoDS_Shape &f : edgeFaces.FindFromKey(b))
+        fb.Add(f);
+    if (fa.Extent() != 2 || fb.Extent() != 2 || !fb.Contains(fa(1)) || !fb.Contains(fa(2)))
+        return false;
+    // Going on the same way: each edge's direction out of the point, opposite.
+    const gp_Pnt at = BRep_Tool::Pnt(v);
+    const auto outOf = [&](const TopoDS_Edge &e, gp_Vec &d) {
+        BRepAdaptor_Curve c(e);
+        gp_Pnt p0, p1;
+        gp_Vec t0, t1;
+        c.D1(c.FirstParameter(), p0, t0);
+        c.D1(c.LastParameter(), p1, t1);
+        const bool first = p0.Distance(at) <= p1.Distance(at);
+        d = first ? t0 : t1.Reversed();
+        return d.Magnitude() > 1e-12;
+    };
+    gp_Vec da, db;
+    if (!outOf(a, da) || !outOf(b, db))
+        return false;
+    return da.Normalized().Dot(db.Normalized()) < -std::cos(1e-6);
+}
+} // namespace
+
 std::vector<ShownEdge> shownEdges(const TopoDS_Shape &shape, TopTools_IndexedMapOfShape &seams) {
-    std::vector<ShownEdge> out;
+    std::vector<ShownEdge> each;
     TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
     TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
     for (int e = 1; e <= edgeFaces.Extent(); ++e) {
@@ -408,7 +512,13 @@ std::vector<ShownEdge> shownEdges(const TopoDS_Shape &shape, TopTools_IndexedMap
         if (BRep_Tool::Degenerated(edge) || edgeFaces(e).IsEmpty())
             continue;
         const TopoDS_Face &face = TopoDS::Face(edgeFaces(e).First());
-        if (BRep_Tool::IsClosed(edge, face)) {
+        // A seam: closed on its face with that face on both sides. A real edge between two faces can lie on a round
+        // face's seam line and be closed on it too (2026-12-03: a torus cut by a box side through its seam: its circle
+        // there was never drawn or pickable in Heavy; Lite and Fusion show it; parity item 5, suite model 6).
+        bool oneFace = true;
+        for (const TopoDS_Shape &f : edgeFaces(e))
+            oneFace = oneFace && f.IsSame(face);
+        if (oneFace && BRep_Tool::IsClosed(edge, face)) {
             seams.Add(edge);
             continue;
         }
@@ -416,16 +526,80 @@ std::vector<ShownEdge> shownEdges(const TopoDS_Shape &shape, TopTools_IndexedMap
         const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
         if (tri.IsNull() || BRep_Tool::PolygonOnTriangulation(edge, tri, loc).IsNull())
             continue;
-        out.push_back({edge, face});
+        each.push_back({edge, face, {edge}});
+    }
+    // Parts joined where a seam ends (or ended): chained, each chain one shown edge, in the order its first part came.
+    TopTools_IndexedMapOfShape index;
+    for (const ShownEdge &s : each)
+        index.Add(s.edge);
+    std::vector<std::vector<int>> next(each.size());
+    TopTools_IndexedDataMapOfShapeListOfShape vertexEdges;
+    TopExp::MapShapesAndAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, vertexEdges);
+    bool any = false;
+    for (int v = 1; v <= vertexEdges.Extent(); ++v) {
+        TopoDS_Edge a, b;
+        if (!seamJoin(TopoDS::Vertex(vertexEdges.FindKey(v)), vertexEdges(v), seams, edgeFaces, a, b))
+            continue;
+        const int ia = index.FindIndex(a) - 1, ib = index.FindIndex(b) - 1;
+        if (ia < 0 || ib < 0)
+            continue;
+        next[std::size_t(ia)].push_back(ib);
+        next[std::size_t(ib)].push_back(ia);
+        any = true;
+    }
+    if (!any)
+        return each;
+    std::vector<ShownEdge> out;
+    std::vector<bool> used(each.size(), false);
+    for (std::size_t i = 0; i < each.size(); ++i) {
+        if (used[i])
+            continue;
+        // Walk back to one end of the chain (or all the way round), then forward along it.
+        std::size_t start = i, from = SIZE_MAX;
+        for (std::size_t steps = 0; steps < each.size(); ++steps) {
+            const auto &n = next[start];
+            std::size_t go = SIZE_MAX;
+            for (int k : n)
+                if (std::size_t(k) != from) {
+                    go = std::size_t(k);
+                    break;
+                }
+            if (n.size() < 2 && steps > 0)
+                break;
+            if (n.empty() || go == SIZE_MAX || go == i)
+                break;
+            from = start;
+            start = go;
+        }
+        if (next[start].size() >= 2)
+            start = i;    // a ring: begin at the first part
+        ShownEdge joined = each[start];
+        joined.pieces.clear();
+        std::size_t at = start, prev = SIZE_MAX;
+        while (at != SIZE_MAX && !used[at]) {
+            used[at] = true;
+            joined.pieces.push_back(each[at].edge);
+            std::size_t go = SIZE_MAX;
+            for (int k : next[at])
+                if (std::size_t(k) != prev && !used[std::size_t(k)]) {
+                    go = std::size_t(k);
+                    break;
+                }
+            prev = at;
+            at = go;
+        }
+        out.push_back(std::move(joined));
     }
     return out;
 }
 
-// The shape's corners in the mesh's order: where two or more edges meet (a lone circle's start isn't one).
+// The shape's corners in the mesh's order: where two or more edges meet (a lone circle's start isn't one, nor
+// where a seam ends on an edge that goes on as one).
 std::vector<TopoDS_Vertex> shownCorners(const TopoDS_Shape &shape, const TopTools_IndexedMapOfShape &seams) {
     std::vector<TopoDS_Vertex> out;
-    TopTools_IndexedDataMapOfShapeListOfShape vertexEdges;
+    TopTools_IndexedDataMapOfShapeListOfShape vertexEdges, edgeFaces;
     TopExp::MapShapesAndAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, vertexEdges);
+    TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
     for (int v = 1; v <= vertexEdges.Extent(); ++v) {
         TopTools_IndexedMapOfShape distinct;
         bool closes = false;
@@ -434,11 +608,34 @@ std::vector<TopoDS_Vertex> shownCorners(const TopoDS_Shape &shape, const TopTool
             if (!BRep_Tool::Degenerated(TopoDS::Edge(edge)) && !seams.Contains(edge))
                 distinct.Add(edge);
         }
+        TopoDS_Edge a, b;
+        if (distinct.Extent() == 2 && seamJoin(TopoDS::Vertex(vertexEdges.FindKey(v)), vertexEdges(v), seams, edgeFaces, a, b))
+            continue;
         // A cone's tip is a corner too (GB-053: to chamfer or round it), a sphere's pole isn't.
         if (distinct.Extent() >= 2 || (closes && chamfer::isTip(shape, vertexEdges.FindKey(v))))
             out.push_back(TopoDS::Vertex(vertexEdges.FindKey(v)));
     }
     return out;
+}
+
+// A shown edge as one wire, its parts in order (to walk along it as one curve). Null if they won't join.
+TopoDS_Wire shownWire(const ShownEdge &s) {
+    BRepBuilderAPI_MakeWire make;
+    for (const TopoDS_Edge &e : s.pieces.empty() ? std::vector<TopoDS_Edge>{s.edge} : s.pieces)
+        make.Add(e);
+    return make.IsDone() ? make.Wire() : TopoDS_Wire();
+}
+
+// A shown edge as one shape: the edge, or its parts together (to measure, project or check against).
+TopoDS_Shape shownShape(const ShownEdge &s) {
+    if (s.pieces.size() <= 1)
+        return s.edge;
+    BRep_Builder build;
+    TopoDS_Compound all;
+    build.MakeCompound(all);
+    for (const TopoDS_Edge &e : s.pieces)
+        build.Add(all, e);
+    return all;
 }
 
 // Every edge has its curve on each face it bounds. OpenCascade's face merge (ShapeUpgrade_UnifySameDomain)
@@ -463,6 +660,40 @@ static bool mergeable(const TopoDS_Shape &shape, bool noPoints = false) {
     return true;
 }
 
+// OpenCascade's check failed only because an edge still carries the drawing mesh of a face it bordered before
+// (BRepCheck_InvalidPolygonOnTriangulation): display data, not the shape. Hammer test 2026-12-07: a tilted collar
+// joined next to an earlier tilted shaft was refused for this alone (A2 of hammer-a-manifold); the shape was sound.
+// Any other complaint, on any part or in any face's context, still fails.
+static bool onlyStaleDrawing(const TopoDS_Shape &shape) {
+    const BRepCheck_Analyzer check(shape, true, refine::kParallelCheck);
+    bool stale = false;
+    const auto look = [&](const BRepCheck_ListOfStatus &list) {
+        for (BRepCheck_ListIteratorOfListOfStatus it(list); it.More(); it.Next()) {
+            if (it.Value() == BRepCheck_NoError)
+                continue;
+            if (it.Value() != BRepCheck_InvalidPolygonOnTriangulation)
+                return false;
+            stale = true;
+        }
+        return true;
+    };
+    for (TopAbs_ShapeEnum kind : {TopAbs_SOLID, TopAbs_SHELL, TopAbs_FACE, TopAbs_WIRE, TopAbs_EDGE, TopAbs_VERTEX}) {
+        TopTools_IndexedMapOfShape parts;
+        TopExp::MapShapes(shape, kind, parts);
+        for (int i = 1; i <= parts.Extent(); ++i) {
+            const Handle(BRepCheck_Result) &r = check.Result(parts(i));
+            if (r.IsNull())
+                continue;
+            if (!look(r->Status()))
+                return false;
+            for (r->InitContextIterator(); r->MoreShapeInContext(); r->NextShapeInContext())
+                if (!look(r->StatusOnShape()))
+                    return false;
+        }
+    }
+    return stale;
+}
+
 // Valid by OpenCascade's own check, and closed: no edge with a face on one side only (edges drawn
 // inside a face, where a round wall just touches a flat one, aren't such edges).
 // Also every shell closed (each edge shared by two of its faces), and no face marked internal or external
@@ -478,7 +709,7 @@ static bool soundSolid(const TopoDS_Shape &shape) {
     for (TopExp_Explorer s(shape, TopAbs_SHELL); s.More(); s.Next())
         if (!BRep_Tool::IsClosed(s.Current()))
             return false;
-    if (!BRepCheck_Analyzer(shape, true, true).IsValid())   // every piece checked on all cores (its standard parallel mode)
+    if (!BRepCheck_Analyzer(shape, true, refine::kParallelCheck).IsValid() && !onlyStaleDrawing(shape))   // every piece checked on all cores (its standard parallel mode)
         return false;
     ShapeAnalysis_Shell shells;
     shells.LoadShells(shape);
@@ -599,7 +830,24 @@ static bool describe(const TopoDS_Shape &shape, std::string &report) {
         box.Get(a[0], a[1], a[2], a[3], a[4], a[5]);
         char at[200];
         std::snprintf(at, sizeof at, "box (%.4f %.4f %.4f) to (%.4f %.4f %.4f)", a[0], a[1], a[2], a[3], a[4], a[5]);
-        return std::string(at);
+        std::string out(at);
+        if (part.ShapeType() == TopAbs_FACE) {   // which face: its kind, and its edges' (hammer test 2026-12-07)
+            static const char *const surfaces[] = {"flat", "cylinder", "cone", "sphere", "ring", "free-form", "free-form", "revolved",
+                                                   "extruded", "offset", "other"};   // GeomAbs_SurfaceType's order
+            const int t = int(BRepAdaptor_Surface(TopoDS::Face(part), false).GetType());
+            out += std::string(", a ") + surfaces[std::clamp(t, 0, 10)] + ", edges";
+            int wires = 0;
+            for (TopExp_Explorer w(part, TopAbs_WIRE); w.More(); w.Next())
+                ++wires;
+            for (TopExp_Explorer e(part, TopAbs_EDGE); e.More(); e.Next()) {
+                const GeomAbs_CurveType c = BRepAdaptor_Curve(TopoDS::Edge(e.Current())).GetType();
+                out += c == GeomAbs_Line ? " line" : c == GeomAbs_Circle ? " circle" : " free-form";
+                if (BRep_Tool::IsClosed(TopoDS::Edge(e.Current()), TopoDS::Face(part)))
+                    out += "(seam)";
+            }
+            out += ", " + std::to_string(wires) + " wire(s)";
+        }
+        return out;
     };
     int faces = 0, solids = 0, shells = 0, open = 0, inner = 0;
     for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next())
@@ -634,7 +882,7 @@ static bool describe(const TopoDS_Shape &shape, std::string &report) {
             }
         }
     add("shells %d, open shells %d, faces marked internal or external %d", shells, open, inner);
-    BRepCheck_Analyzer check(shape, true, true);
+    BRepCheck_Analyzer check(shape, true, refine::kParallelCheck);
     add("OpenCascade's check: %s", check.IsValid() ? "valid" : "INVALID");
     if (!check.IsValid()) {
         std::map<std::string, int> tally;
@@ -1012,6 +1260,134 @@ static bool pointInside(const TopoDS_Shape &solid, gp_Pnt &out) {
     return false;
 }
 
+// A face's exact surface (plane, cylinder, cone, sphere or torus; else Other), its plane's normal out of the solid.
+
+// Shared by exactShape and the triangles handed to Lite (shapeTriangles, 2026-12-01).
+// Points spread over a face on its own surface, with the normal out of the body at each (recognizeSurface,
+// 2026-12-03): a grid over its surface's parameters, only those inside the face kept (finer when few are).
+std::vector<std::array<double, 6>> sampleFacePoints(const TopoDS_Face &f, bool coarse) {
+    std::vector<std::array<double, 6>> out;
+    const BRepAdaptor_Surface a(f);
+    double u0, u1, v0, v1;
+    BRepTools::UVBounds(f, u0, u1, v0, v1);
+    BRepTopAdaptor_FClass2d inside(f, 1e-9);
+    const bool turned = f.Orientation() == TopAbs_REVERSED;
+    // Lines across the face both ways, each dense along itself (400 points) and 20 of them (more when few
+    // land inside), so a face pushed or turned along one way still has its section closely covered.
+    for (const int lines : coarse ? std::vector<int>{6, 24} : std::vector<int>{20, 80}) {
+        out.clear();
+        const int along = coarse ? 40 : 400;
+        std::vector<std::pair<double, double>> uv;
+        for (int i = 0; i <= lines; ++i)
+            for (int j = 0; j <= along; ++j) {
+                uv.push_back({u0 + (u1 - u0) * i / lines, v0 + (v1 - v0) * j / along});
+                uv.push_back({u0 + (u1 - u0) * j / along, v0 + (v1 - v0) * i / lines});
+            }
+        for (const auto &[u, v] : uv) {
+            if (inside.Perform(gp_Pnt2d(u, v)) != TopAbs_IN)
+                continue;
+            gp_Pnt p;
+            gp_Vec du, dv;
+            a.D1(u, v, p, du, dv);
+            gp_Vec n = du.Crossed(dv);
+            if (n.Magnitude() < 1e-12)
+                continue;
+            n.Normalize();
+            if (turned)
+                n.Reverse();
+            out.push_back({p.X(), p.Y(), p.Z(), n.X(), n.Y(), n.Z()});
+        }
+        if (out.size() >= (coarse ? 30u : 200u))
+            break;
+    }
+    return out;
+}
+
+ExactSurface exactSurfaceOf(const TopoDS_Face &face) {
+    const auto put = [](double *to, const gp_XYZ &v) { to[0] = v.X(), to[1] = v.Y(), to[2] = v.Z(); };
+    ExactSurface s;
+    try {
+        const BRepAdaptor_Surface a(face);
+        switch (a.GetType()) {
+        case GeomAbs_Plane: {
+            const gp_Pln p = a.Plane();
+            gp_Dir n = p.Axis().Direction();
+            if (!p.Position().Direct())   // a mirrored frame: its surface normal is the other way
+                n.Reverse();
+            if (face.Orientation() == TopAbs_REVERSED)
+                n.Reverse();
+            s.kind = ExactSurface::Plane;
+            put(s.c, p.Location().XYZ());
+            put(s.d, n.XYZ());
+            break;
+        }
+        case GeomAbs_Cylinder: {
+            const gp_Cylinder c = a.Cylinder();
+            s.kind = ExactSurface::Cylinder;
+            put(s.c, c.Location().XYZ());
+            put(s.d, c.Axis().Direction().XYZ());
+            s.r = c.Radius();
+            break;
+        }
+        case GeomAbs_Cone: {
+            const gp_Cone c = a.Cone();
+            gp_Dir d = c.Axis().Direction();
+            if (c.SemiAngle() < 0)
+                d.Reverse();
+            s.kind = ExactSurface::Cone;
+            put(s.c, c.Apex().XYZ());
+            put(s.d, d.XYZ());
+            s.half = std::abs(c.SemiAngle());
+            break;
+        }
+        case GeomAbs_Sphere: {
+            const gp_Sphere c = a.Sphere();
+            s.kind = ExactSurface::Sphere;
+            put(s.c, c.Location().XYZ());
+            s.r = c.Radius();
+            break;
+        }
+        case GeomAbs_Torus: {
+            const gp_Torus c = a.Torus();
+            s.kind = ExactSurface::Torus;
+            put(s.c, c.Location().XYZ());
+            put(s.d, c.Axis().Direction().XYZ());
+            s.R = c.MajorRadius();
+            s.r = c.MinorRadius();
+            break;
+        }
+        case GeomAbs_SurfaceOfRevolution: {
+            // A circle turned about an axis in its own plane is a torus (2026-12-05): Fit Curved Surfaces makes its
+            // rounds that way (meshsolid's surfaceOf, so the seam falls on the tube's far side). Told as one, both
+            // engines measure it as the true torus; anything else turned stays Other.
+            const Handle(Adaptor3d_Curve) basis = a.BasisCurve();
+            if (basis->GetType() != GeomAbs_Circle)
+                break;
+            const gp_Circ circle = basis->Circle();
+            const gp_Ax1 axis = a.AxeOfRevolution();
+            const gp_XYZ d = axis.Direction().XYZ(), n = circle.Axis().Direction().XYZ();
+            const gp_XYZ toCentre = circle.Location().XYZ() - axis.Location().XYZ();
+            const double along = toCentre.Dot(d);
+            const gp_XYZ foot = axis.Location().XYZ() + d * along;
+            const double R = (circle.Location().XYZ() - foot).Modulus(), r = circle.Radius();
+            const double tol = 1e-9 * std::max(1.0, R + r);
+            if (!(R > tol) || std::abs(n.Dot(d)) > 1e-9 || std::abs(toCentre.Dot(n)) > tol)
+                break;
+            s.kind = ExactSurface::Torus;
+            put(s.c, foot);
+            put(s.d, d);
+            s.R = R;
+            s.r = r;
+            break;
+        }
+        default:
+            break;
+        }
+    } catch (const Standard_Failure &) {
+    }
+    return s;
+}
+
 class HeavyEngine final : public GeometryEngine {
 public:
     // The exact shape of a body (stepTriangles: Lite's Import STEP reads through this engine, then lets it go).
@@ -1077,7 +1453,7 @@ public:
             return 0;
         std::string where;
         try {
-            const TopoDS_Face face = profileFace(profile, place, 0, where);
+            const TopoDS_Face face = wholeCircles(profileFace(profile, place, 0, where));
             if (face.IsNull())
                 return 0;
             where = "turning the face";
@@ -1102,6 +1478,60 @@ public:
             m_whyNot = "the profile couldn't be turned into a solid";
             return 0;
         }
+    }
+
+    // The profile's face with each whole circle (two halves, as profileFace makes it) one closed edge (2026-12-04):
+    // turned, the halves made two faces with circles between them (a torus of two halves); Fusion and Lite make one.
+    // The face as it was when there's none, or the face can't be made again.
+    static TopoDS_Face wholeCircles(const TopoDS_Face &face) {
+        if (face.IsNull())
+            return face;
+        const Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
+        std::vector<TopoDS_Wire> wires;
+        bool changed = false;
+        for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) {
+            const TopoDS_Wire wire = TopoDS::Wire(w.Current());
+            std::vector<TopoDS_Edge> edges;
+            for (TopExp_Explorer e(wire, TopAbs_EDGE); e.More(); e.Next())
+                edges.push_back(TopoDS::Edge(e.Current()));
+            if (edges.size() == 2) {
+                const BRepAdaptor_Curve a(edges[0]), b(edges[1]);
+                if (a.GetType() == GeomAbs_Circle && b.GetType() == GeomAbs_Circle) {
+                    const gp_Circ ca = a.Circle(), cb = b.Circle();
+                    if (ca.Location().Distance(cb.Location()) < 1e-9 && std::abs(ca.Radius() - cb.Radius()) < 1e-9) {
+                        // One circle the way the wire runs: its first half's direction at its start.
+                        gp_Pnt p;
+                        gp_Vec t;
+                        a.D1(a.FirstParameter(), p, t);
+                        if (edges[0].Orientation() == TopAbs_REVERSED)
+                            a.D1(a.LastParameter(), p, t), t.Reverse();
+                        const gp_Dir up = ca.Axis().Direction();
+                        const gp_Vec out(ca.Location(), p);
+                        const bool ccw = out.Crossed(t).Dot(gp_Vec(up)) > 0;
+                        gp_Ax2 ax(ca.Location(), ccw ? up : up.Reversed(), gp_Dir(out));
+                        const TopoDS_Edge one = BRepBuilderAPI_MakeEdge(gp_Circ(ax, ca.Radius())).Edge();
+                        wires.push_back(BRepBuilderAPI_MakeWire(one).Wire());
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            wires.push_back(wire);
+        }
+        if (!changed)
+            return face;
+        BRepBuilderAPI_MakeFace make(surf, wires[0], true);
+        for (std::size_t i = 1; i < wires.size() && make.IsDone(); ++i)
+            make.Add(wires[i]);
+        if (!make.IsDone())
+            return face;
+        ShapeFix_Face fix(make.Face());
+        fix.Perform();
+        const TopoDS_Face made = fix.Face();
+        GProp_GProps was, now;
+        BRepGProp::SurfaceProperties(face, was);
+        BRepGProp::SurfaceProperties(made, now);
+        return std::abs(was.Mass() - now.Mass()) < 1e-6 * std::max(1.0, std::abs(was.Mass())) ? made : face;
     }
 
     // The profile as one flat face on its plane, moved `from` along the plane's normal (GB-098: taken out of
@@ -1136,6 +1566,8 @@ public:
                 const Point2 &c = profile.centres[i][k % count];
                 return std::isnan(c.x) ? nullptr : &c;
             };
+            const bool sized = curved && i < profile.radii.size() && profile.radii[i].size() == count;
+            auto sizeOf = [&](std::size_t k) { return sized ? profile.radii[i][k % count] : std::nan(""); };
             const bool tagged = i < profile.onCurve.size() && profile.onCurve[i].size() == count && profile.along[i].size() == count;
             auto curveOf = [&](std::size_t k) { return tagged ? profile.onCurve[i][k % count] : -1; };
             auto alongOf = [&](std::size_t k) { return profile.along[i][k % count]; };
@@ -1145,9 +1577,14 @@ public:
             // Step k carries on what step k - 1 was on.
             auto continues = [&](std::size_t k) {
                 const std::size_t prev = k + count - 1;
+                // on one curve, to a ten-thousandth of a drawn step: a point the finder joined with a near copy's
+                // (two curves 0.0001 mm apart share their points) sits a hair off this curve's own sample, and
+                // its place comes out k - 0.000004 from one step and k from the next
                 if (curveOf(k) >= 0)
-                    return curveOf(k) == curveOf(prev) && std::abs(alongOf(prev).second - alongOf(k).first) < 1e-9;
-                return curveOf(prev) < 0 && same(centreOf(k), centreOf(prev));
+                    return curveOf(k) == curveOf(prev) && std::abs(alongOf(prev).second - alongOf(k).first) < 1e-4;
+                // one circle: its centre, and its radius when known (circles round one centre, as a thread's)
+                return curveOf(prev) < 0 && same(centreOf(k), centreOf(prev))
+                    && !(std::abs(sizeOf(k) - sizeOf(prev)) > 1e-9);
             };
             // Start where one run ends, so no arc or curve is cut in two at the loop's seam.
             std::size_t start = 0;
@@ -1213,6 +1650,8 @@ public:
             // An arc's radius, from its own samples: its ends can be where it crossed a line, which
             // lies on a sample step (a chord, inside the circle), not on the circle.
             auto radiusOf = [&](const Run &r) {
+                if (const double known = sizeOf(r.first); known > 0)
+                    return known;       // the sketch's own circle
                 double rad = 0;
                 for (std::size_t k = 0; k <= r.steps; ++k) {
                     const Point2 &p = loop[(r.first + k) % count];
@@ -1246,6 +1685,9 @@ public:
                     return {};
                 return new Geom2d_Line(gp_Pnt2d(p.x, p.y), gp_Dir2d(q.x - p.x, q.y - p.y));
             };
+            // How each corner was placed, for the log when an edge can't be made: as drawn (d), on a curve's own
+            // end (e), at the crossing found (x, n: of how many found), or none found near (0).
+            std::vector<std::string> placed(runCount, "d");
             for (std::size_t r = 0; r < runCount; ++r) {
                 const Run &before = runs[(r + runCount - 1) % runCount], &after = runs[r];
                 // Two lines meet where they were drawn; an arc meeting anything meets it on its circle
@@ -1254,11 +1696,21 @@ public:
                     continue;
                 if (before.curve < 0 && after.curve < 0 && offRun(before, corner[r]) < 1e-10 && offRun(after, corner[r]) < 1e-10)
                     continue;
+                // two stretches of one curve (split where something else meets it): its own point there, never
+                // the curve crossed with itself (209 "crossings" on a thread's runout, one taken at random)
+                if (before.curve >= 0 && before.curve == after.curve
+                    && flatCurve(after.curve)->Value(after.a).Distance(flatCurve(before.curve)->Value(before.b)) < 1e-7) {
+                    corner[r] = flatCurve(after.curve)->Value(after.a);
+                    placed[r] = "c";
+                    continue;
+                }
                 gp_Pnt2d mine = corner[r];
                 if (after.curve >= 0)
                     mine = flatCurve(after.curve)->Value(after.a);
                 else if (before.curve >= 0)
                     mine = flatCurve(before.curve)->Value(before.b);
+                if (mine.Distance(corner[r]) > 0)
+                    placed[r] = "e";
                 const Handle(Geom2d_Curve) g1 = pieceNear(before, true), g2 = pieceNear(after, false);
                 if (!g1.IsNull() && !g2.IsNull() && (mine.Distance(corner[r]) > 1e-9 || (before.curve < 0 && after.curve < 0))) {
                     Geom2dAPI_InterCurveCurve meet(g1, g2, 1e-10);
@@ -1281,11 +1733,13 @@ public:
                             closest = std::max(closest, std::hypot(q.x - p.x, q.y - p.y));
                         }
                     int chosen = 0;
+                    placed[r] = "0/" + std::to_string(meet.NbPoints()) + "/" + std::to_string(meet.NbSegments());
                     for (int m = 1; m <= meet.NbPoints(); ++m)
                         if (meet.Point(m).Distance(corner[r]) < closest) {
                             closest = meet.Point(m).Distance(corner[r]);
                             mine = meet.Point(m);
                             chosen = m;
+                            placed[r] = "x" + std::to_string(m) + "/" + std::to_string(meet.NbPoints()) + "/" + std::to_string(meet.NbSegments());
                         }
                     // Polished to the crossing itself (Newton on the two curves): the intersector's answer
                     // depends on the pieces it was handed, so two areas meeting at one crossing (a figure
@@ -1313,6 +1767,90 @@ public:
                         const gp_Pnt2d q1 = g1->Value(u), q2 = g2->Value(v);
                         if (q1.Distance(q2) < mine.Distance(corner[r]) + 1e-9 && q1.Distance(mine) < 1e-3 * (1 + closest))
                             mine = gp_Pnt2d((q1.X() + q2.X()) / 2, (q1.Y() + q2.Y()) / 2);
+                    } else {
+                        // No crossing: two pieces that touch (a thread's runout blending into its crest circle,
+                        // 2026-12-01) or run along each other (two copies of one circle, 0.00001 mm apart). The
+                        // corner goes where they come closest near the drawn one, when they touch there to
+                        // kProjectFit; left as drawn, it was a step's bow (0.006 mm) off the arc, and the edge
+                        // couldn't be made. Pieces already that close at the drawn corner (running along each
+                        // other) keep its place; else the least gap within a step either side of it (a coarse
+                        // look, then golden section).
+                        const auto onto = [](const Handle(Geom2d_Curve) &g, const gp_Pnt2d &p, gp_Pnt2d &out) {
+                            Geom2dAPI_ProjectPointOnCurve to(p, g);
+                            if (!to.NbPoints())
+                                return false;
+                            out = to.NearestPoint();
+                            return true;
+                        };
+                        // the whole pieces: where they touch can be several drawn steps on from the drawn corner
+                        const auto wholeOf = [&](const Run &n, const Handle(Geom2d_Curve) &nearIt) {
+                            return n.curve >= 0 ? flatCurve(n.curve) : nearIt;
+                        };
+                        const Handle(Geom2d_Curve) w1 = wholeOf(before, g1), w2 = wholeOf(after, g2);
+                        const auto gapAt = [&](const gp_Pnt2d &p1, gp_Pnt2d &p2) { return onto(w2, p1, p2) ? p1.Distance(p2) : 1e300; };
+                        gp_Pnt2d start;
+                        double lo = 0, hi = 0;
+                        if (onto(w1, corner[r], start)) {
+                            Geom2dAPI_ProjectPointOnCurve at(start, w1);
+                            const double u0 = at.LowerDistanceParameter();
+                            gp_Pnt2d p0;
+                            gp_Vec2d d0;
+                            w1->D1(u0, p0, d0);
+                            // as far as the two pieces next to it reach (they end where they touch, at the latest)
+                            double span = closest;
+                            for (const Run *n : {&before, &after}) {
+                                double along = 0;
+                                for (std::size_t k = 0; k < n->steps; ++k) {
+                                    const Point2 &u = loop[(n->first + k) % count], &v = loop[(n->first + k + 1) % count];
+                                    along += std::hypot(v.x - u.x, v.y - u.y);
+                                }
+                                span = std::max(span, along + closest);
+                            }
+                            const double reach = d0.Magnitude() > 0 ? span / d0.Magnitude() : 0;
+                            lo = u0 - reach;
+                            hi = u0 + reach;
+                            if (!w1->IsPeriodic()) {
+                                lo = std::max(lo, w1->FirstParameter());
+                                hi = std::min(hi, w1->LastParameter());
+                            }
+                            const auto gapOf = [&](double t) { gp_Pnt2d q; return gapAt(w1->Value(t), q); };
+                            // within the profile finder's join distance there already: running along each other (two
+                            // copies of one circle 0.00001 mm apart have their one true closest place anywhere round,
+                            // 18 mm away in the owner's sketch), the drawn corner stands; its vertex covers the gap
+                            if (gp_Pnt2d q; gapAt(start, q) <= 1e-4) {
+                                lo = hi = u0;       // no search
+                            }
+                            // coarse look first (the gap can have more than one dip over a step), then golden section
+                            // the dip nearest the drawn corner that comes within a step's bow, else the deepest
+                            const int looks = 256;
+                            double best = u0, bestGap = gapOf(u0), nearest = 1e300;
+                            std::vector<double> gaps(looks + 1);
+                            for (int k = 0; k <= looks && hi > lo; ++k)
+                                gaps[std::size_t(k)] = gapOf(lo + (hi - lo) * k / looks);
+                            for (int k = 0; k <= looks && hi > lo; ++k) {
+                                const double t = lo + (hi - lo) * k / looks, gp = gaps[std::size_t(k)];
+                                const bool dip = (k == 0 || gp <= gaps[std::size_t(k - 1)]) && (k == looks || gp <= gaps[std::size_t(k + 1)]);
+                                if (dip && gp < 1e-3 && std::abs(t - u0) < nearest) { nearest = std::abs(t - u0); best = t; bestGap = gp; }
+                                else if (nearest == 1e300 && gp < bestGap) { bestGap = gp; best = t; }
+                            }
+                            double a = std::max(lo, best - (hi - lo) / looks), b = std::min(hi, best + (hi - lo) / looks);
+                            const double phi = (std::sqrt(5.0) - 1) / 2;
+                            double x1 = b - phi * (b - a), x2 = a + phi * (b - a), f1 = gapOf(x1), f2 = gapOf(x2);
+                            for (int k = 0; k < 80 && b - a > 1e-15 * (1 + std::abs(a)); ++k) {
+                                if (f1 < f2) { b = x2; x2 = x1; f2 = f1; x1 = b - phi * (b - a); f1 = gapOf(x1); }
+                                else { a = x1; x1 = x2; f1 = f2; x2 = a + phi * (b - a); f2 = gapOf(x2); }
+                            }
+                            const double t = f1 < f2 ? x1 : x2;
+                            gp_Pnt2d q1 = w1->Value(t), q2;
+                            if (gapAt(q1, q2) <= omamake::kProjectFit) {
+                                mine = gp_Pnt2d((q1.X() + q2.X()) / 2, (q1.Y() + q2.Y()) / 2);
+                                placed[r] = "t";
+                            } else {
+                                char gapSaid[64];
+                                std::snprintf(gapSaid, sizeof gapSaid, ", closest %.2g mm %.2g from it", q1.Distance(q2), q1.Distance(corner[r]));
+                                placed[r] += gapSaid;
+                            }
+                        }
                     }
                 }
                 corner[r] = mine;
@@ -1326,16 +1864,33 @@ public:
                 const double reach = 2 * std::abs(profile.curves[std::size_t(run.curve)].scale);
                 auto onto = [&](const gp_Pnt2d &p, double u) {
                     Geom2dAPI_ProjectPointOnCurve to(p, whole, std::max(whole->FirstParameter(), u - reach), std::min(whole->LastParameter(), u + reach));
-                    return to.NbPoints() ? to.LowerDistanceParameter() : u;
+                    if (to.NbPoints() && to.LowerDistance() <= omamake::kProjectFit)
+                        return to.LowerDistanceParameter();
+                    // a corner moved further along than that (to where two pieces touch, several steps on):
+                    // on the whole curve, the foot nearest where it was
+                    Geom2dAPI_ProjectPointOnCurve all(p, whole);
+                    double best = to.NbPoints() ? to.LowerDistanceParameter() : u, bestGap = to.NbPoints() ? to.LowerDistance() : 1e300;
+                    for (int m = 1; m <= all.NbPoints(); ++m) {
+                        const double d = all.Distance(m), t = all.Parameter(m);
+                        if (d < bestGap - omamake::kProjectFit || (d <= omamake::kProjectFit && std::abs(t - u) < std::abs(best - u)))
+                            best = t, bestGap = d;
+                    }
+                    return best;
                 };
                 run.a = onto(corner[r], run.a);
                 run.b = onto(corner[(r + 1) % runCount], run.b);
             }
             const gp_Ax3 sheet(o.Translated(n * from), gp_Dir(n), gp_Dir(x));
             const gp_Pln pln(sheet);
+            // Corners that came together (a sliver's false corner moved onto where its two pieces touch): one
+            // vertex, and the piece between them, of no length now, left out below.
             std::vector<TopoDS_Vertex> vertex(runCount);
             for (std::size_t r = 0; r < runCount; ++r)
-                vertex[r] = BRepBuilderAPI_MakeVertex(ElSLib::Value(corner[r].X(), corner[r].Y(), pln)).Vertex();
+                vertex[r] = r > 0 && runCount > 2 && corner[r].Distance(corner[r - 1]) < 1e-9 ? vertex[r - 1]
+                    : BRepBuilderAPI_MakeVertex(ElSLib::Value(corner[r].X(), corner[r].Y(), pln)).Vertex();
+            if (runCount > 2 && corner[0].Distance(corner[runCount - 1]) < 1e-9 && !vertex[runCount - 1].IsSame(vertex[0]))
+                for (std::size_t r = runCount; r-- > 0 && corner[r].Distance(corner[0]) < 1e-9;)
+                    vertex[r] = vertex[0];
             auto at3 = [&](double u, double v) { return ElSLib::Value(u, v, pln); };
             // A corner where two pieces meet without an exact crossing sits on one of them, a hair
             // off the other: its vertex covers that miss, up to what the profile finder counts as
@@ -1349,6 +1904,8 @@ public:
             for (std::size_t r = 0; r < runCount; ++r) {
                 const Run &run = runs[r];
                 const TopoDS_Vertex &va = vertex[r], &vb = vertex[(r + 1) % runCount];
+                if (runCount > 2 && va.IsSame(vb))
+                    continue;           // of no length (above)
                 const gp_Pnt a = BRep_Tool::Pnt(va), b = BRep_Tool::Pnt(vb);
                 where = "loop " + std::to_string(i) + ", piece " + std::to_string(r) + " of " + std::to_string(runCount) + " ("
                     + (run.curve >= 0 ? "curve" : !run.centre ? "line" : run.steps == count ? "circle" : "arc") + ", "
@@ -1424,6 +1981,11 @@ public:
                         std::snprintf(said, sizeof said, ", radius %.6f, ends off it by %.2g and %.2g mm", rad,
                                       std::abs(a.Distance(circ.Location()) - rad), std::abs(b.Distance(circ.Location()) - rad));
                         where += said;
+                        // what it meets each end, and how that corner was placed
+                        const auto kindOf = [&](const Run &n) { return std::string(n.curve >= 0 ? "curve" : !n.centre ? "line" : "arc") + " of "
+                                                                       + std::to_string(n.steps) + " step(s)"; };
+                        where += "; meets " + kindOf(runs[(r + runCount - 1) % runCount]) + " (corner " + placed[r] + ") and "
+                            + kindOf(runs[(r + 1) % runCount]) + " (corner " + placed[(r + 1) % runCount] + ")";
                     }
                     for (const TopoDS_Vertex &v : {va, vb})
                         cover(v, ElCLib::Value(ElCLib::Parameter(circ, BRep_Tool::Pnt(v)), circ));
@@ -1546,10 +2108,18 @@ public:
         return it == m_bodies.end() ? 0 : loosest(it->second);
     }
 
+    // The body's volume as shown (2026-12-03), face by face from one point (the middle of its box). Gauss-Kronrod,
+    // span by span, on each face (1e-9): every test shape's true volume. The quick form, a fixed number of Gauss points
+    // a face, was 1 % high on a tapered ellipse (its sides are B-spline surfaces) and 0.13 mm3 off on a plane trimmed by
+    // a spline; the adaptive form (eps) 0.0015 % off a revolved spline while it said its error was 2e-16. Gauss-Kronrod
+    // over the whole shape at once (OpenCascade's own loop) took 82 s on a tapered spline and 34 s on the 22-shaft
+    // plate. Here 3 ms and 0.4 s. A face on a B-spline surface of over 100 spans, or edged by B-splines of over 100
+    // spans in all (a thread's long faces), takes the quick form: Gauss-Kronrod spends seconds on each and the quick
+    // one is within 3e-7 of the whole there (history/tools/probes/parity/volcheck, volface.cpp).
     double volume(BodyId body) const override {
-        GProp_GProps props;
-        BRepGProp::VolumeProperties(m_bodies.at(body), props);
-        return std::abs(props.Mass());
+        if (!m_bodies.count(body))
+            return 0;
+        return refine::preciseVolume(m_bodies.at(body));
     }
 
     BodyId merged(BodyId body) override {
@@ -1594,11 +2164,21 @@ public:
 
     std::vector<BodyId> pieces(BodyId body) override {
         std::vector<std::pair<double, TopoDS_Shape>> found;
+        int slivers = 0;
         for (TopExp_Explorer e(m_bodies.at(body), TopAbs_SOLID); e.More(); e.Next()) {
-            GProp_GProps props;
+            GProp_GProps props, skin;
             BRepGProp::VolumeProperties(e.Current(), props);
-            found.push_back({std::abs(props.Mass()), e.Current()});
+            BRepGProp::SurfaceProperties(e.Current(), skin, 1e-2);
+            const double v = std::abs(props.Mass()), a = std::abs(skin.Mass());
+            // a sliver piece never becomes a body (engine.h, withoutSlivers takes it out of this one)
+            if (v < kSliverVolume || (a > 0 && 2 * v / a < kSliverWidth)) {
+                ++slivers;
+                continue;
+            }
+            found.push_back({v, e.Current()});
         }
+        if (slivers)
+            engineLog("engine: body %llu: %d sliver piece(s) not made bodies\n", (unsigned long long)body, slivers);
         if (found.size() < 2)
             return {};
         std::stable_sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
@@ -1712,14 +2292,14 @@ public:
     }
 
     bool shadow(const std::vector<BodyId> &bodies, int face, const Placement &plane,
-                std::vector<std::vector<FlatPiece>> &loops, std::string &why) const override {
+                std::vector<std::vector<FlatPiece>> &loops, std::string &why, const std::vector<FlatCurve> &known) const override {
         std::vector<TopoDS_Shape> shapes;
-        try {
-            for (const BodyId b : bodies)
-                shapes.push_back(m_bodies.at(b));
-        } catch (const std::out_of_range &) {
-            why = "that body is gone";
-            return false;
+        for (const BodyId b : bodies) {
+            if (!m_bodies.count(b)) {
+                why = "that body is gone";
+                return false;
+            }
+            shapes.push_back(m_bodies.at(b));
         }
         if (face >= 0) {
             TopTools_IndexedMapOfShape faces;
@@ -1732,7 +2312,7 @@ public:
             shapes = {faces(face + 1)};
         }
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = projectexact::shadow(shapes, plane, loops, why);
+        const bool ok = projectexact::shadow(shapes, plane, loops, why, known);
         std::size_t pieces = 0;
         for (const auto &l : loops)
             pieces += l.size();
@@ -1764,7 +2344,10 @@ public:
             why = "that edge is gone";
             return false;
         }
-        return projectexact::edge(edges[std::size_t(index)].edge, plane, pieces, why);
+        for (const TopoDS_Edge &e : edges[std::size_t(index)].pieces)
+            if (!projectexact::edge(e, plane, pieces, why))
+                return false;
+        return true;
     }
 
     // How far along `way` (a unit vector) from `start` a face, edge or corner of a body lies, measured on
@@ -1818,7 +2401,7 @@ public:
             for (int side : {1, -1}) {
                 const gp_Pnt at = from.Translated(gp_Vec(dir) * (side * far));
                 const TopoDS_Face sheet = BRepBuilderAPI_MakeFace(gp_Pln(at, dir), -2 * far, 2 * far, -2 * far, 2 * far).Face();
-                BRepExtrema_DistShapeShape near(edges[std::size_t(index)].edge, sheet);
+                BRepExtrema_DistShapeShape near(shownShape(edges[std::size_t(index)]), sheet);
                 if (!near.IsDone() || near.NbSolution() == 0)
                     continue;
                 const double a = along(near.PointOnShape1(1));
@@ -1898,7 +2481,20 @@ public:
     // Fuzzy profile (owner, 2026-11-06; automatic since 2026-11-07): only when asked for (Extrude's second try,
     // after the whole extrude failed exactly), and only after this exact Boolean has failed too.
     BodyId combine(BodyId a, const std::vector<BodyId> &with, Combine op, double fuzzy) override {
-        const BodyId exact = combineAt(a, with, op, kTouching);
+        BodyId exact = combineAt(a, with, op, kTouching);
+        // Built but not sound with faces 0.00001 mm apart counted as touching: once more with nothing counted so
+        // (2026-12-08, the Varta cap: taking its fitted thread off to change it, the cut left the take-off cylinder's
+        // walls inside as loose faces at 0.00001 mm, and came out one sound solid with none).
+        // The same for a body given back unchanged though the tools reach it (2026-12-09, combineAt).
+        if (!exact && !omamake::stopAsked() && (m_whyNot == "the result wouldn't be a sound solid" || m_whyNot == kUnchangedWhy)) {
+            const std::string touchingWhy = m_whyNot;
+            exact = combineAt(a, with, op, 0.0);
+            if (exact)
+                engineLog("engine: built with nothing counted as touching: the 0.00001 mm one %s\n",
+                          touchingWhy == kUnchangedWhy ? "left metal its tools take" : "wasn't a sound solid");
+            else
+                m_whyNot = touchingWhy;
+        }
         if (exact || fuzzy <= kTouching || omamake::stopAsked())   // stopped (GB-089): no second Boolean
             return exact;
         const std::string exactWhy = m_whyNot;
@@ -1993,6 +2589,56 @@ public:
                 return keep(first);
             }
             TopoDS_Shape result = job->Shape();
+            // Changed by its history but not in volume (2026-12-09, the Varta cap's thread changed to M24 with a
+            // 48.2 mm countersink): OpenCascade's cut with faces 0.00001 mm apart taken as touching said done, no
+            // errors, no warnings, and gave the body back 9916.92 mm3 as it went in; the same cut with no such
+            // fuzz, or 0.000001 or 0.0001 mm, took 7302 mm3 away. Unchanged to a millionth is asked of the
+            // tools: a cut whose tools share volume with the body, or a join whose tools stick out of it, has
+            // to change it. Asked only then (one more Boolean, exact), so a good result costs one volume.
+            if (op != Combine::Intersect && !omamake::stopAsked()) {
+                GProp_GProps before, after;
+                BRepGProp::VolumeProperties(first, before);
+                BRepGProp::VolumeProperties(result, after);
+                const double scale = std::max(1.0, std::abs(before.Mass()));
+                if (std::abs(after.Mass() - before.Mass()) <= 1e-6 * scale) {
+                    std::unique_ptr<BRepAlgoAPI_BooleanOperation> ask;
+                    if (op == Combine::Cut)
+                        ask = std::make_unique<BRepAlgoAPI_Common>();   // what the tools share with the body
+                    else
+                        ask = std::make_unique<BRepAlgoAPI_Cut>();      // the tools less the body: what joins it
+                    TopTools_ListOfShape askArgs, askTools;
+                    if (op == Combine::Cut)
+                        askArgs = arguments, askTools = tools;
+                    else
+                        askArgs = tools, askTools = arguments;
+                    ask->SetArguments(askArgs);
+                    ask->SetTools(askTools);
+                    ask->SetRunParallel(true);
+                    ask->Build();
+                    if (ask->IsDone() && !ask->HasErrors()) {
+                        GProp_GProps g;
+                        BRepGProp::VolumeProperties(ask->Shape(), g);
+                        if (g.Mass() > 1e-4 * scale) {
+                            engineLog("engine: %s with %zu tool(s): came back %.4f mm3 as it went in (%.4f), though the tools %s %.4f mm3; not used\n",
+                                      names[int(op)], with.size(), after.Mass(), before.Mass(),
+                                      op == Combine::Cut ? "share" : "add", g.Mass());
+                            m_whyNot = kUnchangedWhy;
+                            return 0;
+                        }
+                    }
+                }
+            }
+            // One tool of several left out (2026-12-09, the same cap with a 60 mm countersink: its bore cut, its cone
+            // dropped whole at 0.00001 mm, 3220 mm3 left where an exact cut leaves 757; no error, no warning, and the
+            // cone's faces still not marked deleted in the Boolean's history). A cut with several tools (up to
+            // kCheckedTools, one more exact Boolean each time): the volume all the tools share with the body asked
+            // exactly, and the result has to be short of the body by it, within 0.5 % (volumes of long free-form
+            // faces can be out by a little; the faults seen are far past it).
+            if (op == Combine::Cut && with.size() > 1 && with.size() <= kCheckedTools && !omamake::stopAsked() &&
+                cutLeftOut(first, tools, result, names[int(op)])) {
+                m_whyNot = kUnchangedWhy;
+                return 0;
+            }
             if (const TopoDS_Shape exact = exactSections(result, first, tools); !exact.IsNull())
                 result = exact;
             if (omamake::stopAsked()) {     // GB-089: between the Boolean's own steps too
@@ -2007,7 +2653,16 @@ public:
             // and 0.00000001 rad, under 0.00001 in even across 20 ft. The full check runs once, on the merged result.
             const auto merging = std::chrono::steady_clock::now();
             TopoDS_Shape merged = result;
-            if (const TopoDS_Shape refined = refine::sameSurfaces(result); !refined.IsNull())
+            // A free-form face lying on a cylinder beside it (within 0.00001 mm) put on that very cylinder first, as the
+            // thread pieces do (2026-12-09: a Varta cap's thread cut whole, its groove floor on its relief bore's
+            // cylinder; the merge below then joined the floor's pieces into a spline 0.00015 mm off round, and the
+            // thread read as modified; Lite's is that one cylinder face). Same surface, one surface.
+            int onRounds = 0;
+            if (const TopoDS_Shape moved = refine::onShaftSurfaces(merged, &onRounds); !moved.IsNull()) {
+                merged = moved;
+                engineLog("engine: %s: %d free-form face(s) put on the cylinder they lie on\n", names[int(op)], onRounds);
+            }
+            if (const TopoDS_Shape refined = refine::sameSurfaces(merged); !refined.IsNull())
                 merged = refined;
             TopoDS_Shape unified = merged;
             if (mergeable(merged, m_chamfering)) {
@@ -2109,6 +2764,40 @@ public:
                         return keepSound(folded);
                     }
                 }
+            }
+            // Refused as unsound: merged again with the pieces of one free-form edge joined into one (OpenCascade's
+            // merge with its B-spline joining on; the usual merge leaves it off). Hammer test 2026-12-07: a 3/4-10
+            // shaft's foot bevel joined on split the crest strip's helix edges, and the strip came out
+            // BRepCheck_UnorientableShape, merged or not; joined back into whole helix edges it checked sound. Kept
+            // only if it passes every check above (sound, drawable, no looser than what went in).
+            if ((mergedFlaw == Flaw::Unsound || unmerged == Flaw::Unsound) && mergeable(merged, m_chamfering) && !omamake::stopAsked()) {
+                try {
+                    ShapeUpgrade_UnifySameDomain joinEdges(merged, true, true, true);
+                    joinEdges.SetLinearTolerance(kMergeLinear);
+                    joinEdges.SetAngularTolerance(kMergeAngular);
+                    joinEdges.Build();
+                    const TopoDS_Shape whole = joinEdges.Shape();
+                    if (!whole.IsNull() && refine::roundsDraw(whole) && flaw(whole) == Flaw::None) {
+                        say("done, faces in one surface merged and free-form edges in pieces joined (merged as usual it wasn't sound)");
+                        return keepSound(whole);
+                    }
+                    engineLog("engine: %s: merged with free-form edges joined, still not sound\n", names[int(op)]);
+                } catch (const Standard_Failure &) {
+                    engineLog("engine: %s: merging with free-form edges joined failed in OpenCascade\n", names[int(op)]);
+                }
+            }
+            if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP")) {   // probes only: a refused Boolean's inputs and result as files
+                static int n = 0;
+                const std::string at = std::string(dump) + "/refused-" + std::to_string(++n);
+                BRepTools::Write(first, (at + "-body.brep").c_str());
+                BRep_Builder b;
+                TopoDS_Compound all;
+                b.MakeCompound(all);
+                for (TopTools_ListIteratorOfListOfShape it(tools); it.More(); it.Next())
+                    b.Add(all, it.Value());
+                BRepTools::Write(all, (at + "-tools.brep").c_str());
+                BRepTools::Write(result, (at + "-result.brep").c_str());
+                engineLog("engine: refused %s dumped as %s-*.brep\n", names[int(op)], at.c_str());
             }
             {   // The refused result, described for the log (both forms).
                 std::string merged, unmergedReport;
@@ -2323,7 +3012,11 @@ public:
             it.angle = c.angle * M_PI / 180;
             it.id = c.edge;
             it.sweep = m_sweepEdges;
-            out.push_back(it);
+            // Every part of an edge cut only where a seam ends on it, each on its own same two faces.
+            for (const TopoDS_Edge &piece : shown[std::size_t(c.edge)].pieces) {
+                it.edge = piece;
+                out.push_back(it);
+            }
         }
         return out;
     }
@@ -2588,7 +3281,14 @@ public:
             const std::vector<ShownEdge> shown = edgesOf(body);
             if (edgeNumber < 0 || std::size_t(edgeNumber) >= shown.size())
                 return false;
-            BRepAdaptor_Curve c(shown[std::size_t(edgeNumber)].edge);
+            const ShownEdge &picked = shown[std::size_t(edgeNumber)];
+            const TopoDS_Wire wire = picked.pieces.size() > 1 ? shownWire(picked) : TopoDS_Wire();
+            if (picked.pieces.size() > 1 && wire.IsNull())
+                return false;
+            const std::unique_ptr<Adaptor3d_Curve> curve = picked.pieces.size() > 1
+                ? std::unique_ptr<Adaptor3d_Curve>(new BRepAdaptor_CompCurve(wire))
+                : std::unique_ptr<Adaptor3d_Curve>(new BRepAdaptor_Curve(picked.edge));
+            const Adaptor3d_Curve &c = *curve;
             const double first = c.FirstParameter(), last = c.LastParameter();
             length = GCPnts_AbscissaPoint::Length(c, first, last);
             const double inside = std::max(0.0, std::min(length, along));
@@ -2608,6 +3308,194 @@ public:
         } catch (const Standard_Failure &) {
             return false;
         }
+    }
+
+    // Exact faces and edges (ExactShape, 2026-11-27): straight off the solid's own surfaces and curves.
+    bool exactShape(BodyId body, ExactShape &out) const override {
+        if (!m_bodies.count(body))
+            return false;
+        out = ExactShape{};
+        const auto put = [](double *to, const gp_XYZ &v) { to[0] = v.X(), to[1] = v.Y(), to[2] = v.Z(); };
+        try {
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(m_bodies.at(body), TopAbs_FACE, faces);
+            for (int i = 1; i <= faces.Extent(); ++i) {
+                const TopoDS_Face face = TopoDS::Face(faces(i));
+                const ExactSurface s = exactSurfaceOf(face);
+                out.faces.push_back(s);
+            }
+            // How each edge joins the rest: its faces (the solid's own record of them) and its end vertices.
+            TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+            TopExp::MapShapesAndUniqueAncestors(m_bodies.at(body), TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+            TopTools_IndexedMapOfShape vertices;   // the corners found so far, by the solid's own vertex
+            const auto link = [&](const ShownEdge &shown, ExactCurve &e) {
+                std::vector<int> on;
+                for (const TopoDS_Edge &piece : shown.pieces.empty() ? std::vector<TopoDS_Edge>{shown.edge} : shown.pieces)
+                    if (const TopTools_ListOfShape *fs = edgeFaces.Seek(piece))
+                        for (const TopoDS_Shape &f : *fs)
+                            if (const int i = faces.FindIndex(f) - 1; i >= 0 && std::find(on.begin(), on.end(), i) == on.end())
+                                on.push_back(i);
+                std::sort(on.begin(), on.end());
+                for (std::size_t k = 0; k < 2 && k < on.size(); ++k)
+                    e.faces[k] = on[k];
+                if (e.closed)
+                    return;
+                // Its two end vertices: of the whole edge (parts joined where a seam ends: the first part's and the
+                // last's ends that no other part shares), each to the end a or b it sits at.
+                std::vector<TopoDS_Vertex> ends;
+                const std::vector<TopoDS_Edge> parts = shown.pieces.empty() ? std::vector<TopoDS_Edge>{shown.edge} : shown.pieces;
+                std::vector<TopoDS_Vertex> all;
+                for (const TopoDS_Edge &piece : parts) {
+                    TopoDS_Vertex v1, v2;
+                    TopExp::Vertices(piece, v1, v2);
+                    all.push_back(v1), all.push_back(v2);
+                }
+                for (const TopoDS_Vertex &v : all) {
+                    if (v.IsNull())
+                        continue;
+                    int seen = 0;
+                    for (const TopoDS_Vertex &w : all)
+                        seen += w.IsSame(v) ? 1 : 0;
+                    if (seen == 1)
+                        ends.push_back(v);
+                }
+                if (ends.size() != 2)
+                    return;
+                const gp_Pnt a(e.a[0], e.a[1], e.a[2]);
+                if (BRep_Tool::Pnt(ends[1]).Distance(a) < BRep_Tool::Pnt(ends[0]).Distance(a))
+                    std::swap(ends[0], ends[1]);
+                for (int k = 0; k < 2; ++k) {
+                    int i = vertices.FindIndex(ends[std::size_t(k)]);
+                    if (i == 0) {
+                        i = vertices.Add(ends[std::size_t(k)]);
+                        const gp_Pnt p = BRep_Tool::Pnt(ends[std::size_t(k)]);
+                        out.corners.push_back({p.X(), p.Y(), p.Z()});
+                    }
+                    e.corners[k] = i - 1;
+                }
+            };
+            for (const ShownEdge &shown : edgesOf(body)) {
+                ExactCurve e;
+                try {
+                    const BRepAdaptor_Curve a(shown.edge);
+                    put(e.a, a.Value(a.FirstParameter()).XYZ());
+                    put(e.b, a.Value(a.LastParameter()).XYZ());
+                    e.closed = BRep_Tool::IsClosed(shown.edge) || a.Value(a.FirstParameter()).Distance(a.Value(a.LastParameter())) < 1e-9;
+                    // Parts joined where a seam ends: the whole edge's two ends.
+                    if (shown.pieces.size() > 1)
+                        if (const TopoDS_Wire w = shownWire(shown); !w.IsNull()) {
+                            const BRepAdaptor_CompCurve all(w);
+                            put(e.a, all.Value(all.FirstParameter()).XYZ());
+                            put(e.b, all.Value(all.LastParameter()).XYZ());
+                            e.closed = all.Value(all.FirstParameter()).Distance(all.Value(all.LastParameter())) < 1e-9;
+                        }
+                    if (a.GetType() == GeomAbs_Line) {
+                        e.kind = ExactCurve::Line;
+                        put(e.c, a.Line().Location().XYZ());
+                        put(e.d, a.Line().Direction().XYZ());
+                    } else if (a.GetType() == GeomAbs_Circle) {
+                        e.kind = ExactCurve::Circle;
+                        put(e.c, a.Circle().Location().XYZ());
+                        put(e.d, a.Circle().Axis().Direction().XYZ());
+                        e.r = a.Circle().Radius();
+                    } else if (a.GetType() == GeomAbs_BSplineCurve && a.Degree() == 1 && a.NbPoles() == 2 && shown.pieces.size() == 1) {
+                        // A straight spline of two points (taper.cpp's line3d: a tapered box's slanted corner) is a line
+                        // (2026-12-03: it was "other"; Lite names it a line).
+                        const gp_Pnt p0 = a.Value(a.FirstParameter()), p1 = a.Value(a.LastParameter());
+                        if (p0.Distance(p1) > 1e-12) {
+                            e.kind = ExactCurve::Line;
+                            put(e.c, p0.XYZ());
+                            put(e.d, gp_Vec(p0, p1).Normalized().XYZ());
+                        }
+                    }
+                } catch (const Standard_Failure &) {
+                }
+                link(shown, e);
+                out.edges.push_back(e);
+            }
+        } catch (const Standard_Failure &) {
+            return false;
+        }
+        return true;
+    }
+
+    // Points on a shown edge's own curve (recognizeCurve, 2026-12-03): 513 evenly by its parameter, whole edge (parts
+    // joined where a seam ends as one), a to b as exactShape gives them.
+    std::vector<std::array<double, 3>> exactEdgePoints(BodyId body, std::size_t edge) const override {
+        std::vector<std::array<double, 3>> out;
+        if (!m_bodies.count(body))
+            return out;
+        try {
+            const std::vector<ShownEdge> shown = edgesOf(body);
+            if (edge >= shown.size())
+                return out;
+            const auto sample = [&](const Adaptor3d_Curve &a) {
+                const double t0 = a.FirstParameter(), t1 = a.LastParameter();
+                const int n = 512;
+                out.reserve(n + 1);
+                for (int i = 0; i <= n; ++i) {
+                    const gp_Pnt p = a.Value(t0 + (t1 - t0) * i / n);
+                    out.push_back({p.X(), p.Y(), p.Z()});
+                }
+            };
+            if (shown[edge].pieces.size() > 1) {
+                if (const TopoDS_Wire w = shownWire(shown[edge]); !w.IsNull())
+                    sample(BRepAdaptor_CompCurve(w));
+            } else {
+                sample(BRepAdaptor_Curve(shown[edge].edge));
+            }
+        } catch (const Standard_Failure &) {
+            out.clear();
+        }
+        return out;
+    }
+
+    // Points spread over a face on its own surface, with the normal out of the body at each (recognizeSurface,
+    // 2026-12-03): a grid over its surface's parameters, only those inside the face kept (finer when few are).
+    std::vector<std::array<double, 6>> exactFacePoints(BodyId body, std::size_t face, bool coarse) const override {
+        std::vector<std::array<double, 6>> out;
+        if (!m_bodies.count(body))
+            return out;
+        try {
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(m_bodies.at(body), TopAbs_FACE, faces);
+            if (face >= std::size_t(faces.Extent()))
+                return out;
+            out = sampleFacePoints(TopoDS::Face(faces(int(face) + 1)), coarse);
+        } catch (const Standard_Failure &) {
+            out.clear();
+        }
+        return out;
+    }
+
+    // Exactly how far each point is from the face (on its surface's nearest point when that lies inside the face, else
+    // from the bounded face itself).
+    std::vector<double> distancesToFace(BodyId body, std::size_t face, const std::vector<std::array<double, 3>> &pts) const override {
+        std::vector<double> out;
+        if (!m_bodies.count(body))
+            return out;
+        try {
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(m_bodies.at(body), TopAbs_FACE, faces);
+            if (face >= std::size_t(faces.Extent()))
+                return out;
+            const TopoDS_Face f = TopoDS::Face(faces(int(face) + 1));
+            ShapeAnalysis_Surface on(BRep_Tool::Surface(f));
+            BRepTopAdaptor_FClass2d inside(f, 1e-9);
+            for (const auto &q : pts) {
+                const gp_Pnt p(q[0], q[1], q[2]);
+                const gp_Pnt2d uv = on.ValueOfUV(p, 1e-10);
+                if (inside.Perform(uv) != TopAbs_OUT) {
+                    out.push_back(on.Gap());
+                    continue;
+                }
+                BRepExtrema_DistShapeShape d(BRepBuilderAPI_MakeVertex(p).Vertex(), f);
+                out.push_back(d.IsDone() ? d.Value() : -1);
+            }
+        } catch (const Standard_Failure &) {
+            out.clear();
+        }
+        return out;
     }
 
     std::vector<int> faceEdges(BodyId body, int faceNumber) const override {
@@ -2631,16 +3519,26 @@ public:
         struct End { TopoDS_Vertex v; gp_Vec out; };
         std::vector<std::array<End, 2>> ends(shown.size());
         for (std::size_t i = 0; i < shown.size(); ++i) {
-            BRepAdaptor_Curve c(shown[i].edge);
-            gp_Pnt p;
-            gp_Vec t0, t1;
-            c.D1(c.FirstParameter(), p, t0);
-            c.D1(c.LastParameter(), p, t1);
-            TopoDS_Vertex a, b;
-            TopExp::Vertices(shown[i].edge, a, b);
-            const bool forward = !a.IsNull() && BRep_Tool::Pnt(a).Distance(c.Value(c.FirstParameter())) < 1e-6;
-            const TopoDS_Vertex first = forward ? a : b, last = forward ? b : a;
-            ends[i] = {End{first, t0.Magnitude() > 1e-12 ? -t0.Normalized() : t0}, End{last, t1.Magnitude() > 1e-12 ? t1.Normalized() : t1}};
+            // Each part's two ends; of an edge in parts, only the ends no other part of it shares.
+            std::vector<End> all;
+            for (const TopoDS_Edge &piece : shown[i].pieces) {
+                BRepAdaptor_Curve c(piece);
+                gp_Pnt p;
+                gp_Vec t0, t1;
+                c.D1(c.FirstParameter(), p, t0);
+                c.D1(c.LastParameter(), p, t1);
+                TopoDS_Vertex a, b;
+                TopExp::Vertices(piece, a, b);
+                const bool forward = !a.IsNull() && BRep_Tool::Pnt(a).Distance(c.Value(c.FirstParameter())) < 1e-6;
+                const TopoDS_Vertex first = forward ? a : b, last = forward ? b : a;
+                all.push_back(End{first, t0.Magnitude() > 1e-12 ? -t0.Normalized() : t0});
+                all.push_back(End{last, t1.Magnitude() > 1e-12 ? t1.Normalized() : t1});
+            }
+            std::vector<End> outer;
+            for (const End &x : all)
+                if (x.v.IsNull() || std::count_if(all.begin(), all.end(), [&](const End &y) { return !y.v.IsNull() && y.v.IsSame(x.v); }) == 1)
+                    outer.push_back(x);
+            ends[i] = {outer.size() > 0 ? outer[0] : End{}, outer.size() > 1 ? outer[1] : End{}};
         }
         std::vector<char> in(shown.size(), 0);
         std::vector<int> todo;
@@ -2838,7 +3736,9 @@ public:
         };
         std::vector<One> ones;
         std::size_t made = 0;
-        for (const ThreadCut &c : cuts) {
+        std::vector<ThreadCut> own(cuts);   // Extending's tooth ends set from each site (engine.h)
+        ones.reserve(own.size());
+        for (ThreadCut &c : own) {
             if (c.profile.size() < 3 || c.pitch <= 0)
                 return false;
             const std::optional<std::pair<bool, ThreadSite>> got = readSite(solid, c.face, c.fromEnd);
@@ -2848,6 +3748,7 @@ public:
             if (!ok || !s.internal || c.radiusTo > s.radius + 1e-7 || (c.boreRadius > s.radius + 1e-7 && c.from > 1e-7) ||
                 (c.boreTopRadius > 0 && c.from > 1e-7) || c.clearRadius > 0 || (c.headTo > 0 && c.headTo < c.from - 1e-7))
                 return false;
+            threadTaperEnds(c, s);
             bool fresh = false;
             ones.push_back({s, &c, threadInsert(s, c, fresh)});
             if (!ones.back().insert)
@@ -2945,8 +3846,9 @@ public:
     std::shared_ptr<const Mesh> threadInsert(const ThreadSite &site, const ThreadCut &c, bool &fresh) {
         std::string key;
         char b[64];
-        for (const double v : {site.radius, site.length, double(site.openStart), double(site.openEnd), c.radiusTo, c.pitch, double(c.starts),
-                               double(c.leftHand), c.from, c.to, c.boreRadius, c.boreTopRadius, c.headTo, c.clearRadius}) {
+        for (const double v : {double(c.modeled), site.radius, site.length, double(site.openStart), double(site.openEnd), c.radiusTo, c.pitch, double(c.starts),
+                               double(c.leftHand), c.from, c.to, c.boreRadius, c.boreTopRadius, c.headTo, c.clearRadius,
+                               double(c.stops[0]), c.stopAt[0], c.stopFade[0], double(c.stops[1]), c.stopAt[1], c.stopFade[1]}) {
             std::snprintf(b, sizeof b, "%.9g,", v);
             key += b;
         }
@@ -2965,8 +3867,16 @@ public:
         const double past0 = s.openStart ? -1 : 0, past1 = s.openEnd ? len + 1 : len;
         const double from = std::max(0.0, c.from), to = std::min(len, c.to > 0 ? c.to : len);
         const bool bored = c.boredToStart();
-        const double trimFrom = from < 1e-7 && s.openStart ? -lead : bored ? from - lead : from < 1e-7 ? kThreadShort * c.pitch : from;
-        const double trimTo = to > len - 1e-7 && s.openEnd ? len + lead : to > len - 1e-7 ? to - kThreadShort * c.pitch : to;
+        // The quick preview's grooves know no tooth stop: they start where the tooth does (square there; the exact
+        // tapered end drawn moments later). Cut from the open end, Start showed no change (owner, 2026-12-10).
+        double trimFrom = from < 1e-7 && s.openStart ? -lead : bored ? from - lead : from < 1e-7 ? (c.reachEnd[0] ? 0.0 : kThreadShort * c.pitch) : from;
+        if (c.stops[0] && c.reachEnd[0])
+            trimFrom = std::max(trimFrom, c.stopAt[0]);
+        const double trimTo = to > len - 1e-7 && s.openEnd ? len + lead : to > len - 1e-7 ? (c.reachEnd[1] ? to : to - kThreadShort * c.pitch) : to;
+        if (!c.modeled) {   // CNC: no grooves to draw quickly; the exact build (no grooves either) is quick itself
+            engineLog("thread: instant: CNC thread, nothing modelled: none\n");
+            return nullptr;
+        }
         double rOut = 0;
         for (const auto &p : c.profile)
             rOut = std::max(rOut, p.x);
@@ -2975,12 +3885,25 @@ public:
         const auto cylinder = [&](double r, double z0, double z1) {
             return manifold::Manifold::Cylinder(z1 - z0, r, -1, round).Translate({0, 0, z0});
         };
-        manifold::Manifold cutter = cylinder(c.radiusTo > 0 ? c.radiusTo : s.radius, past0, past1);
-        if (bored)
-            cutter = cutter + cylinder(c.boreRadius, past0, from);
-        const thread::GrooveMesh grooves = thread::grooveTriangles(s, c, trimFrom, trimTo, 0, rOut * (1 - std::cos(M_PI / (12 * previewDensity()))));
-        for (const thread::Triangles &t : grooves.starts)
-            cutter = cutter + manifoldOf(t).TrimByPlane({0, 0, 1}, trimFrom).TrimByPlane({0, 0, -1}, -trimTo);
+        manifold::Manifold cutter;
+        if (c.stops[0] || c.stops[1]) {
+            // A tooth that stops (the Thread tool's Taper and Extending, Fit's): Lite's shapes for it, its tapered ends
+            // and the grooves' floor on past them as they'll be made (owner, 2026-12-10: cut off flat at Start, the
+            // quick look showed a thin sliver of tooth running round to nothing, or the crest's size above Start).
+            std::string whyQuick;
+            cutter = lite::threadCutter(s, c, whyQuick);
+            if (cutter.IsEmpty()) {
+                engineLog("thread: instant: its tooth's stops couldn't be drawn (%s): none\n", whyQuick.c_str());
+                return nullptr;
+            }
+        } else {
+            cutter = cylinder(c.radiusTo > 0 ? c.radiusTo : s.radius, past0, past1);
+            if (bored)
+                cutter = cutter + cylinder(c.boreRadius, past0, from);
+            const thread::GrooveMesh grooves = thread::grooveTriangles(s, c, trimFrom, trimTo, 0, rOut * (1 - std::cos(M_PI / (12 * previewDensity()))));
+            for (const thread::Triangles &t : grooves.starts)
+                cutter = cutter + manifoldOf(t).TrimByPlane({0, 0, 1}, trimFrom).TrimByPlane({0, 0, -1}, -trimTo);
+        }
         const double step = 0.01;
         const manifold::Manifold clip = cylinder(s.radius * 1.002 + 0.02, -1, len + 1) +
                                         cylinder(reach + 1, s.openStart ? step : -1, s.openEnd ? len - step : len + 1);
@@ -3031,12 +3954,12 @@ public:
         TopExp::MapShapes(m_bodies.at(body), TopAbs_FACE, faces);
         // A time limit of its own (2026-11-20: a 4-12 UN with the 3D printing fit ran its cut up to 5 GB): the
         // Boolean asks it through its break check, gives up and nothing is changed.
-        const StopScope limit(kThreadSeconds * omamake::machineSlowness());   // longer on a slower machine (cores.h)
-        static const bool saidLimit = [] {
-            std::fprintf(stderr, "thread: time limit %.0f s on this machine\n", kThreadSeconds * omamake::machineSlowness());
-            return true;
-        }();
-        (void)saidLimit;
+        // Longer on a slower machine, or on this one running slower now (battery saving; cores.h timeLimitScale).
+        double scoreNow = 0;
+        const double scale = omamake::timeLimitScale(&scoreNow);
+        const StopScope limit(kThreadSeconds * scale);
+        engineLog("thread: time limit %.0f s (processor now %.0f, at first start %.0f)\n", kThreadSeconds * scale, scoreNow,
+                  omamake::machineCpuScore());
         std::vector<TopoDS_Shape> fills, cutsAway;
         struct Site { ThreadSite s; const ThreadCut *c; double trimFrom, trimTo; std::vector<TopoDS_Shape> away; };
         std::vector<Site> sites;
@@ -3054,10 +3977,13 @@ public:
             const std::size_t awayFrom = cutsAway.size(), fillFrom = fills.size();
             // Read as the picks read it (kept: 88 holes read afresh at Done, each building the body's edge map
             // again, were 4.9 s of 12); a face that isn't a site read again for its reason.
-            if (const auto got = readSite(m_bodies.at(body), c.face, c.fromEnd); got && got->first)
+            if (c.siteGiven)
+                s = c.site;
+            else if (const auto got = readSite(m_bodies.at(body), c.face, c.fromEnd); got && got->first)
                 s = got->second;
             else if (!thread::site(m_bodies.at(body), TopoDS::Face(faces(c.face + 1)), c.fromEnd, s, why))
                 return 0;
+            threadTaperEnds(c, s);   // Extending's tooth ends, from the site (engine.h)
             // A shaft's thread outline past its outside (the standard's outline runs 1.6 mm past a 1-8 UNC's) cuts
             // only air there: cut back to a tenth of a pitch past the outside, the same thread. Everything sized
             // from it (the sleeve, the face-by-face tool's wall, the cell) then stays near its own shaft; at the full
@@ -3087,7 +4013,11 @@ public:
             if (c.radiusTo > 0 && std::abs(c.radiusTo - s.radius) > 1e-7) {
                 if (s.internal) {
                     fills.push_back(thread::cylinder(s, s.radius, 0, len));
-                    cutsAway.push_back(thread::cylinder(s, c.radiusTo, past0, past1));
+                    // CNC: the tap drill only down to the thread's end, the hole its own size past it (owner, 2026-12-10)
+                    const double drillTo = !c.modeled && c.to > 1e-7 && c.to < len - 1e-7 ? c.to : -1;
+                    cutsAway.push_back(thread::cylinder(s, c.radiusTo, past0, drillTo > 0 ? drillTo : past1));
+                    if (drillTo > 0)
+                        cutsAway.push_back(thread::cylinder(s, s.radius, drillTo, past1));
                 }
             }
             if (!s.internal) {
@@ -3153,8 +4083,15 @@ public:
                 const double hd = c.headEnd();
                 phaseFrom = hd - (rTop + 0.05 - c.boreRadius) * hd / (c.boreTopRadius - c.boreRadius);
             }
-            double trimFrom = from < 1e-7 && s.openStart ? -lead : bored ? phaseFrom - lead : from < 1e-7 ? kThreadShort * c.pitch : from;
-            double trimTo = to > len - 1e-7 && s.openEnd ? len + lead : to > len - 1e-7 ? to - kThreadShort * c.pitch : to;
+            // A clearance bore exactly on the grooves' floor (a relief at the root, 2026-12-08, Fit's threads): the
+            // grooves stop where it ends, the two meeting at an edge (run on into it, each floor lay on the bore's own
+            // surface and the bore's cut kept 106 mm3 of it as metal).
+            const bool onFloor = bored && c.clearRadius > 0 && std::abs(c.clearRadius - omamake::threadProfileTop(c)) < 1e-9;
+            // A tooth stopping at its start with the floor on to that end (Fit's, the Thread tool's Taper): cut from the open
+            // end, the stop inside the cut (2026-12-10: trimmed at Start, the tapering tooth was split off).
+            double trimFrom = (from < 1e-7 || (c.stops[0] && c.reachEnd[0])) && s.openStart ? -lead : onFloor ? from : bored ? phaseFrom - lead
+                            : from < 1e-7 ? (c.reachEnd[0] ? 0.0 : kThreadShort * c.pitch) : from;
+            double trimTo = to > len - 1e-7 && s.openEnd ? len + lead : to > len - 1e-7 ? (c.reachEnd[1] ? to : to - kThreadShort * c.pitch) : to;
             if (!s.internal) {   // run up to a runout groove: the thread ends at its wall (they only touch)
                 const thread::ShaftEnds e = thread::shaftEnds(s, c);
                 if (e.runout[0])
@@ -3162,8 +4099,14 @@ public:
                 if (e.runout[1])
                     trimTo = len - c.runoutWidth;
             }
-            engineLog("thread: %s, radius %.4f mm, %.4f long, pitch %.4f x%d, to %.4f mm\n", s.internal ? "hole" : "shaft",
-                      s.radius, len, c.pitch, c.starts, c.radiusTo);
+            if (!c.modeled) {   // CNC (owner, 2026-12-10): nothing to thread; bores, heads and ends cut as they are
+                trimTo = trimFrom - 1;
+                engineLog("thread: CNC thread, nothing modelled: drilled to %.4f mm%s\n", c.radiusTo,
+                          s.internal && c.to > 1e-7 && c.to < len - 1e-7 ? " down to the thread's end" : "");
+            }
+            engineLog("thread: %s, radius %.4f mm, %.4f long, pitch %.4f x%d, to %.4f mm; start (%.4f, %.4f, %.4f) along (%.4f, %.4f, %.4f), seam (%.6f, %.6f, %.6f)\n",
+                      s.internal ? "hole" : "shaft", s.radius, len, c.pitch, c.starts, c.radiusTo, s.axisPoint[0], s.axisPoint[1], s.axisPoint[2],
+                      s.axisDir[0], s.axisDir[1], s.axisDir[2], s.seamDir[0], s.seamDir[1], s.seamDir[2]);
             sites.push_back({s, &c, trimFrom, trimTo, std::vector<TopoDS_Shape>(cutsAway.begin() + long(awayFrom), cutsAway.end())});
             siteFills.emplace_back(fills.begin() + long(fillFrom), fills.end());
             siteJoins.push_back(std::move(siteJoin));
@@ -3198,14 +4141,29 @@ public:
             BRepGProp::VolumeProperties(m_bodies.at(id), g);
             return g.Mass();
         };
+        double tryStart = 0;   // the whole cut's try (below): the grooves started there first
         const auto groove = [&](bool holes) {
         for (std::size_t k = 0; made && k < sites.size(); ++k) {
             [[maybe_unused]] const auto &[s, c, trimFrom, trimTo, siteAway] = sites[k];
             if (s.internal != holes)
                 continue;
+            // A countersink (or a Start, an End) that leaves no thread at all (owner, 2026-12-09: "work like the real
+            // chamfer tool ... even until it disappears"): no grooves, the fill, bore and cone cut as they are. Lite's
+            // grooves() gives nothing there too (litethread.cpp); Heavy's called it "the thread has no shape".
+            if (!(trimTo > omamake::threadCutFrom(*c, s.internal, trimFrom))) {
+                engineLog("thread: %s %zu: nothing left to thread (from %.4f to %.4f mm): no grooves, the rest cut\n",
+                          s.internal ? "hole" : "shaft", k + 1, omamake::threadCutFrom(*c, s.internal, trimFrom), trimTo);
+                continue;
+            }
             const double before = volumeOf(now);
             bool cut = false;
-            for (const double turn : {0.0, 0.37, 0.71, 0.13, 0.53}) {
+            // Tried again (hammer test 2026-12-07): from where that try starts, not from 0 every time: the cut that
+            // follows went the same way on each try, three times over.
+            std::vector<double> turns{tryStart};
+            for (const double t : {0.0, 0.37, 0.71, 0.13, 0.53})
+                if (t != tryStart)
+                    turns.push_back(t);
+            for (const double turn : turns) {
                 if (stopAsked())
                     break;
                 std::string whyGroove;
@@ -3221,6 +4179,15 @@ public:
                     BRepGProp::VolumeProperties(t, gv);
                     holds += gv.Mass();
                     ids.push_back(keep(t));
+                }
+                if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP")) {   // probes only: the body and its grooves
+                    BRepTools::Write(shapeOf(now), (std::string(dump) + "/whole-body.brep").c_str());
+                    TopoDS_Compound all;
+                    BRep_Builder put;
+                    put.MakeCompound(all);
+                    for (const TopoDS_Shape &t : g)
+                        put.Add(all, t);
+                    BRepTools::Write(all, (std::string(dump) + "/whole-grooves.brep").c_str());
                 }
                 m_whyNot.clear();
                 const BodyId next = combine(now, ids, Combine::Cut, 0);
@@ -3282,9 +4249,12 @@ public:
                 if (a.s.internal != b.s.internal || !near(a.s.radius, b.s.radius) || !near(a.s.length, b.s.length) ||
                     a.s.openStart != b.s.openStart || a.s.openEnd != b.s.openEnd || !near(a.trimFrom, b.trimFrom) ||
                     !near(a.trimTo, b.trimTo) || !near(x.radiusTo, y.radiusTo) || !near(x.pitch, y.pitch) || x.starts != y.starts ||
-                    x.leftHand != y.leftHand || !near(x.from, y.from) || !near(x.to, y.to) || !near(x.boreRadius, y.boreRadius) || !near(x.boreTopRadius, y.boreTopRadius) || x.chamfer != y.chamfer ||
+                    x.leftHand != y.leftHand || x.modeled != y.modeled || !near(x.from, y.from) || !near(x.to, y.to) || !near(x.boreRadius, y.boreRadius) || !near(x.boreTopRadius, y.boreTopRadius) || x.chamfer != y.chamfer ||
                     !near(x.headTo, y.headTo) || !near(x.clearRadius, y.clearRadius) || x.ends != y.ends || !near(x.chamferSize, y.chamferSize) ||
-                    x.headJoin != y.headJoin || !near(x.joinSize, y.joinSize) || !near(x.runoutDepth, y.runoutDepth) || !near(x.runoutWidth, y.runoutWidth) ||
+                    x.headJoin != y.headJoin || !near(x.joinSize, y.joinSize) || !near(x.runoutDepth, y.runoutDepth) || !near(x.runoutWidth, y.runoutWidth) || x.reachEnd[0] != y.reachEnd[0] || x.reachEnd[1] != y.reachEnd[1] ||
+                    x.stops[0] != y.stops[0] || x.stops[1] != y.stops[1] || !near(x.stopAt[0], y.stopAt[0]) || !near(x.stopAt[1], y.stopAt[1]) ||
+                    !near(x.stopTurn[0], y.stopTurn[0]) || !near(x.stopTurn[1], y.stopTurn[1]) || !near(x.stopFade[0], y.stopFade[0]) ||
+                    !near(x.stopFade[1], y.stopFade[1]) || x.stopAtHeight[0] != y.stopAtHeight[0] || x.stopAtHeight[1] != y.stopAtHeight[1] ||
                     x.profile.size() != y.profile.size())
                     return false;
                 for (std::size_t i = 0; i < x.profile.size(); ++i)
@@ -3326,10 +4296,12 @@ public:
                     const ThreadCut &x = *one.c;
                     std::string key;
                     char b[64];
-                    for (const double v : {double(one.s.internal), one.s.radius, one.s.length, double(one.s.openStart), double(one.s.openEnd),
+                    for (const double v : {double(x.modeled), double(one.s.internal), one.s.radius, one.s.length, double(one.s.openStart), double(one.s.openEnd),
                                            one.trimFrom, one.trimTo, x.radiusTo, x.pitch, double(x.starts), double(x.leftHand), x.from, x.to,
                                            x.boreRadius, x.boreTopRadius, double(x.chamfer), x.headTo, x.clearRadius, double(x.ends), x.chamferSize,
-                                           double(x.headJoin), x.joinSize, x.runoutDepth, x.runoutWidth, double(one.away.size())}) {
+                                           double(x.headJoin), x.joinSize, x.runoutDepth, x.runoutWidth, double(x.reachEnd[0]), double(x.reachEnd[1]),
+                                           double(one.away.size()), double(x.stops[0]), x.stopAt[0], x.stopTurn[0], double(x.stops[1]), x.stopAt[1],
+                                           x.stopTurn[1], x.stopFade[0], x.stopFade[1], double(x.stopAtHeight[0]), double(x.stopAtHeight[1])}) {
                         std::snprintf(b, sizeof b, "%.12g,", v);
                         key += b;
                     }
@@ -3337,6 +4309,13 @@ public:
                         std::snprintf(b, sizeof b, "%.12g:%.12g,", q.x, q.y);
                         key += b;
                     }
+                    // Fit's anchored threads: the helix's start hangs on where the anchor sits (owner, 2026-12-06: the
+                    // M10 plate's second hole took the first's kept tool, its grooves 0.33 mm off).
+                    if (x.anchored)
+                        for (const double v : {x.anchor[0], x.anchor[1], x.anchor[2], one.s.axisPoint[0], one.s.axisPoint[1], one.s.axisPoint[2]}) {
+                            std::snprintf(b, sizeof b, "a%.12g,", v);
+                            key += b;
+                        }
                     return key;
                 };
                 std::vector<std::size_t> need;
@@ -3410,10 +4389,28 @@ public:
                     // so (into the memory guard under a 4.5 GB limit, Done failing), 1.3 GB in 8.5 s on one core, while
                     // the preview stays up. Fewer cores made no difference (2: 4.0 GB): OpenCascade's way of working
                     // side by side holds it all, however many.
-                    const bool everyCore = room > 2000 && need.size() == 1, chamferToo = room > 4000;
+                    // ... and that grows with the thread's length (2026-12-07: a 52 mm M12 x 1.5 shaft's, 35 turns, took
+                    // 3.3 GB on every core with 4.2 GB to spare, and the memory guard stopped it): 4 GB, or 125 MB a
+                    // turn and half again, whichever is more.
+                    // ... and with the groove's points (2026-12-08, a test hole's 11-point groove, 16.7 turns: 4.2 GB on
+                    // every core, 220 MB a turn; past the memory guard under a 3.6 GB limit with the chamfer on one core
+                    // too): 20 MB a turn for each of its points, 6 at least (the 35-turn M12's 125 MB a turn held).
+                    double turns = 0, perTurn = 0;
+                    for (const std::size_t f : need) {
+                        const Site &one = sites[firsts[f]];
+                        const double lead = one.c->pitch * std::max(1, one.c->starts);
+                        if (lead > 0) {
+                            const double t = (one.trimTo - one.trimFrom) / lead;
+                            turns = std::max(turns, t);
+                            perTurn = std::max(perTurn, 20.0 * std::max<double>(6, one.c->profile.size()));
+                        }
+                    }
+                    perTurn = std::max(perTurn, 125.0);
+                    const bool everyCore = room > std::max(2000.0, perTurn * turns) && need.size() == 1,
+                               chamferToo = room > std::max(4000.0, 1.5 * perTurn * turns);
                     thread::setParallel(everyCore, chamferToo);
-                    engineLog("thread: tool built on %s (%ld MB to spare)\n",
-                              everyCore ? (chamferToo ? "every core" : "every core, any chamfer on one") : "one core", room);
+                    engineLog("thread: tool built on %s (%ld MB to spare, %.1f turns)\n",
+                              everyCore ? (chamferToo ? "every core" : "every core, any chamfer on one") : "one core", room, turns);
                     std::vector<TopoDS_Shape> direct(need.size());
                     spread(int(need.size()), [&](int i) {
                         const Site &one = sites[firsts[need[std::size_t(i)]]];
@@ -3617,8 +4614,10 @@ public:
                     }
                     keepCachesInBudget();
                 }
-                if (stopAsked())
+                if (stopAsked()) {
                     toolsMade = false;
+                    engineLog("thread: stopped (%s) as its tools were made\n", stopWhy());
+                }
                 engineLog("thread: %zu kind(s) of tool, %zu made (%zu starts tried side by side), %zu kept from before, in %.2f s\n", firsts.size(),
                           need.size(), tries.size(), firsts.size() - need.size(),
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -3637,6 +4636,8 @@ public:
                 const auto whyNot = [&](const char *what) {
                     if (!stopAsked())   // stopped (a newer preview, the time limit): nothing more is tried
                         engineLog("thread: in pieces: %s; the whole body at once instead (memory %ld MB, peak %ld)\n", what, memoryMb().first, memoryMb().second);
+                    else
+                        engineLog("thread: in pieces: stopped (%s) at: %s\n", stopWhy(), what);
                     return TopoDS_Shape();
                 };
                 const auto boolean = [](Combine op, const TopoDS_Shape &a, const std::vector<TopoDS_Shape> &with) {
@@ -3654,6 +4655,10 @@ public:
                     job->SetUseOBB(true);
                     job->SetNonDestructive(true);
                     job->SetFuzzyValue(kTouching);
+                    // One core: OpenCascade's own parallel cut of the 22-shaft plate's one piece took 14 s on 3 cores
+                    // against 29 s on one, but went from 2.0 GB at its peak to past 4.7 GB, and the memory guard
+                    // stopped it at 3.6 and 5.5 GB limits alike (2026-12-02).
+                    job->SetRunParallel(false);
                     Handle(BreakCheck) breakCheck = new BreakCheck;
                     job->Build(breakCheck->Start());
                     if (stopAsked() || !job->IsDone() || job->HasErrors() || job->Shape().IsNull())
@@ -3671,9 +4676,13 @@ public:
                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), memoryMb().first, memoryMb().second);
                 };
                 const auto byPieces = [&]() -> TopoDS_Shape {
+                    // A thread too short to check by points (under 3.5 turns) is checked by volume instead (2026-12-09:
+                    // sent to the whole body at once, a tripod ring's 1.5-turn M22 hole's grooves crossed its bore and
+                    // OpenCascade's cut took nothing away at every fuzz, start and seam; here the hole is filled first
+                    // and its threaded hole cut, no groove crossing a wall, as every longer thread).
                     for (std::size_t f = 0; f < firsts.size(); ++f)
                         if (checks[firsts[f]].empty() && !(f < quickKinds.size() && quickKinds[f]))
-                            return whyNot("a thread too short to check by points");
+                            engineLog("thread: in pieces: kind %zu too short to check by points: checked by volume\n", f + 1);
                     // The holes filled, all in one join over the whole body, its faces merged (the filled hole's rim
                     // gone): every piece's ends then one flat face each, and pieces alike.
                     if (!apply(fills, Combine::Join))
@@ -3690,7 +4699,28 @@ public:
                             if (one.s.internal && one.c->boreRadius > 0 && one.c->from > 1e-7 && !one.away.empty())
                                 heads.push_back(one.away.back());
                         if (!heads.empty()) {
+                            const TopoDS_Shape before = whole;
                             whole = boolean(Combine::Cut, whole, heads);
+                            // Checked as combineAt's cuts are (cutLeftOut), done exactly when not right (2026-12-09: a
+                            // cap's 30 mm countersink dropped here at 0.00001 mm, 2565 mm3 where 2484 is right).
+                            if (!whole.IsNull() && heads.size() <= kCheckedTools && !stopAsked()) {
+                                TopTools_ListOfShape list;
+                                for (const TopoDS_Shape &h : heads)
+                                    list.Append(h);
+                                if (cutLeftOut(before, list, whole, "the heads' cut")) {
+                                    BRepAlgoAPI_Cut exact;
+                                    TopTools_ListOfShape args;
+                                    args.Append(before);
+                                    exact.SetArguments(args);
+                                    exact.SetTools(list);
+                                    exact.SetNonDestructive(true);
+                                    exact.Build();
+                                    whole = exact.IsDone() && !exact.HasErrors() && !cutLeftOut(before, list, exact.Shape(), "the heads' exact cut")
+                                                ? exact.Shape() : TopoDS_Shape();
+                                    if (!whole.IsNull())
+                                        engineLog("engine: the heads' cut built with nothing counted as touching\n");
+                                }
+                            }
                             if (whole.IsNull())
                                 return whyNot(stopAsked() ? "stopped" : "the counterbores couldn't be cut");
                         }
@@ -3973,6 +5003,18 @@ public:
                             manifold::Manifold cutter;
                             for (const std::size_t k : cells[g].sites) {
                                 const Site &one = sites[k];
+                                // A tooth that stops (Taper, Extending, Fit's): Lite's shapes for it, tapered ends and the
+                                // grooves' floor past them as they'll be made (owner, 2026-12-10: cut off flat, a thin
+                                // sliver of tooth ran round to nothing). Nothing: the usual quick cut below.
+                                if (one.s.internal && (one.c->stops[0] || one.c->stops[1])) {
+                                    std::string whyQuick;
+                                    const manifold::Manifold lite = lite::threadCutter(one.s, *one.c, whyQuick);
+                                    if (!lite.IsEmpty()) {
+                                        cutter = cutter + lite;
+                                        continue;
+                                    }
+                                    engineLog("thread: quick: its tooth's stops couldn't be drawn (%s): cut square\n", whyQuick.c_str());
+                                }
                                 for (const TopoDS_Shape &q : one.away)
                                     cutter = cutter + manifoldOf(q, lowPoly(one));
                                 cutter.NumTri();
@@ -3984,11 +5026,14 @@ public:
                                     if (const auto it = g_threadTools.find(keys[f]); it != g_threadTools.end())
                                         turn = it->second.turn;
                                 }
-                                const thread::GrooveMesh grooves = thread::grooveTriangles(one.s, *one.c, one.trimFrom, one.trimTo, turn, lowPoly(one));
+                                // No tooth stop in the quick grooves: they start where the tooth does (owner, 2026-12-10:
+                                // cut from the open end, the preview's Start never moved).
+                                const double quickFrom = one.c->stops[0] && one.c->reachEnd[0] ? std::max(one.trimFrom, one.c->stopAt[0]) : one.trimFrom;
+                                const thread::GrooveMesh grooves = thread::grooveTriangles(one.s, *one.c, quickFrom, one.trimTo, turn, lowPoly(one));
                                 const manifold::vec3 d(grooves.dir[0], grooves.dir[1], grooves.dir[2]);
                                 const double at = d.x * grooves.origin[0] + d.y * grooves.origin[1] + d.z * grooves.origin[2];
                                 for (const thread::Triangles &t : grooves.starts)
-                                    cutter = cutter + manifoldOf(t).TrimByPlane(d, at + one.trimFrom).TrimByPlane(-d, -(at + one.trimTo));
+                                    cutter = cutter + manifoldOf(t).TrimByPlane(d, at + quickFrom).TrimByPlane(-d, -(at + one.trimTo));
                             }
                             cutter.NumTri();
                             stage(1);
@@ -4102,11 +5147,39 @@ public:
                         mark("piece cut");
                         {   // a shaft's head bevel / fade joined back (each site's own, where it is)
                             std::vector<TopoDS_Shape> joinsHere;
-                            for (const std::size_t k : cells[g].sites)
+                            std::vector<gp_Pnt> insideHere;   // a point in each, metal once it's joined
+                            for (const std::size_t k : cells[g].sites) {
                                 for (const TopoDS_Shape &j : thread::bevelOutside(sites[k].s, *sites[k].c))
                                     joinsHere.push_back(j);
+                                for (const gp_Pnt &q : thread::bevelOutsidePoints(sites[k].s, *sites[k].c))
+                                    insideHere.push_back(q);
+                            }
                             if (!cut.IsNull() && !joinsHere.empty())
                                 cut = boolean(Combine::Join, cut, joinsHere);
+                            // Each bevel checked: joined all at once, OpenCascade left 4 of 22 out with no error
+                            // (owner, 2026-12-02: the left-hand shafts' base chamfer missing on the 22-shaft plate).
+                            // The ones missing joined again; still missing, the thread isn't made (never silent).
+                            const auto missing = [&] {
+                                std::vector<TopoDS_Shape> out;
+                                if (cut.IsNull() || insideHere.size() != joinsHere.size())
+                                    return out;
+                                BRepClass3d_SolidClassifier where(cut);
+                                for (std::size_t j = 0; j < joinsHere.size(); ++j) {
+                                    where.Perform(insideHere[j], 1e-7);
+                                    if (where.State() != TopAbs_IN)
+                                        out.push_back(joinsHere[j]);
+                                }
+                                return out;
+                            };
+                            if (const std::vector<TopoDS_Shape> again = missing(); !again.empty()) {
+                                engineLog("thread: piece %zu: %zu of %zu head bevel(s) left out of the join; joined again\n", g, again.size(), joinsHere.size());
+                                cut = boolean(Combine::Join, cut, again);
+                                if (const std::size_t still = missing().size(); still > 0) {
+                                    engineLog("thread: piece %zu: %zu head bevel(s) still left out after joining again\n", g, still);
+                                    trouble[g] = "a shaft's head bevel couldn't be joined on";
+                                    return false;
+                                }
+                            }
                         }
                         stage(0);
                         if (cut.IsNull()) {
@@ -4126,11 +5199,40 @@ public:
                             trouble[g] = "a cut changed the walls";
                             return false;
                         }
-                        // Checked at points: a groove's middle air, a tooth metal, the bore / turned size air.
-                        BRepClass3d_SolidClassifier where(cut);
-                        for (const thread::Probe &pr : probes) {
-                            where.Perform(gp_Pnt(pr.at[0], pr.at[1], pr.at[2]), 1e-7);
-                            if ((where.State() == TopAbs_OUT) != pr.air) {
+                        // Too short to check by points: by volume, the cut short of the piece by all its tools share
+                        // with it, asked exactly (cutLeftOut).
+                        if (probes.empty()) {
+                            TopTools_ListOfShape list;
+                            for (const TopoDS_Shape &q : toolsHere)
+                                list.Append(q);
+                            if (cutLeftOut(pieceOf[g], list, cut, "a short thread's piece cut")) {
+                                trouble[g] = "a thread didn't come out (checked by volume)";
+                                return false;
+                            }
+                        }
+                        // Checked at points: a groove's middle air, a tooth metal, the bore / turned size air. Shared out
+                        // over the cores, a finder of its own each (owner, 2026-12-02: 22 shafts' points one at a time
+                        // took 11 of the 30 s).
+                        {
+                            const int parts = std::max(1, std::min<int>(omamake::workCores(), int(probes.size() / 8)));
+                            std::atomic<bool> wrong{false};
+                            std::atomic<long> wrongAt{-1};   // which point, for the log (2026-12-09: never silent)
+                            spread(parts, [&](int part) {
+                                BRepClass3d_SolidClassifier where(cut);
+                                for (std::size_t i = std::size_t(part); i < probes.size() && !wrong; i += std::size_t(parts)) {
+                                    const thread::Probe &pr = probes[i];
+                                    where.Perform(gp_Pnt(pr.at[0], pr.at[1], pr.at[2]), 1e-7);
+                                    if ((where.State() == TopAbs_OUT) != pr.air)
+                                        wrongAt = long(i), wrong = true;
+                                }
+                                return true;
+                            });
+                            if (wrong) {
+                                if (wrongAt >= 0) {
+                                    const thread::Probe &pr = probes[std::size_t(wrongAt.load())];
+                                    engineLog("thread: piece %zu: point %ld of %zu at (%.5f %.5f %.5f) should be %s\n", g, wrongAt.load(), probes.size(),
+                                              pr.at[0], pr.at[1], pr.at[2], pr.air ? "air" : "metal");
+                                }
                                 trouble[g] = "a thread didn't come out (checked at points round it)";
                                 return false;
                             }
@@ -4139,16 +5241,50 @@ public:
                             return wallsKept(s) && loosest(s) <= allowed && !hasEmptyFace(s) && soundSolid(s);
                         };
                         stage(1);
-                        // Its own faces in one surface merged here, on its core (the walls left as they are).
+                        // Its own faces in one surface merged here, on its core, the walls left as they are (owner,
+                        // 2026-12-02: a shaft's head bevel came out three faces of one cone; merging the walls with the
+                        // rest failed the check below, and the whole merge was dropped).
+                        TopTools_IndexedMapOfShape wallMap;
+                        for (const TopoDS_Shape &w : wallsHere)
+                            wallMap.Add(w);
                         TopoDS_Shape merged = cut;
-                        if (const TopoDS_Shape refined = refine::sameSurfaces(cut); !refined.IsNull())
+                        // A crest the sweep made on the shaft's own cylinder (a part-length thread's) put on that very
+                        // cylinder first, so it joins the shaft as in Lite (owner, 2026-12-02: the thread tests).
+                        TopoDS_Shape onShaft = cut;
+                        int rebuiltCrests = 0;
+                        if (const TopoDS_Shape moved = refine::onShaftSurfaces(cut, &rebuiltCrests); !moved.IsNull()) {
+                            onShaft = moved;
+                            engineLog("thread: piece %zu: %d face(s) made by the sweep put on the shaft's own cylinder\n", g, rebuiltCrests);
+                        } else if (!refine::onShaftWhy().empty()) {   // never silent (2026-12-09)
+                            engineLog("thread: piece %zu: a face lying on a cylinder beside it left as it was: %s\n", g, refine::onShaftWhy().c_str());
+                        }
+                        if (const TopoDS_Shape refined = refine::sameSurfaces(onShaft, nullptr, nullptr, &wallMap); !refined.IsNull())
                             merged = refined;
+                        if (!refine::lastWhy().empty())   // never silent (a head bevel left in two, 2026-12-02)
+                            engineLog("thread: piece %zu: merging faces of one surface: %s\n", g, refine::lastWhy().c_str());
+                        if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP")) {   // probes only: after sameSurfaces
+                            BRepTools::Write(merged, (std::string(dump) + "/same-" + std::to_string(g) + ".brep").c_str());
+                            engineLog("thread: dump: piece %zu sameSurfaces %s; mergeable %d\n", g, merged.IsSame(cut) ? "failed" : "done", int(mergeable(merged)));
+                        }
                         if (mergeable(merged))
-                            if (const TopoDS_Shape drawable = refine::unifyDrawable(merged, kMergeLinear, kMergeAngular); !drawable.IsNull() && sound(drawable))
+                            if (const TopoDS_Shape drawable = refine::unifyDrawable(merged, kMergeLinear, kMergeAngular, &wallMap); !drawable.IsNull() && sound(drawable))
                                 merged = drawable;
                         TopoDS_Shape use = cut;
                         if (!merged.IsSame(cut) && sound(merged))
                             use = merged;
+                        if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP")) {   // probes only: the piece cut, merged, kept
+                            BRepTools::Write(cut, (std::string(dump) + "/cut-" + std::to_string(g) + ".brep").c_str());
+                            BRepTools::Write(merged, (std::string(dump) + "/merged-" + std::to_string(g) + ".brep").c_str());
+                            BRep_Builder wb;
+                            TopoDS_Compound wallsOut;
+                            wb.MakeCompound(wallsOut);
+                            wb.Add(wallsOut, cut);
+                            for (const TopoDS_Shape &w : wallsHere)
+                                wb.Add(wallsOut, w);
+                            BRepTools::Write(wallsOut, (std::string(dump) + "/cutwalls-" + std::to_string(g) + ".brep").c_str());
+                            engineLog("thread: dump: piece %zu kept %s; %zu wall face(s)\n", g, use.IsSame(cut) ? "the cut as it was" : "the merged",
+                                      wallsHere.size());
+                        }
                         else if (!sound(cut)) {
                             trouble[g] = "a piece didn't check out sound";
                             return false;
@@ -4421,11 +5557,43 @@ public:
                     const auto merging = std::chrono::steady_clock::now();
                     TopoDS_Shape merged = refine::sameSurfaces(put, &united, &only);
                     const auto merged1 = std::chrono::steady_clock::now();
-                    if (merged.IsNull())
-                        return whyNot("the faces across the walls couldn't be merged");
+                    if (merged.IsNull())   // never silent (2026-12-09): its reason with it
+                        return whyNot((std::string("the faces across the walls couldn't be merged: ") + refine::lastWhy()).c_str());
                     if (freeForm && mergeable(merged))
                         if (const TopoDS_Shape drawable = refine::unifyDrawable(merged, kMergeLinear, kMergeAngular); !drawable.IsNull())
                             merged = drawable;
+                    // A wall that cut a neighbouring hole's wall in two (owner, 2026-12-02: a patch of the hole's wall left
+                    // as a face of its own next to every threaded shaft): our merge can't rebuild such a piece of a round
+                    // from its outline, OpenCascade's can. Those faces alone: every other face left exactly as it is (the
+                    // whole body's merge split a shaft's head bevel again); kept only if it checks out.
+                    if (!freeForm) {
+                        TopTools_IndexedMapOfShape split;
+                        TopTools_IndexedDataMapOfShapeListOfShape now;
+                        TopExp::MapShapesAndAncestors(merged, TopAbs_EDGE, TopAbs_FACE, now);
+                        for (int i = 1; i <= now.Extent(); ++i)
+                            if (seams.Contains(now.FindKey(i)) && now(i).Extent() == 2 && !now(i).First().IsSame(now(i).Last())
+                                && refine::oneSurface(TopoDS::Face(now(i).First()), TopoDS::Face(now(i).Last()))) {
+                                split.Add(now(i).First());
+                                split.Add(now(i).Last());
+                            }
+                        if (!split.IsEmpty() && mergeable(merged)) {
+                            // Their neighbours too (the plate's top round a hole: its rim left in two at the wall
+                            // otherwise, 2026-12-02); every other face left exactly as it is.
+                            TopTools_IndexedMapOfShape near;
+                            for (int i = 1; i <= split.Extent(); ++i)
+                                for (TopExp_Explorer e(split(i), TopAbs_EDGE); e.More(); e.Next())
+                                    if (now.Contains(e.Current()))
+                                        for (const TopoDS_Shape &f : now.FindFromKey(e.Current()))
+                                            near.Add(f);
+                            TopTools_IndexedMapOfShape rest;
+                            for (TopExp_Explorer f(merged, TopAbs_FACE); f.More(); f.Next())
+                                if (!split.Contains(f.Current()) && !near.Contains(f.Current()))
+                                    rest.Add(f.Current());
+                            if (const TopoDS_Shape drawable = refine::unifyDrawable(merged, kMergeLinear, kMergeAngular, &rest); !drawable.IsNull()
+                                && loosest(drawable) <= allowed && !hasEmptyFace(drawable) && soundSolid(drawable))
+                                merged = drawable;
+                        }
+                    }
                     // No line left where a wall was: no seam still between two faces of one plane.
                     {
                         TopTools_IndexedDataMapOfShapeListOfShape after;
@@ -4450,8 +5618,13 @@ public:
                         }
                     }
                     const auto checking = std::chrono::steady_clock::now();
-                    if (loosest(merged) > allowed || hasEmptyFace(merged) || !soundSolid(merged))
-                        return whyNot("put back, it didn't check out sound");
+                    if (const double loose = loosest(merged); loose > allowed || hasEmptyFace(merged) || !soundSolid(merged)) {
+                        if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP"))
+                            BRepTools::Write(merged, (std::string(dump) + "/putback.brep").c_str());
+                        return whyNot(loose > allowed ? ("put back, it didn't check out sound: an edge or corner " + std::to_string(loose) + " mm loose").c_str()
+                                      : hasEmptyFace(merged) ? "put back, it didn't check out sound: a face of no area"
+                                                             : "put back, it didn't check out sound: not a sound closed solid");
+                    }
                     const auto ms = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
                     engineLog("thread: in pieces: copies %.2f s, sew %.2f, solids %.2f, merge %.2f, after merge %.2f, check %.2f; memory %ld MB (peak %ld)\n", ms(pieces1, sewing),
                               ms(sewing, sewn), ms(sewn, merging), ms(merging, merged1), ms(merged1, checking), ms(checking, std::chrono::steady_clock::now()),
@@ -4474,6 +5647,13 @@ public:
                     const auto k0 = std::chrono::steady_clock::now();
                     now = keepSound(result);
                     engineLog("thread: kept (checked sound) in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - k0).count());
+                    // Probes only (OMAMAKE_THREAD_DUMP): the threaded body as kept, with its volume (2026-12-10).
+                    if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP"); dump && now) {
+                        static std::atomic<int> n{0};
+                        const std::string path = std::string(dump) + "/threaded-" + std::to_string(++n) + ".brep";
+                        BRepTools::Write(shapeOf(now), path.c_str());
+                        engineLog("thread: threaded body written to %s, volume %.4f (probe)\n", path.c_str(), refine::preciseVolume(shapeOf(now)));
+                    }
                     made = true;
                     engineLog("thread: %zu face(s) threaded in pieces in %.2f s\n", sites.size(),
                               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -4579,6 +5759,7 @@ public:
         for (const double start : {0.0, 0.37, 0.71}) {
         if (made)
             break;
+        tryStart = start;
         if (start > 0) {
             if (stopAsked())
                 break;
@@ -4592,11 +5773,13 @@ public:
             for (std::size_t k = 0; k < sites.size() && together == false; ++k) {
                 [[maybe_unused]] const auto &[s, c, trimFrom, trimTo, siteAway] = sites[k];
                 std::string whyGroove;
+                if (!(trimTo > omamake::threadCutFrom(*c, s.internal, trimFrom)))   // nothing left to thread (groove(), below): no grooves, no points to check
+                    continue;
                 for (const TopoDS_Shape &t : thread::grooves(s, *c, trimFrom, trimTo, whyGroove, start, &checks[k]))
                     ids.push_back(keep(t));
             }
             m_whyNot.clear();
-            const BodyId next = stopAsked() ? 0 : combine(now, ids, Combine::Cut, 0);
+            const BodyId next = stopAsked() || ids.empty() ? 0 : combine(now, ids, Combine::Cut, 0);
             for (const BodyId id : ids)
                 release(id);
             if (next) {
@@ -4615,6 +5798,11 @@ public:
         if (!together) {
             groove(true);
             groove(false);
+        }
+        if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP"); dump && made) {   // probes only: the body and what's cut away
+            BRepTools::Write(m_bodies.at(now), (std::string(dump) + "/away-body.brep").c_str());
+            for (std::size_t i = 0; i < cutsAway.size(); ++i)
+                BRepTools::Write(cutsAway[i], (std::string(dump) + "/away-" + std::to_string(i) + ".brep").c_str());
         }
         made = made && apply(cutsAway, Combine::Cut);
         {
@@ -4730,11 +5918,969 @@ public:
         }
     }
 
+    // A Fit thread record's own ends exactly on the plain solid's flats, in the record's own frame (2026-12-09: squared in
+    // the grooves' frame, then written from the site's, and against Fit's own fill of the hole, a Varta cap's shoulder end
+    // was 5.9e-8 mm off the part's shoulder; the Heavy engine's Booleans let that touch, Lite kept a skin across the hole).
+    // Its axis first on the model's own when that near, as fitPlain puts it (4e-5 rad moves a 17.5 mm end 1.7e-8 mm).
+    static void recordEndsOnFlats(const TopoDS_Shape &plain, FitThread &o) {
+        double ax[3] = {o.along[0], o.along[1], o.along[2]};
+        if (std::max({std::abs(ax[0]), std::abs(ax[1]), std::abs(ax[2])}) > 1 - 1e-9)
+            for (double &v : ax)
+                v = std::abs(v) > 0.5 ? (v > 0 ? 1 : -1) : 0;
+        const gp_Dir d(ax[0], ax[1], ax[2]);
+        o.along[0] = d.X(), o.along[1] = d.Y(), o.along[2] = d.Z();
+        const double reach = std::max({o.wall, o.teeth, o.sinkRadius, o.clearRadius}) + 2 * std::abs(o.wall - o.teeth);
+        for (int end = 0; end < 2; ++end) {
+            const gp_Pnt a0(o.at[0], o.at[1], o.at[2]);
+            const gp_Pnt here = end == 0 ? a0 : a0.Translated(gp_Vec(d) * o.length);
+            double move = 0, best = 1e-3;
+            bool found = false;
+            for (TopExp_Explorer f(plain, TopAbs_FACE); f.More(); f.Next()) {
+                BRepAdaptor_Surface plane(TopoDS::Face(f.Current()), false);
+                if (plane.GetType() != GeomAbs_Plane)
+                    continue;
+                const gp_Pln pl = plane.Plane();
+                const gp_Dir n = pl.Axis().Direction();
+                if (std::abs(n.Dot(d)) < std::cos(2e-4) || pl.Distance(here) >= best)
+                    continue;
+                BRepExtrema_DistShapeShape near(f.Current(), BRepBuilderAPI_MakeVertex(here).Vertex());
+                if (!near.IsDone() || near.Value() > reach)
+                    continue;
+                best = pl.Distance(here);
+                move = -gp_Vec(pl.Location(), here).Dot(gp_Vec(n)) / gp_Vec(d).Dot(gp_Vec(n));
+                found = true;
+            }
+            if (!found || move == 0)
+                continue;
+            if (end == 0) {
+                const gp_Pnt moved = a0.Translated(gp_Vec(d) * move);
+                o.at[0] = moved.X(), o.at[1] = moved.Y(), o.at[2] = moved.Z();
+                o.length -= move;
+            } else {
+                o.length += move;
+            }
+            engineLog("engine: Fit's thread record's %s end put on the part's flat: moved %.2g mm\n", end == 0 ? "first" : "far", move);
+        }
+    }
+
+    // Fit's threads cut again (owner, 2026-12-06): each plain wall Fit left where a thread was (meshsolid::FitRebuild)
+    // found among the solid's faces and threaded by the Thread tool's own cut, its measured groove shape, pitch and
+    // hand, a groove's middle through the measured anchor, its ends as the mesh had them (a chamfer, a head's bevel,
+    // a fade where it stops short). Null and why: a wall not found, or the cut failed.
+    // `later` (2026-12-08): only worked out, each thread's record filled (its measured groove too) and the plain shape
+    // given back, for OmaMake to cut them with the Thread tool as a Timeline edit does, the same in both engines.
+    TopoDS_Shape cutFitThreads(const TopoDS_Shape &shape, const meshsolid::FitReport &report, std::string &why,
+                               std::vector<FitThread> *made = nullptr, bool later = false) {
+        // Fit took each threaded shaft out (its foot closed flat) and filled each threaded hole; here each is built
+        // again exact on the measured axis, threaded by the Thread tool on its own (a clean body: the cut into Fit's
+        // own 0.03 mm loose faces ran out of memory), and joined on, or its air cut out, in one join each.
+        const auto t0 = std::chrono::steady_clock::now();
+        BodyId now = keep(shape);
+        const auto solidCylinder = [](const gp_Pnt &from, const gp_Dir &way, double r, double length) {
+            return BRepPrimAPI_MakeCylinder(gp_Ax2(from, way), r, length).Shape();
+        };
+        const auto fused = [](const TopoDS_Shape &x, const TopoDS_Shape &y, double fuzzy = 0) {
+            BRepAlgoAPI_Fuse f;
+            f.SetArguments([&] { TopTools_ListOfShape l; l.Append(x); return l; }());
+            f.SetTools([&] { TopTools_ListOfShape l; l.Append(y); return l; }());
+            if (fuzzy > 0)
+                f.SetFuzzyValue(fuzzy);
+            // On every core, boxes round each shape (as combine; 2026-12-08: the stop band took 9.6 s on one), with 3 GB
+            // to spare: a test hole's 16.7-turn, 11-point thread's steps took 2.4 GB so.
+            const bool wide = roomBeforeGuardMb() > 3000;
+            f.SetRunParallel(wide);
+            f.SetUseOBB(wide);
+            // left destructive: a stop's band joined non-destructively left the Varta cap's piece in 2 solids, 854 mm3 of
+            // 7708 (hammer test 2026-12-07); the cut below is not, so a failed cut can't loosen the piece's corners
+            f.Build();
+            if (!f.IsDone() || f.HasErrors())
+                return TopoDS_Shape();
+            ShapeUpgrade_UnifySameDomain u(f.Shape(), true, true, true);
+            u.Build();
+            return u.Shape();
+        };
+        const auto cutOut = [](const TopoDS_Shape &x, const TopoDS_Shape &y, double fuzzy = 0) {
+            BRepAlgoAPI_Cut c;
+            c.SetArguments([&] { TopTools_ListOfShape l; l.Append(x); return l; }());
+            c.SetTools([&] { TopTools_ListOfShape l; l.Append(y); return l; }());
+            if (fuzzy > 0)
+                c.SetFuzzyValue(fuzzy);
+            const bool wide = roomBeforeGuardMb() > 3000;   // as fused
+            c.SetRunParallel(wide);
+            c.SetUseOBB(wide);
+            c.SetNonDestructive(true);   // its inputs' tolerances left as they are (a cut loosened the piece's corner to 4.87 mm)
+            c.Build();
+            if (!c.IsDone() || c.HasErrors())
+                return TopoDS_Shape();
+            ShapeUpgrade_UnifySameDomain u(c.Shape(), true, true, true);
+            u.Build();
+            return u.Shape();
+        };
+        const auto fail = [&](const std::string &what) {
+            why = what;
+            release(now);
+            return TopoDS_Shape();
+        };
+        // The same thread measured twice (the M10 plate's shafts: pitch 1.4995 and 1.5003 mm, the mesh's own rounding)
+        // is one thread: its sizes averaged, each still where its own grooves were.
+        std::vector<meshsolid::FitRebuild> list = report.rebuild;
+        const auto alike = [](const meshsolid::FitRebuild &x, const meshsolid::FitRebuild &y) {
+            const double depth = std::abs(x.radius - x.root);
+            if (x.internal != y.internal || x.left != y.left || x.starts != y.starts || x.profile.size() != y.profile.size()
+                || std::abs(x.pitch - y.pitch) > 1e-3 * x.pitch || std::abs(x.radius - y.radius) > 0.01 * depth
+                || std::abs(x.root - y.root) > 0.02 * depth)
+                return false;
+            for (std::size_t k = 0; k < x.profile.size(); ++k)
+                if (std::hypot(x.profile[k][0] - y.profile[k][0], x.profile[k][1] - y.profile[k][1]) > 0.03 * depth)
+                    return false;
+            return true;
+        };
+        std::vector<int> group(list.size(), -1);
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (group[i] >= 0)
+                continue;
+            group[i] = int(i);
+            std::vector<std::size_t> same{i};
+            for (std::size_t j = i + 1; j < list.size(); ++j)
+                if (group[j] < 0 && alike(report.rebuild[i], report.rebuild[j]))
+                    group[j] = int(i), same.push_back(j);
+            if (same.size() < 2)
+                continue;
+            meshsolid::FitRebuild mean = report.rebuild[i];
+            const double n = double(same.size());
+            mean.pitch = mean.radius = mean.root = 0;
+            for (auto &q : mean.profile)
+                q = {0, 0};
+            for (const std::size_t j : same) {
+                const auto &o = report.rebuild[j];
+                mean.pitch += o.pitch / n, mean.radius += o.radius / n, mean.root += o.root / n;
+                for (std::size_t k = 0; k < o.profile.size(); ++k)
+                    mean.profile[k][0] += o.profile[k][0] / n, mean.profile[k][1] += o.profile[k][1] / n;
+            }
+            for (const std::size_t j : same) {
+                list[j].pitch = mean.pitch, list[j].radius = mean.radius, list[j].root = mean.root, list[j].profile = mean.profile;
+            }
+            engineLog("engine: Fit's threads: %zu alike, made one: pitch %.5f, radius %.4f, root %.4f\n", same.size(), mean.pitch,
+                      mean.radius, mean.root);
+        }
+        // One built, the rest copies of it: moved onto their own axis and turned so their grooves run where theirs were.
+        struct Built { std::size_t index; TopoDS_Shape piece; gp_Pnt foot; gp_Dir up; double length; ThreadCut cut; };
+        std::vector<Built> built;
+        for (std::size_t ri = 0; ri < list.size(); ++ri) {
+            meshsolid::FitRebuild &r = list[ri];   // its ends set on their flats below
+            gp_Pnt at(r.at[0], r.at[1], r.at[2]);
+            bool squaredLow = false;
+            gp_Dir along(r.along[0], r.along[1], r.along[2]);
+            // Square to the flat it stands on or opens through (hammer test 2026-12-07; the owner's rule: a face meant to
+            // meet another exactly must be that surface): the axis comes from the grooves, the flat from its own
+            // triangles, and the two came out 3e-5 rad apart on the hub's radial M8. The Thread tool's turn then ended on
+            // a plane a hair off the flat's, and changing that thread was refused for corners 0.009-0.055 mm loose. A flat
+            // within 0.0002 rad of square, the thread's end on it (within 0.001 mm): the axis made its normal (0.0024 mm
+            // at most over 12 mm).
+            for (int end = 0; end < 2; ++end) {
+                const gp_Pnt tip = at.Translated(gp_Vec(along) * (end == 0 ? r.low : r.high));
+                double best = 2e-4;
+                gp_Dir square = along;
+                gp_Pln flat;
+                for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next()) {
+                    BRepAdaptor_Surface plane(TopoDS::Face(f.Current()), false);
+                    if (plane.GetType() != GeomAbs_Plane)
+                        continue;
+                    const gp_Pln pl = plane.Plane();
+                    gp_Dir n = pl.Axis().Direction();
+                    if (n.Dot(along) < 0)
+                        n.Reverse();
+                    const double off = n.Angle(along);
+                    if (off < best && pl.Distance(tip) < 1e-3) {
+                        BRepExtrema_DistShapeShape near(f.Current(), BRepBuilderAPI_MakeVertex(tip).Vertex());
+                        // the flat itself reaches the thread's end (past a mouth's countersink or relief: 2026-12-08, a Varta
+                        // cap's mouth was left 6e-8 mm under its flat, which Lite then split from it)
+                        double reach = std::max(r.radius, r.endRadius[end]);
+                        for (const auto &q : r.trim[end])
+                            reach = std::max(reach, q[1]);
+                        if (near.IsDone() && near.Value() < reach + 2 * std::abs(r.radius - r.root))
+                            best = off, square = n, flat = pl;
+                    }
+                }
+                if (best < 2e-4) {
+                    // ... and its end ON the flat, not beside it (2026-12-08, the tilted M10 plate: the second shaft's foot
+                    // stood 1.9e-8 mm off the plate's top, and Lite, built from it, read the ring round it as a flat of
+                    // its own).
+                    if (end == 1 && squaredLow) {
+                        // The low end on its own flat already (2026-12-08): this end moved along the axis onto its flat
+                        // alone, the length changed, the axis as the low end's flat set it.
+                        const gp_Pnt tipHere = at.Translated(gp_Vec(along) * r.high);
+                        const double move = -gp_Vec(flat.Location(), tipHere).Dot(gp_Vec(square)) / gp_Vec(along).Dot(gp_Vec(square));
+                        if (std::abs(move) > 1e-12)
+                            engineLog("engine: Fit's thread squared to the flat at its high end too: end moved %.2g mm onto it\n", move);
+                        r.high += move;
+                        break;
+                    }
+                    const gp_Pnt tipNow = at.Translated(gp_Vec(square) * (end == 0 ? r.low : r.high));   // turned about `at`
+                    const double off = gp_Vec(flat.Location(), tipNow).Dot(gp_Vec(square));
+                    if (!square.IsEqual(along, 1e-12) || std::abs(off) > 1e-12)
+                        engineLog("engine: Fit's thread squared to the flat at its %s end: axis turned %.2g rad, end moved %.2g mm onto it\n",
+                                  end == 0 ? "low" : "high", along.Angle(square), off);
+                    along = square;
+                    at.Translate(gp_Vec(square) * -off);
+                    if (end == 0) {
+                        squaredLow = true;
+                        continue;   // and the high end onto its own
+                    }
+                    break;
+                }
+            }
+            const double R = r.radius, depth = std::abs(r.radius - r.root), lead = r.pitch * r.starts;
+            const auto pointAt = [&](double h) { return at.Translated(gp_Vec(along) * h); };
+            // A hole's teeth as a shaft's grooves (its air's): between one groove's falling flank and the next's rising
+            // flank, down to the bore (R), the flanks carried on straight past the rod (no corner on its face), y
+            // measured from the middle between the two grooves (half a pitch on from the anchor's groove).
+            double airRadius = 0;
+            std::vector<std::array<double, 2>> teeth;
+            if (r.internal && r.profile.size() >= 4) {
+                const std::vector<std::array<double, 2>> floor(r.profile.begin() + 1, r.profile.end() - 1);
+                for (const auto &q : floor)
+                    airRadius = std::max(airRadius, q[0]);
+                std::size_t first = floor.size(), last = 0;
+                for (std::size_t k = 0; k < floor.size(); ++k)
+                    if (floor[k][0] >= airRadius - 0.02 * depth)
+                        first = std::min(first, k), last = std::max(last, k);
+                const double past = airRadius + 0.05 * r.pitch, far = airRadius + 0.5 * r.pitch;
+                const auto along2 = [](const std::array<double, 2> &a, const std::array<double, 2> &b, double x) {
+                    return a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]);
+                };
+                if (first > 0 && last + 1 < floor.size()) {
+                    std::vector<std::array<double, 2>> fall{{far, 0}, {past, along2(floor[last], floor[last + 1], past)}};
+                    fall[0][1] = fall[1][1];
+                    for (std::size_t k = last + 1; k < floor.size(); ++k) {
+                        if (floor[k][0] <= R) {
+                            fall.push_back({R, along2(floor[k - 1], floor[k], R)});
+                            break;
+                        }
+                        fall.push_back(floor[k]);
+                    }
+                    std::vector<std::array<double, 2>> rise{{far, 0}, {past, along2(floor[first], floor[first - 1], past) + r.pitch}};
+                    rise[0][1] = rise[1][1];
+                    for (std::size_t k = first; k-- > 0;) {
+                        if (floor[k][0] <= R) {
+                            rise.push_back({R, along2(floor[k + 1], floor[k], R) + r.pitch});
+                            break;
+                        }
+                        rise.push_back({floor[k][0], floor[k][1] + r.pitch});
+                    }
+                    if (fall.back()[0] == R && rise.back()[0] == R && fall.back()[1] < rise.back()[1]) {
+                        teeth = fall;
+                        teeth.insert(teeth.end(), rise.rbegin(), rise.rend());
+                        const double mid = 0.5 * r.pitch;
+                        for (auto &q : teeth)
+                            q[1] -= mid;
+                    }
+                }
+                if (teeth.empty())
+                    return fail("a hole's thread couldn't be turned into its air's");
+                std::string shape;
+                for (const auto &q : teeth)
+                    shape += "(" + std::to_string(q[0]).substr(0, 7) + ", " + std::to_string(q[1]).substr(0, 7) + ") ";
+                engineLog("engine: Fit's hole thread as its air's grooves: rod %.9f, %s\n", airRadius, shape.c_str());
+            }
+            TopoDS_Shape body, head;
+            gp_Dir up = along;
+            gp_Pnt foot;
+            double rHead = 0;
+            // The piece and its finishing as plain solids (FitThreadBuild, engine.h): built here from them, or handed to
+            // the Lite engine to build the same.
+            // Two holes trimmed alike at their ends (measured from each end; a copy carries the one copied's).
+            const auto sameTrim = [](const meshsolid::FitRebuild &x, const meshsolid::FitRebuild &y) {
+                for (int k = 0; k < 2; ++k) {
+                    if (x.trim[k].size() != y.trim[k].size())
+                        return false;
+                    const double ex = k == 0 ? x.low : x.high, ey = k == 0 ? y.low : y.high;
+                    for (std::size_t i = 0; i < x.trim[k].size(); ++i)
+                        if (std::abs((x.trim[k][i][0] - ex) - (y.trim[k][i][0] - ey)) > 1e-3 || std::abs(x.trim[k][i][1] - y.trim[k][i][1]) > 1e-3)
+                            return false;
+                }
+                return true;
+            };
+            const auto solid = [](const gp_Pnt &p, const gp_Dir &d, double r0, double height, double r1 = -1) {
+                FitSolid f;
+                f.at[0] = p.X(), f.at[1] = p.Y(), f.at[2] = p.Z();
+                f.dir[0] = d.X(), f.dir[1] = d.Y(), f.dir[2] = d.Z();
+                f.cone = r1 >= 0, f.r0 = r0, f.r1 = r1 >= 0 ? r1 : r0, f.height = height;
+                return f;
+            };
+            const auto shapeOf = [](const FitSolid &f) -> TopoDS_Shape {
+                if (f.lead > 0) {
+                    std::string whyBand;
+                    const TopoDS_Shape band = thread::helixBand(f, whyBand);
+                    if (band.IsNull())
+                        engineLog("engine: Fit's thread end couldn't be built: %s\n", whyBand.c_str());
+                    return band;
+                }
+                const gp_Ax2 ax(gp_Pnt(f.at[0], f.at[1], f.at[2]), gp_Dir(f.dir[0], f.dir[1], f.dir[2]));
+                return f.cone ? BRepPrimAPI_MakeCone(ax, f.r0, f.r1, f.height).Shape() : BRepPrimAPI_MakeCylinder(ax, f.r0, f.height).Shape();
+            };
+            std::vector<FitSolid> base;
+            std::vector<FitStep> steps;
+            const auto step = [&](bool add, const FitSolid &a) { FitStep t; t.add = add, t.solid = a; steps.push_back(t); };
+            const auto ring = [&](const FitSolid &a, const FitSolid &less) {
+                FitStep t;
+                t.solid = a, t.less = true, t.minus = less;
+                steps.push_back(t);
+            };
+            if (!r.internal) {
+                // The shaft, standing on a disc (a head, so its foot end reads closed and the bevel goes on); the disc off again after.
+                foot = pointAt(r.footLow ? r.low : r.high);
+                up = r.footLow ? along : along.Reversed();
+                rHead = R + std::max(r.joinSize[0], r.joinSize[1]) + 2 * depth + 1;
+                base = {solid(foot, up, R, r.high - r.low), solid(foot.Translated(gp_Vec(up) * -1.0), up, rHead, 1.0)};
+                body = fused(shapeOf(base[0]), shapeOf(base[1]));
+            } else {
+                // The hole's air, threaded as a shaft (the Thread tool's own cut of a hole: 16.5 s for the M10 plate's,
+                // past its 61 s limit for the speaker mount's 5/8-27): a rod out to the hole's root, a millimetre past
+                // each mouth, its grooves the hole's teeth.
+                rHead = airRadius;
+                foot = pointAt(r.low - 1);
+                base = {solid(foot, along, airRadius, r.high - r.low + 2)};
+                body = shapeOf(base[0]);
+            }
+            if (body.IsNull())
+                return fail("a thread's shaft or hole couldn't be built");
+            const double length = r.internal ? r.high - r.low + 2 : r.high - r.low;
+            TopoDS_Shape copied;
+            ThreadCut copiedCut;
+            for (const Built &b : built) {
+                const meshsolid::FitRebuild &o = list[b.index];
+                if (group[b.index] != group[ri] || !b.up.IsParallel(up, 1e-6) || std::abs(b.length - length) > 1e-3
+                    || o.blind != r.blind || o.floorLow != r.floorLow
+                    || std::abs(o.neckRadius[0] - r.neckRadius[0]) > 1e-3 || std::abs(o.neckRadius[1] - r.neckRadius[1]) > 1e-3
+                    || std::abs(o.neckWidth[0] - r.neckWidth[0]) > 1e-3 || std::abs(o.neckWidth[1] - r.neckWidth[1]) > 1e-3
+                    || std::abs(o.endRadius[0] - r.endRadius[0]) > 1e-3 || std::abs(o.endRadius[1] - r.endRadius[1]) > 1e-3
+                    || std::abs(o.joinSize[0] - r.joinSize[0]) > 1e-3 || std::abs(o.joinSize[1] - r.joinSize[1]) > 1e-3
+                    || std::abs((o.deepHigh - o.deepLow) - (r.deepHigh - r.deepLow)) > 0.25 * lead
+                    || !sameTrim(o, r) || o.shoulder[0] != r.shoulder[0] || o.shoulder[1] != r.shoulder[1]
+                    || std::abs((o.teethLow - o.low) - (r.teethLow - r.low)) > 0.25 * lead
+                    || std::abs((o.teethHigh - o.high) - (r.teethHigh - r.high)) > 0.25 * lead
+                    || o.stopKind[0] || o.stopKind[1] || r.stopKind[0] || r.stopKind[1]) {   // stops: each its own angle
+                    engineLog("engine: Fit's thread not a copy of the one at (%.4f, %.4f, %.4f): group %d/%d, axis %.2e rad apart, length %.4f/%.4f, "
+                              "ends %.4f/%.4f %.4f/%.4f, bevels %.4f/%.4f %.4f/%.4f, full depth %.4f/%.4f long\n", b.foot.X(), b.foot.Y(), b.foot.Z(),
+                              group[b.index], group[ri], b.up.Angle(up), b.length, length, o.endRadius[0], r.endRadius[0], o.endRadius[1],
+                              r.endRadius[1], o.joinSize[0], r.joinSize[0], o.joinSize[1], r.joinSize[1], o.deepHigh - o.deepLow, r.deepHigh - r.deepLow);
+                    continue;
+                }
+                // Moved foot to foot; then turned about its own axis: a turn of the helix is the helix moved along, so
+                // the turn that carries the copied groove's middle through this one's anchor.
+                const gp_Vec move(b.foot, foot);
+                const gp_Pnt mine(r.anchor[0], r.anchor[1], r.anchor[2]);
+                const gp_Pnt theirs = gp_Pnt(o.anchor[0], o.anchor[1], o.anchor[2]).Translated(move);
+                const gp_Dir x = gp_Ax3(foot, up).XDirection(), y = gp_Ax3(foot, up).YDirection();
+                const auto angleOf = [&](const gp_Pnt &p) { const gp_Vec v(foot, p); return std::atan2(v.Dot(gp_Vec(y)), v.Dot(gp_Vec(x))); };
+                const auto heightOf = [&](const gp_Pnt &p) { return gp_Vec(foot, p).Dot(gp_Vec(up)); };
+                // The hand as seen looking along `up`: a right-hand helix climbs `up` turning anticlockwise about it.
+                const double hand = r.left ? -1 : 1;
+                const double at0 = heightOf(theirs) + hand * lead * std::remainder(angleOf(mine) - angleOf(theirs), 2 * M_PI) / (2 * M_PI);
+                double rise = std::remainder(heightOf(mine) - at0, r.pitch);
+                // Turned by `turn`, the copy's groove meets this angle `hand lead turn / 2 pi` lower: down by -rise.
+                const double turn = -2 * M_PI * rise / (hand * lead);
+                gp_Trsf shift, spin;
+                shift.SetTranslation(move);
+                spin.SetRotation(gp_Ax1(foot, up), turn);
+                copied = BRepBuilderAPI_Transform(b.piece, spin * shift, true).Shape();
+                copiedCut = b.cut;
+                engineLog("engine: Fit's thread copied from the one at (%.4f, %.4f, %.4f), turned %.6f rad\n", b.foot.X(), b.foot.Y(),
+                          b.foot.Z(), turn);
+                break;
+            }
+            gp_Dir siteWay = along;   // the site's axis as read below (a cut's y runs along it)
+            // What it's built with, for the Thread tool to open it with (a copy: the one copied's cut).
+            const auto record = [&](const ThreadCut &c, double siteLength) {
+                if (!made)
+                    return;
+                if (made->size() < list.size())
+                    made->resize(list.size());
+                FitThread &o = (*made)[ri];
+                o.rebuilt = true;
+                o.lead = c.pitch * c.starts, o.left = c.leftHand;   // as cut (alike threads: their mean)
+                o.wall = R, o.teeth = r.internal ? airRadius : r.root;
+                o.length = r.high - r.low;
+                double tipH = r.low;
+                gp_Dir in = along;
+                if (!r.internal) {
+                    // From the free end in to the foot, as the Thread tool reads a shaft.
+                    tipH = r.footLow ? r.high : r.low;
+                    in = r.footLow ? along.Reversed() : along;
+                    o.from = c.from, o.to = c.to >= siteLength - 1e-6 ? 0 : c.to;
+                    o.chamfer = c.chamfer, o.chamferSize = c.chamfer ? c.chamferSize : 0;
+                    o.headJoin = c.headJoin, o.joinSize = c.joinSize, o.runoutDepth = c.runoutDepth, o.runoutWidth = c.runoutWidth;
+                } else {
+                    // From its mouth: never a floor's or a shoulder's end (2026-12-08, a Varta cap: read from its shoulder,
+                    // its mouth's chamfer and relief bore were lost, 2 % too full); of two open ends, the one with a
+                    // countersink or its teeth cut back, else the low one.
+                    const auto closed = [&](int e) { return (r.blind && (r.floorLow ? 0 : 1) == e) || r.shoulder[e]; };
+                    const auto shaped = [&](int e) { return r.sinkSlope[e] > 0 || !r.trim[e].empty(); };
+                    int k = closed(0) && !closed(1) ? 1 : 0;
+                    if (!closed(0) && !closed(1) && !shaped(0) && shaped(1))
+                        k = 1;
+                    tipH = k == 0 ? r.low : r.high;
+                    in = k == 0 ? along : along.Reversed();
+                    o.blind = r.blind;
+                    o.shoulder = r.shoulder[1 - k];
+                    if (r.sinkSlope[k] > 0 && r.endRadius[k] > R)
+                        o.sinkRadius = r.endRadius[k], o.sinkSlope = r.sinkSlope[k];
+                    // The mouth's outline where its teeth are cut away (trim, from the mouth in), as the Thread tool's
+                    // own: a cone narrowing in (its countersink), a plain bore wider than the hole (its clearance bore),
+                    // the thread from where the outline comes down to the hole.
+                    const double mouthH = k == 0 ? r.low : r.high, tol = 0.02 * depth;
+                    std::vector<std::array<double, 2>> trim;   // (depth from the mouth, radius)
+                    for (const auto &q : r.trim[k])
+                        trim.push_back({std::abs(q[0] - mouthH), q[1]});
+                    std::sort(trim.begin(), trim.end());
+                    double mouthFrom = 0;
+                    if (trim.size() >= 2) {
+                        std::size_t j = 0;
+                        while (j + 1 < trim.size() && trim[j + 1][1] < trim[j][1] - tol && trim[j + 1][1] > R + tol)
+                            ++j;
+                        std::size_t m = j;
+                        while (m + 1 < trim.size() && std::abs(trim[m + 1][1] - trim[j][1]) <= tol)
+                            ++m;
+                        const bool cone = j > 0, bore = m > j && trim[m][0] - trim[j][0] > tol;
+                        if (cone && o.sinkRadius <= 0)
+                            o.sinkRadius = trim[0][1], o.sinkSlope = (trim[j][0] - trim[0][0]) / (trim[0][1] - trim[j][1]);
+                        // Its tooth stopping part way round at the mouth (owner, 2026-12-09, capflexium): the bore past the
+                        // countersink is that tooth's groove, not a clearance bore; the thread from the countersink's
+                        // end, its tooth ended where the mesh's was (its stop), never cut off by a flat ledge.
+                        const bool toothStops = r.starts == 1 && r.stopKind[k] == 2;
+                        if (bore && !toothStops)
+                            o.clearRadius = trim[j][1];
+                        mouthFrom = toothStops ? (cone ? trim[j][0] : 0.0) : m + 1 < trim.size() ? trim[m + 1][0] : trim[m][0];
+                        if (toothStops)
+                            engineLog("engine: Fit's hole tooth stops at its mouth: no clearance bore, thread from the countersink's end\n");
+                        engineLog("engine: Fit's hole mouth as the Thread tool's: countersink %.4f (rise %.4f), clearance bore %.4f, thread from %.4f\n",
+                                  o.sinkRadius, o.sinkSlope, o.clearRadius, mouthFrom);
+                    }
+                    // Its teeth from and to (from the mouth): where they start or stop inside the wall, else its ends. At a
+                    // closed far end (a floor, a shoulder) the Thread tool's own end, a quarter pitch short (2026-12-08:
+                    // cut right up to a Varta cap's shoulder, its plane and the plain wall's met there and Lite couldn't
+                    // take the thread off again to change it).
+                    const double full = r.high - r.low;
+                    double tA = std::abs(r.teethLow - mouthH), tB = std::abs(r.teethHigh - mouthH);
+                    if (!(std::isfinite(r.teethLow) && r.teethHigh > r.teethLow))
+                        tA = 0, tB = full;
+                    if (tA > tB)
+                        std::swap(tA, tB);
+                    o.from = r.starts == 1 && r.stopKind[k] == 2 ? mouthFrom : std::max(mouthFrom, tA > 0.25 * lead ? tA : 0.0);
+                    o.to = full - tB > 0.25 * lead ? tB : 0;
+                }
+                const gp_Pnt tip = pointAt(tipH);
+                o.at[0] = tip.X(), o.at[1] = tip.Y(), o.at[2] = tip.Z();
+                o.along[0] = in.X(), o.along[1] = in.Y(), o.along[2] = in.Z();
+                // The groove as measured, y along `in`: a shaft's as cut (its floor levelled; the cut's y runs along
+                // the site's axis), a hole's its own (not its air's teeth: cut into the bore, as the Thread tool cuts one).
+                std::vector<Point2> groove;
+                double way = 1;
+                if (r.internal) {
+                    // Its floor level at the deepest, as a shaft's (points within 1 % of the depth of it: on it), and a
+                    // relief bore that wide made exactly it (same surface, 2026-12-08: 1e-7 mm apart on a Varta cap, the
+                    // Heavy engine's cut came out loose and was tried three times round).
+                    double top = 0;
+                    for (const auto &q : r.profile)
+                        top = std::max(top, q[0]);
+                    for (const auto &q : r.profile)
+                        groove.push_back({top - q[0] < 0.01 * depth ? top : q[0], q[1]});
+                    if (o.clearRadius > 0 && std::abs(o.clearRadius - top) < 0.02 * depth)
+                        o.clearRadius = top;
+                    way = along.Dot(in);
+                } else {
+                    groove = c.profile;
+                    way = siteWay.Dot(in);
+                }
+                // A corner of the groove's outline just past the wall it's cut into (within 5 % of the depth: the tooth's
+                // crest read off the mesh's facets as rounded, 2026-12-09: a Varta cap's 0.013 mm, Heavy kept two strips
+                // that thin, Lite's drawing couldn't hold them): its flank carried straight on through the wall, as the
+                // Thread tool's own grooves are, the corner moved along it to 5 % of the depth inside the air.
+                {
+                    const double side = r.internal ? 1 : -1;   // the groove's side of the wall: out of a hole, into a shaft
+                    const std::size_t n = groove.size();
+                    std::vector<Point2> was = groove;
+                    for (std::size_t i = 0; i < n && n >= 3; ++i) {
+                        const Point2 v = was[i], a = was[(i + n - 1) % n], b = was[(i + 1) % n];
+                        const double into = side * (v.x - R);                   // how far into the groove side it lies
+                        if (std::abs(into) >= 0.05 * depth)
+                            continue;
+                        // Its flank: the neighbour well into the groove; the other on the air side.
+                        const Point2 g = side * (a.x - R) > 0.05 * depth ? a : b, air = side * (a.x - R) > 0.05 * depth ? b : a;
+                        if (!(side * (g.x - R) > 0.05 * depth) || !(side * (air.x - R) < 0) || std::abs(g.x - v.x) < 1e-9)
+                            continue;
+                        const double rTo = R - side * 0.05 * depth;
+                        const double t = (rTo - g.x) / (v.x - g.x);
+                        groove[i] = {rTo, g.y + t * (v.y - g.y)};
+                        engineLog("engine: Fit's thread groove's corner at %.4f carried along its flank through the wall %.4f\n", v.x, R);
+                    }
+                }
+                for (auto &q : groove)
+                    q.y *= way;
+                if (way < 0)
+                    std::reverse(groove.begin(), groove.end());
+                o.profile = groove;
+                o.anchor[0] = r.anchor[0], o.anchor[1] = r.anchor[1], o.anchor[2] = r.anchor[2];
+                if (!r.internal)   // the site runs from the free end (at) to the foot
+                    o.reachEnd[0] = c.reachEnd[0], o.reachEnd[1] = c.reachEnd[1];
+                else   // from the mouth (at) in: a closed end only ever the far one (its floor, 2026-12-09)
+                    o.reachEnd[0] = false, o.reachEnd[1] = c.reachEnd[0] || c.reachEnd[1];
+            };
+            if (!copied.IsNull()) {
+                record(copiedCut, length);
+                const BodyId id = keep(copied);
+                const BodyId next = combine(now, {id}, r.internal ? Combine::Cut : Combine::Join, 0);
+                release(id);
+                if (!next)
+                    return fail(std::string("the thread couldn't be ") + (r.internal ? "cut into the part" : "joined to the part"));
+                release(now);
+                now = next;
+                continue;
+            }
+            int face = -1;
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(body, TopAbs_FACE, faces);
+            for (int i = 1; i <= faces.Extent() && face < 0; ++i) {
+                BRepAdaptor_Surface surface(TopoDS::Face(faces(i)), false);
+                if (surface.GetType() == GeomAbs_Cylinder && std::abs(surface.Cylinder().Radius() - (r.internal ? airRadius : R)) < 1e-9)
+                    face = i - 1;
+            }
+            ThreadSite s;
+            if (face < 0 || !thread::site(body, TopoDS::Face(faces(face + 1)), false, s, why))
+                return fail("a thread's wall couldn't be read: " + why);
+            const gp_Pnt start(s.axisPoint[0], s.axisPoint[1], s.axisPoint[2]);
+            const gp_Vec dir(s.axisDir[0], s.axisDir[1], s.axisDir[2]);
+            siteWay = gp_Dir(dir);
+            const double sign = dir.Dot(gp_Vec(along)) > 0 ? 1 : -1;
+            const auto siteH = [&](double h) { return gp_Vec(start, pointAt(h)).Dot(dir); };
+            ThreadCut c;
+            c.face = face;
+            c.radiusTo = r.internal ? airRadius : R;
+            for (const auto &q : r.internal ? teeth : r.profile)
+                c.profile.push_back({q[0], q[1] * sign});
+            if (sign < 0)
+                std::reverse(c.profile.begin(), c.profile.end());
+            if (!r.internal && !c.profile.empty()) {
+                // A shaft's groove floor flat, as the Thread tool's own (hammer test 2026-12-07): measured, the 3/4-10's
+                // read 7.9092 at one side and 7.9137 at the other; a chamfer ending on the root (thread::shaftEnds snaps it
+                // there) then grazed the sloped floor and left its corner 0.017 mm loose, and every thread was refused.
+                // Points within 1 % of the depth of the deepest: on it.
+                double lo = 1e18, hi = 0;
+                for (const auto &q : c.profile)
+                    lo = std::min(lo, q.x), hi = std::max(hi, q.x);
+                const double hair = 0.01 * (std::min(hi, R) - lo);
+                for (auto &q : c.profile)
+                    if (q.x - lo < hair && q.x != lo) {
+                        engineLog("engine: Fit's thread groove floor levelled: %.4f to %.4f\n", q.x, lo);
+                        q.x = lo;
+                    }
+            }
+            c.pitch = r.pitch, c.starts = r.starts, c.leftHand = r.left;
+            c.anchored = true;
+            for (int k = 0; k < 3; ++k)
+                c.anchor[k] = r.anchor[std::size_t(k)] + (r.internal ? 0.5 * r.pitch * r.along[std::size_t(k)] : 0);
+            c.ends = !r.internal;
+            double from = 0, to = s.length;
+            if (!r.internal) {
+                // The site starts at the shaft's free end (open) and runs to its foot.
+                const int tip = r.footLow ? 1 : 0, base = 1 - tip;
+                if (r.endRadius[tip] > 0 && r.endRadius[tip] < R - 0.1 * depth) {
+                    c.chamfer = true;
+                    c.chamferSize = R - r.endRadius[tip];
+                }
+                double deepA = siteH(r.deepLow), deepB = siteH(r.deepHigh);
+                if (deepA > deepB)
+                    std::swap(deepA, deepB);
+                double grooveRoot = R;
+                for (const auto &q : r.profile)
+                    grooveRoot = std::min(grooveRoot, q[0]);
+                // Stopping inside the wall, square (the groove runs full depth to its very end, no fade): the Thread
+                // tool's From and To there, so they're there to change when the thread is clicked.
+                double gA = siteH(r.grooveLow), gB = siteH(r.grooveHigh);
+                if (gA > gB)
+                    std::swap(gA, gB);
+                const bool squareA = r.neckWidth[tip] <= 0 && gA > 0.5 * lead && std::abs(deepA - gA) < 0.25 * lead;
+                const bool squareB = r.neckWidth[base] <= 0 && s.length - gB > 0.5 * lead && std::abs(gB - deepB) < 0.25 * lead;
+                if (squareA)
+                    from = gA, c.chamfer = false;
+                if (squareB)
+                    to = gB;
+                if (squareA || squareB)
+                    engineLog("engine: Fit's thread stops inside its wall: from %.4f to %.4f of %.4f\n", from, to, s.length);
+                if (squareB) {
+                } else if (r.neckWidth[base] > 0) {
+                    // A run-out neck at the foot (owner, 2026-12-06): the Thread tool's own run-out, so it's there to
+                    // change when the thread is clicked.
+                    c.headJoin = 2;
+                    c.runoutDepth = grooveRoot - r.neckRadius[base];
+                    c.runoutWidth = r.neckWidth[base];
+                } else if (r.joinSize[base] > 0.05 * depth) {
+                    c.headJoin = 1;
+                    c.joinSize = r.joinSize[base];
+                } else if (s.length - deepB > lead)
+                    to = s.length - (s.length - deepB - lead);   // stops short: faded over its last turn, full depth a turn on
+                else if (!s.openEnd && s.length - gB < 0.1 * lead && s.length - deepB < 0.25 * lead) {
+                    // Grooves full depth right into the foot (2026-12-07, a Thingiverse spool screw's shank, 0.05 mm
+                    // wider than its thread): cut to it, not stopped a quarter pitch short (0.4 mm of plain rod, 8.7 mm3).
+                    c.reachEnd[1] = true;
+                    engineLog("engine: Fit's thread grooves run into its foot: %.4f short of %.4f\n", s.length - gB, s.length);
+                }
+            }
+            if (r.internal && std::isfinite(r.teethLow) && r.teethHigh > r.teethLow) {
+                // A hole's teeth starting or stopping inside the wall (2026-12-07, a Thingiverse tripod knob: its 2.4 turns
+                // fade in and out a millimetre short of each end, a plain bore at the root past them; built to the ends,
+                // it came out 0.74 % too full): the air's grooves (the teeth) from and to there, the rod past them
+                // whole (the bore at the root). Only when clear of the end by a quarter lead: else to the end as before.
+                // An end trimmed back as measured (its teeth cut away by the mouth's taper, a Thingiverse Flexium cap)
+                // stops there already: left to the trim (stopped here too, the thread came out "modified" and wouldn't
+                // open in the Thread tool).
+                double tA = siteH(r.teethLow), tB = siteH(r.teethHigh);
+                bool keepA = r.trim[0].empty(), keepB = r.trim[1].empty();
+                if (tA > tB)
+                    std::swap(tA, tB), std::swap(keepA, keepB);
+                const double endA = std::min(siteH(r.low), siteH(r.high)), endB = std::max(siteH(r.low), siteH(r.high));
+                if (keepA && tA > endA + 0.25 * lead)
+                    from = tA;
+                if (keepB && tB < endB - 0.25 * lead)
+                    to = tB;
+                if (from > 0 || to < s.length)
+                    engineLog("engine: Fit's hole teeth stop inside its wall: from %.4f to %.4f of %.4f (wall %.4f to %.4f)\n", from, to, s.length,
+                              endA, endB);
+            }
+            c.from = from, c.to = to;
+            // A blind hole's grooves running full depth into its floor, cut off by it as the mesh's are (meshsolid's
+            // grooveTrimmed; owner, 2026-12-09: the thread ending round the hole where the mesh's did): cut right up to
+            // the floor, not the Thread tool's quarter pitch short.
+            if (r.internal && r.blind) {
+                const int k = r.floorLow ? 0 : 1, e = (k == 1) == (sign > 0) ? 1 : 0;
+                if (r.grooveTrimmed[k] && (e == 0 ? from < 1e-7 : to > s.length - 1e-7)) {
+                    c.reachEnd[e] = true;
+                    engineLog("engine: Fit's hole grooves run into its floor (its %s)\n", e == 0 ? "start" : "end");
+                }
+            }
+            // Where its tooth or groove stops (meshsolid's stopAt): the point on the site's axis level with that tooth's or
+            // groove's middle there, the way out to it, and how far round from the anchor's groove (radians).
+            const auto stopPlace = [&](int k) {
+                const bool tooth = r.stopKind[k] == 2;
+                // round from the anchor's groove (its middle at height wMid, angle 0) to the stop's middle
+                const gp_Pnt anchor(r.anchor[0], r.anchor[1], r.anchor[2]);
+                const double wMid = gp_Vec(at, anchor).Dot(gp_Vec(along));
+                const gp_Vec rad = gp_Vec(at, anchor) - gp_Vec(along) * wMid;
+                const gp_Dir xd(rad), yd(gp_Vec(along).Crossed(gp_Vec(xd)));
+                const double hand = r.left ? -1 : 1;
+                const double th = hand * 2 * M_PI * (r.stopAt[k] - wMid - (tooth ? 0.5 * r.pitch : 0)) / r.pitch;
+                // On the site's own axis, exactly (Lite takes a band's round side and the rod's as one face only when
+                // their axes agree to a billionth of the part's size): its point and way, the way turned to `along`.
+                const gp_Vec way = dir * sign;
+                const gp_Pnt base = start.Translated(dir * siteH(r.stopAt[k]));
+                gp_Vec outV = gp_Vec(xd) * std::cos(th) + gp_Vec(yd) * std::sin(th);
+                outV = (outV - way * outV.Dot(way)).Normalized();
+                return std::make_tuple(base, outV, th);
+            };
+            record(c, s.length);
+            // Its tooth's stops for the Thread tool's own cut (owner, 2026-12-09: the full profile starting and ending
+            // round the hole where the mesh's did), single start as meshsolid reads them.
+            if (made && ri < made->size() && r.starts == 1) {
+                FitThread &o = (*made)[ri];
+                o.toothStops = 0;
+                for (int k = 0; k < 2; ++k)
+                    if (r.stopKind[k] == 2 && o.toothStops < 2) {
+                        const auto [base, outV, th] = stopPlace(k);
+                        (void)th;
+                        for (int j = 0; j < 3; ++j)
+                            o.stopAxis[o.toothStops][j] = base.Coord(j + 1), o.stopOut[o.toothStops][j] = outV.Coord(j + 1);
+                        o.stopFade[o.toothStops] = 2 * M_PI * r.stopFade[k] / r.pitch;   // single start: a lead a turn
+                        engineLog("engine: Fit's thread tooth stops at (%.6f %.6f %.6f), out (%.6f %.6f %.6f)\n", base.X(), base.Y(), base.Z(),
+                                  outV.X(), outV.Y(), outV.Z());
+                        ++o.toothStops;
+                    }
+            }
+            if (later) {
+                engineLog("engine: Fit's thread worked out for the Thread tool: %s, radius %.4f, pitch %.5f, %.4f long, from %.4f to %.4f, "
+                          "groove %zu points\n", r.internal ? "hole" : "shaft", R, c.pitch, s.length, c.from, c.to, r.profile.size());
+                continue;
+            }
+            engineLog("engine: Fit's thread built again: %s, radius %.4f, pitch %.5f %s, %.4f long, to %.4f, chamfer %s %.4f, bevel %d %.4f, "
+                      "open %d/%d, groove %zu points, run-out %.4f deep %.4f long\n", r.internal ? "hole" : "shaft", R, c.pitch, c.leftHand ? "left" : "right",
+                      s.length, c.to, c.chamfer ? "yes" : "no", c.chamferSize, c.headJoin, c.joinSize, int(s.openStart), int(s.openEnd),
+                      c.profile.size(), c.runoutDepth, c.runoutWidth);
+            const auto lap = [&](const char *what) {
+                engineLog("engine: Fit's thread: %s at %.2f s\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            };
+            {   // the groove as measured, for the log (x from the axis, y along)
+                std::string pts;
+                char b[48];
+                for (const auto &q : c.profile) {
+                    std::snprintf(b, sizeof b, " (%.4f %.4f)", q.x, q.y);
+                    pts += b;
+                }
+                engineLog("engine: Fit's thread groove:%s\n", pts.c_str());
+            }
+            // Its finishing, in order (as plain solids: built below, or by Lite).
+            // First where it stops short of its trim (meshsolid's stopAt, hammer test 2026-12-07): a band a pitch high
+            // round the groove's or tooth's middle, swept along the helix from the stop out past the wall's end, so
+            // what's past the stop is solid (a groove stopping) or air (a tooth stopping). Its side toward the change is
+            // the thread's own crest or root, exactly; its other side reaches half the depth into what is that already.
+            if (r.starts == 1)
+                for (int k = 0; k < 2; ++k) {
+                    if (r.stopKind[k] == 0)
+                        continue;
+                    const bool tooth = r.stopKind[k] == 2;
+                    // inner and outer radius of the thread as built: a hole's air rod out to airRadius, its teeth from
+                    // the bore R; a shaft's grooves down to their (levelled) floor, its crest R
+                    double floorR = R;
+                    for (const auto &q : c.profile)
+                        floorR = std::min(floorR, q.x);
+                    const double rIn = r.internal ? R : floorR, rOut = r.internal ? airRadius : R;
+                    // The piece is a shaft's solid or a hole's air: solid past a groove's stop is added to a shaft and
+                    // taken off a hole's air; air past a tooth's stop the other way round.
+                    const bool addToPiece = r.internal ? tooth : !tooth;
+                    FitSolid b;
+                    b.lead = r.pitch, b.left = r.left, b.half = 0.4995 * r.pitch;   // a hair under a pitch wide: a pitch exactly
+                    // touches itself a turn on, which the Heavy engine can't hold as one solid (its sides sit mid-groove or mid-tooth, so this
+                    // changes no shape)
+                    b.r0 = addToPiece ? rIn - 0.5 * depth : rIn;
+                    b.r1 = addToPiece ? rOut : rOut + 0.5 * depth;
+                    const auto [base, outV, th] = stopPlace(k);
+                    const gp_Vec way = dir * sign;
+                    const double wallEnd = k == 0 ? r.low : r.high;
+                    b.turns = (k == 1 ? 1 : -1) * (std::abs(wallEnd - r.stopAt[k]) + r.pitch) / r.pitch;
+                    for (int j = 0; j < 3; ++j)
+                        b.at[j] = base.Coord(j + 1), b.dir[j] = way.Coord(j + 1), b.out[j] = outV.Coord(j + 1);
+                    FitStep t;
+                    t.add = addToPiece, t.solid = b;
+                    // The piece's own tooth stopping (air past it on the piece): the Heavy engine ends it in the Thread
+                    // tool's sweep (ThreadCut::stops), its floor the grooves' own; a band's round on that floor met the
+                    // grooves' as a second copy of one surface and broke the cut (hammer test 2026-12-07, a spool screw).
+                    // Lite cuts the band (its rounds are one surface, exactly).
+                    if (!addToPiece) {
+                        const int e = (k == 1) == (sign > 0) ? 1 : 0;   // the site's start or end
+                        const gp_Vec seamV(s.seamDir[0], s.seamDir[1], s.seamDir[2]);
+                        c.stops[e] = true;
+                        c.stopAt[e] = siteH(r.stopAt[k]);
+                        c.stopTurn[e] = std::atan2(outV.Dot(dir.Crossed(seamV)), outV.Dot(seamV));
+                        t.liteOnly = true;
+                    }
+                    steps.push_back(t);
+                    engineLog("engine: Fit's thread %s stops at its %s end, %.4f along (%.4f of a turn round): %s %.9f to %.9f out, %.3f turns\n",
+                              tooth ? "tooth" : "groove", k == 0 ? "low" : "high", r.stopAt[k], th / (2 * M_PI), addToPiece ? "adding" : "taking off",
+                              b.r0, b.r1, b.turns);
+                }
+            if (!r.internal) {
+                step(false, solid(foot.Translated(gp_Vec(up) * -2.0), up, rHead + 1, 2.0));   // off its disc again
+            } else {
+                // Its countersinks: a cone from the mouth's radius in to just inside the bore.
+                for (int k = 0; k < 2; ++k) {
+                    if (r.sinkSlope[k] <= 0 || (r.blind && r.floorLow == (k == 0)))
+                        continue;
+                    const double r0 = r.endRadius[k], r1 = R - 0.1 * depth;
+                    const gp_Dir in = k == 0 ? along : along.Reversed();
+                    const gp_Pnt mouth = pointAt(k == 0 ? r.low : r.high);
+                    engineLog("engine: Fit's hole countersink at the %s end: radius %.4f, rise %.4f per mm\n", k == 0 ? "low" : "high", r0, r.sinkSlope[k]);
+                    step(true, solid(mouth.Translated(gp_Vec(in) * -1.0), in, r0 + 1.0 / r.sinkSlope[k], 1.0 + (r0 - r1) * r.sinkSlope[k], r1));
+                }
+                if (r.blind) {
+                    // A blind hole stops flat at its floor: the air past it taken off (grooves run to the floor, as the part had).
+                    const gp_Dir past = r.floorLow ? along.Reversed() : along;
+                    const gp_Pnt floorAt = pointAt(r.floorLow ? r.low : r.high);
+                    step(false, solid(floorAt, past, rHead + 1, 2.0));
+                    // Its corner cut at a cone: the air outside the cone, from the floor's flat out past the rod, taken off.
+                    const int k = r.floorLow ? 0 : 1;
+                    if (r.sinkSlope[k] > 0 && r.endRadius[k] > 0) {
+                        const double r0 = r.endRadius[k], r1 = rHead + 1, height = (r1 - r0) * r.sinkSlope[k];
+                        const gp_Dir up = past.Reversed();
+                        // The cone from a little below the floor (in what's taken off already), the round round it a little
+                        // shorter than the cone so the two never meet in a knife edge.
+                        const double below = std::min(0.5, 0.9 * r0 * r.sinkSlope[k]);
+                        const gp_Pnt base = floorAt.Translated(gp_Vec(up) * -below);
+                        engineLog("engine: Fit's hole floor corner: flat out to %.4f, rise %.4f per mm\n", r0, r.sinkSlope[k]);
+                        ring(solid(base, up, r1, below + 0.5 * height),
+                             solid(base, up, r0 - below / r.sinkSlope[k], below + height + 0.5, r1 + 0.5 / r.sinkSlope[k]));
+                    }
+                }
+                // An end narrower than the bore (a blind hole's floor chamfered round its corner): the air kept inside
+                // the cone from that end's radius out, up to where it passes the rod.
+                for (int k = 0; k < 2; ++k) {
+                    if (r.sinkSlope[k] <= 0 || r.endRadius[k] <= 0 || r.endRadius[k] >= R - 0.1 * depth)
+                        continue;
+                    const double r0 = r.endRadius[k], rise = (airRadius + 1 - r0) * r.sinkSlope[k];
+                    const gp_Dir in = k == 0 ? along : along.Reversed();
+                    const gp_Pnt end = pointAt(k == 0 ? r.low : r.high).Translated(gp_Vec(in) * -1e-3);
+                    engineLog("engine: Fit's hole end chamfer at the %s end: radius %.4f, rise %.4f per mm\n", k == 0 ? "low" : "high", r0, r.sinkSlope[k]);
+                    ring(solid(end, in, airRadius + 2, rise), solid(end, in, r0 - 1e-3 * (1 / r.sinkSlope[k]), rise, airRadius + 1));
+                }
+                // An end on a shoulder: no air past it (the narrower bore past it is the part's own).
+                for (int k = 0; k < 2; ++k) {
+                    if (!r.shoulder[k] || (r.blind && r.floorLow == (k == 0)))
+                        continue;
+                    const gp_Dir past = k == 0 ? along.Reversed() : along;
+                    engineLog("engine: Fit's hole stops on a shoulder at its %s end\n", k == 0 ? "low" : "high");
+                    step(false, solid(pointAt(k == 0 ? r.low : r.high), past, rHead + 1, 2.0));
+                }
+                // Its ends as measured where the teeth are cut away (meshsolid's trim: a chamfer, a bore at the root, the
+                // cone the thread fades into): each span between two measured points one cone (a round when level), added
+                // to the air, the end one carried 0.2 mm on past the mouth.
+                for (int k = 0; k < 2; ++k) {
+                    const auto &tr = r.trim[k];
+                    if (tr.size() < 2)
+                        continue;
+                    std::string pts;
+                    const double out = k == 0 ? -1 : 1;
+                    std::vector<std::array<double, 2>> line = tr;
+                    line.insert(line.begin(), {tr.front()[0] + 0.2 * out, tr.front()[1]});
+                    // A point measured on the rod's round or the bore's is on that very surface (hammer test 2026-12-07:
+                    // a root stretch read 0.0000007 mm off the rod made the hole's root two surfaces). Within a ten
+                    // thousandth (2026-12-08, the Varta cap: its root read 0.00001-0.00003 mm out, so the trim below took
+                    // the whole dive to the minor radius as "past the root" and the thread piece came out inside out).
+                    for (auto &q : line)
+                        for (const double on : {airRadius, R})
+                            if (on > 0 && std::abs(q[1] - on) < 1e-4)
+                                q[1] = on;
+                    // An end where the thread stops part way round (stopKind): the trim was read as the nearest wall all
+                    // round, so past the stop it reads "no tooth" at every angle and a ring to the root would take the
+                    // tooth's tail off where it still runs (hammer test 2026-12-07, an Oral-B cap: 2.3 mm³ too little).
+                    // The stop's band ends the tooth along the helix; the trim keeps only what lies out past the root
+                    // (a chamfer, a counterbore), down to its first point on the root.
+                    if (r.stopKind[k] != 0) {
+                        std::size_t keep = 0;
+                        while (keep < line.size() && line[keep][1] > airRadius + 1e-6)
+                            ++keep;
+                        if (keep < line.size())
+                            ++keep;   // the point where it reaches the root
+                        if (keep < line.size()) {
+                            engineLog("engine: Fit's hole trim at the %s end kept out past the root only (%zu of %zu points): the "
+                                      "thread stops there\n", k == 0 ? "low" : "high", keep, line.size());
+                            line.resize(keep);
+                        }
+                    }
+                    for (std::size_t i = 0; i + 1 < line.size(); ++i) {
+                        auto a = line[i], b = line[i + 1];
+                        if (a[0] > b[0])
+                            std::swap(a, b);
+                        const double height = b[0] - a[0];
+                        if (height < 1e-6)
+                            continue;
+                        step(true, std::abs(a[1] - b[1]) < 1e-9 ? solid(pointAt(a[0]), along, a[1], height) : solid(pointAt(a[0]), along, a[1], height, b[1]));
+                        char t[64];
+                        std::snprintf(t, sizeof t, " (%.4f, %.4f)", tr.size() > i ? line[i + 1][0] : 0.0, line[i + 1][1]);
+                        pts += t;
+                    }
+                    engineLog("engine: Fit's hole trimmed back at the %s end as measured:%s\n", k == 0 ? "low" : "high", pts.c_str());
+                }
+            }
+            if (m_liteBuilds) {
+                // For Lite: the recipe, not the cut (the plain wall stays as it is; Lite builds and joins it).
+                FitThreadBuild fb;
+                fb.join = !r.internal;
+                fb.base = base;
+                fb.cut = c;
+                fb.cut.siteGiven = true;
+                fb.cut.site = s;
+                fb.steps = steps;
+                m_liteBuilds->push_back(std::move(fb));
+                lap("worked out for Lite");
+                continue;
+            }
+            lap("built plain");
+            const BodyId plain = keep(body);
+            const BodyId threaded = thread(plain, {c}, why);
+            lap("threaded");
+            release(plain);
+            if (!threaded)
+                return fail("the Thread tool couldn't cut it: " + why);
+            TopoDS_Shape piece = m_bodies.at(threaded);
+            release(threaded);
+            if (std::getenv("OMAMAKE_THREAD_STAGES")) {
+                GProp_GProps g0, g1;
+                BRepGProp::VolumeProperties(body, g0);
+                BRepGProp::VolumeProperties(piece, g1);
+                engineLog("engine: Fit's thread piece %.4f mm3 plain, %.4f mm3 threaded\n", g0.Mass(), g1.Mass());   // hammer test 2026-12-07
+            }
+            for (const FitStep &t : steps) {
+                if (piece.IsNull())
+                    break;
+                if (t.liteOnly)
+                    continue;
+                // a stop's band adding to the piece shares a round with it (its crest or rod): a hair's fuzz lets the Boolean
+                // see them as the one surface (without it the Varta cap's piece fell to 854 mm3 in 2 solids, 2026-12-07)
+                const double fuzzy = t.solid.lead > 0 ? 1e-6 : 0;
+                TopoDS_Shape x = shapeOf(t.solid);
+                if (t.less)
+                    x = cutOut(x, shapeOf(t.minus));
+                const TopoDS_Shape before = piece;
+                if (t.solid.lead > 0 && std::getenv("OMAMAKE_THREAD_DUMP")) {   // probes only: the band and the piece it meets, before
+                    const std::string dir = std::getenv("OMAMAKE_THREAD_DUMP");
+                    BRepTools::Write(x, (dir + "/band.brep").c_str());
+                    BRepTools::Write(piece, (dir + "/band-piece.brep").c_str());
+                }
+                const auto stepFrom = std::chrono::steady_clock::now();
+                piece = x.IsNull() ? TopoDS_Shape() : t.add ? fused(piece, x, fuzzy) : cutOut(piece, x, fuzzy);
+                const char *const kind = t.solid.lead > 0 ? "stop band" : t.less ? "ring" : t.solid.cone ? "cone" : "round";
+                engineLog("engine: Fit's thread step: %s (%s) in %.2f s%s\n", t.add ? "added" : "taken off", kind,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - stepFrom).count(), piece.IsNull() ? ": it failed" : "");
+                // Each step's volumes and the piece's soundness in full: probes only (OMAMAKE_THREAD_STAGES). Measuring a threaded
+                // piece's volume and checking it take seconds each; the Flexium cap's four steps took 21 s with them (2026-12-08).
+                // The joined result is checked anyway.
+                if (std::getenv("OMAMAKE_THREAD_STAGES")) {   // hammer test 2026-12-07
+                    GProp_GProps gb, gp;
+                    if (!x.IsNull())
+                        BRepGProp::VolumeProperties(x, gb);
+                    if (!piece.IsNull())
+                        BRepGProp::VolumeProperties(piece, gp);
+                    int solids = 0;
+                    std::string each;
+                    for (TopExp_Explorer e(piece, TopAbs_SOLID); e.More(); e.Next()) {
+                        GProp_GProps gs;
+                        BRepGProp::VolumeProperties(e.Current(), gs);
+                        char b[32];
+                        std::snprintf(b, sizeof b, " %.4f", gs.Mass());
+                        ++solids, each += b;
+                    }
+                    if (t.solid.lead > 0)
+                        engineLog("engine: Fit's thread stop band %s, piece after it %s\n", x.IsNull() ? "none" : BRepCheck_Analyzer(x).IsValid() ? "valid" : "INVALID",
+                                  piece.IsNull() ? "none" : BRepCheck_Analyzer(piece).IsValid() ? "valid" : "INVALID");
+                    engineLog("engine: Fit's thread step: %s %.4f mm3 (%s), piece now %.4f mm3 in %d solid(s):%s\n", t.add ? "added" : "taken off", gb.Mass(),
+                              kind, gp.Mass(), solids, each.c_str());
+                }
+            }
+            if (piece.IsNull())
+                return fail(r.internal ? "the thread's hole couldn't be made" : "the thread's shaft couldn't be taken off its disc");
+            lap("ready to join");
+            built.push_back({ri, piece, foot, up, length, c});
+            const BodyId id = keep(piece);
+            const BodyId next = combine(now, {id}, r.internal ? Combine::Cut : Combine::Join, 0);
+            release(id);
+            if (!next)
+                return fail(std::string("the thread couldn't be ") + (r.internal ? "cut into the part" : "joined to the part"));
+            release(now);
+            now = next;
+            lap("joined");
+        }
+        TopoDS_Shape out = m_bodies.at(now);
+        release(now);
+        engineLog("engine: Fit's threads built again in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        return out;
+    }
+
     // Fit Curved Surfaces from given triangles: the Heavy engine's own (above), and the Lite engine's (fitTriangles,
     // its body's triangles as they are).
     BodyId fitMesh(const meshsolid::Mesh &triangles, double share, MeshStyle style, FitResult &result, std::string &why,
                    const std::function<void(const char *)> &stage) {
-        engineLog("engine: Fit Curved Surfaces from %zu points, %zu triangles\n", triangles.points.size(), triangles.triangles.size());
+        // A fingerprint of the triangles (2026-12-04, owner: logs to troubleshoot from): the two engines fit from the
+        // same triangles only when it is the same, points and order alike.
+        std::uint64_t print = 1469598103934665603ull;
+        const auto mix = [&](const void *data, std::size_t n) {
+            for (std::size_t i = 0; i < n; ++i)
+                print = (print ^ static_cast<const unsigned char *>(data)[i]) * 1099511628211ull;
+        };
+        for (const auto &p : triangles.points)
+            mix(p.data(), sizeof(double) * 3);
+        for (const auto &t : triangles.triangles)
+            mix(t.data(), sizeof(int) * 3);
+        engineLog("engine: Fit Curved Surfaces from %zu points, %zu triangles (fingerprint %016llx), style %s, share %g\n",
+                  triangles.points.size(), triangles.triangles.size(), static_cast<unsigned long long>(print),
+                  style == MeshStyle::LowPoly ? "Low Poly" : style == MeshStyle::LowRes ? "Low Res" : "Detailed", share);
         try {
             if (style == MeshStyle::LowPoly) {
                 const TopoDS_Shape joined = meshsolid::solid(triangles, stage, meshsolid::Style::LowPoly);
@@ -4743,16 +6889,123 @@ public:
                 return joined.IsNull() ? 0 : keep(joined);
             }
             meshsolid::FitReport report;
-            const TopoDS_Shape shape = meshsolid::fit(triangles, share, stage, report, styleOf(style));
+            std::map<int, FitThread> builtAs;   // each thread built again: what it was built with
+            const bool later = result.threadsLater;   // read before `result` is filled in below
+            bool leftPlain = false;                   // threads left to OmaMake's Thread tool cut
+            // Each stage logged with its time and the memory in use (2026-12-05: a thread's fit hit the memory guard
+            // with nothing in the log to say where).
+            const auto fitStart = std::chrono::steady_clock::now();
+            const auto logged = [&](const char *what) {
+                long rss = 0;
+                if (FILE *f = std::fopen("/proc/self/statm", "r")) {
+                    long pages = 0;
+                    if (std::fscanf(f, "%*ld %ld", &pages) == 1)
+                        rss = pages * (sysconf(_SC_PAGESIZE) / 1024) / 1024;
+                    std::fclose(f);
+                }
+                engineLog("engine: Fit stage \"%s\" at %.2f s, %ld MB in memory\n", what,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - fitStart).count(), rss);
+                if (stage)
+                    stage(what);
+            };
+            TopoDS_Shape shape = meshsolid::fit(triangles, share, logged, report, styleOf(style), true);
+            // Threads found cut again with the Thread tool's own grooves into the plain wall Fit made (owner,
+            // 2026-12-06); if that can't be done, fitted again with each thread as its mesh has it.
+            if (!shape.IsNull() && !report.rebuild.empty()) {
+                logged("Cutting the threads");
+                std::string whyNot;
+                std::vector<FitThread> made;
+                const TopoDS_Shape cut = cutFitThreads(shape, report, whyNot, &made, later);
+                leftPlain = later && !cut.IsNull();
+                if (cut.IsNull()) {
+                    engineLog("engine: Fit's threads couldn't be cut again (%s); fitted as the mesh has them\n", whyNot.c_str());
+                    if (m_liteBuilds)
+                        m_liteBuilds->clear();   // none half worked out: the mesh's own threads are fitted instead
+                    report = {};
+                    shape = meshsolid::fit(triangles, share, logged, report, styleOf(style), false);
+                } else {
+                    const TopoDS_Shape fitted = shape;   // the part's own flats (the plain cut's fill ends a hair off them)
+                    shape = cut;
+                    // The tags carry the thread as built: its axis made exact, its sizes as measured.
+                    for (const meshsolid::FitRebuild &r : report.rebuild) {
+                        if (r.thread < 0 || std::size_t(r.thread) >= report.threads.size())
+                            continue;
+                        meshsolid::FitThread &t = report.threads[std::size_t(r.thread)];
+                        const gp_Pnt at(r.at[0], r.at[1], r.at[2]);
+                        const gp_Vec along(r.along[0], r.along[1], r.along[2]);
+                        const gp_Pnt from = at.Translated(along * r.low);
+                        t.at = {from.X(), from.Y(), from.Z()};
+                        t.along = r.along;
+                        t.length = r.high - r.low;
+                        t.major = 2 * std::max(r.radius, r.root), t.minor = 2 * std::min(r.radius, r.root);
+                        t.internal = r.internal;
+                        t.starts = r.starts, t.lead = r.pitch * r.starts;   // the helix read as one lead: its starts counted by the rebuild
+                    }
+                    for (std::size_t i = 0; i < made.size() && i < report.rebuild.size(); ++i)
+                        if (made[i].rebuilt && report.rebuild[i].thread >= 0) {
+                            if (leftPlain)   // the plain solid as it is now: the part's own flats, not Fit's fill
+                                recordEndsOnFlats(fitted, made[i]);
+                            builtAs[report.rebuild[i].thread] = made[i];
+                        }
+                }
+            }
             if (shape.IsNull()) {
                 why = "The curved surfaces couldn't be joined into a valid solid; nothing was changed.";
                 return 0;
             }
-            if (!report.cylinders && !report.cones && !report.spheres && !report.bowls) {
+            double held = 0;
+            {
+                std::vector<double> flat;
+                std::vector<std::uint64_t> corners;
+                flat.reserve(triangles.points.size() * 3);
+                for (const auto &p : triangles.points)
+                    flat.insert(flat.end(), p.begin(), p.end());
+                corners.reserve(triangles.triangles.size() * 3);
+                for (const auto &t : triangles.triangles)
+                    for (const int c : t)
+                        corners.push_back(std::uint64_t(c));
+                held = meshVolume(flat.data(), corners.data(), triangles.triangles.size());
+            }
+            // Lite's threads still to come (Lite checks once it has them on), or OmaMake's (it checks against `held`).
+            if ((!m_liteBuilds || m_liteBuilds->empty()) && !leftPlain) {
+                const double made = refine::preciseVolume(shape);
+                engineLog("engine: Fit's volume check: mesh %.4f mm3, fitted %.4f mm3\n", held, made);
+                if (!fitVolumeHolds(held, made, why)) {
+                    engineLog("engine: Fit refused: %s\n", why.c_str());
+                    if (m_liteBuilds)
+                        m_liteBuilds->clear();
+                    return 0;
+                }
+            }
+            if (!report.cylinders && !report.cones && !report.spheres && !report.bowls && report.threads.empty()) {
                 why = "No facets here follow a cylinder, cone, sphere or smooth cap closely enough.";
                 return 0;
             }
-            result = {report.cylinders, report.cones, report.spheres, report.bowls, report.facetsLeft, report.worstMm};
+            result = {{}, report.cylinders, report.cones, report.spheres, report.bowls, report.facetsLeft, report.worstMm};
+            result.threadsLater = leftPlain, result.meshVolume = held;
+            for (std::size_t ti = 0; ti < report.threads.size(); ++ti) {
+                const meshsolid::FitThread &t = report.threads[ti];
+                FitThread o;
+                if (const auto b = builtAs.find(int(ti)); b != builtAs.end())
+                    o = b->second;
+                for (int i = 0; i < 3 && !o.rebuilt; ++i)   // built again: from its tip or mouth, as the Thread tool reads it
+                    o.at[i] = t.at[std::size_t(i)], o.along[i] = t.along[std::size_t(i)];
+                if (!o.rebuilt)
+                    o.lead = t.lead, o.left = t.left;
+                o.length = t.length, o.major = t.major, o.minor = t.minor;
+                o.internal = t.internal, o.starts = t.starts, o.taper = t.taper;
+                result.threads.push_back(o);
+            }
+            {
+                TopTools_IndexedMapOfShape faces, edges;
+                TopExp::MapShapes(shape, TopAbs_FACE, faces);
+                TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+                engineLog("engine: Fit Curved Surfaces made %d faces, %d edges, volume %.6f mm3: %d cylinders, %d cones, %d spheres, "
+                          "%d smooth caps, %d facets left, worst %.4f mm\n", faces.Extent(), edges.Extent(), refine::preciseVolume(shape), report.cylinders,
+                          report.cones, report.spheres, report.bowls, report.facetsLeft, report.worstMm);
+                if (const char *dump = std::getenv("OMAMAKE_THREAD_DUMP"))   // probes only: Fit's solid, to set against Lite's
+                    BRepTools::Write(shape, (std::string(dump) + "/fit-heavy.brep").c_str());
+            }
             return keep(shape);
         } catch (const Standard_Failure &failure) {
             why = failure.GetMessageString();
@@ -4760,27 +7013,9 @@ public:
         }
     }
 
+    // The one STEP writer both engines write through (stepwrite.h, 2026-12-10).
     bool exportStep(BodyId body, const std::string &path, std::string &why) const override {
-        try {
-            Interface_Static::SetCVal("write.step.unit", "MM");
-            // A tight fillet is a torus whose tube is wider than its ring. Written as a revolved
-            // circle, Fusion takes the wrong branch of it and dents the surface in. As an exact
-            // spline there's only the patch itself to read.
-            const TopoDS_Shape shape = ShapeCustom::ConvertToBSpline(m_bodies.at(body), false, true, false, false);
-            STEPControl_Writer writer;
-            if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone) {
-                why = "That body couldn't be put in a STEP file.";
-                return false;
-            }
-            if (writer.Write(path.c_str()) != IFSelect_RetDone) {
-                why = "Couldn't write that file.";
-                return false;
-            }
-            return true;
-        } catch (const Standard_Failure &failure) {
-            why = failure.GetMessageString();
-            return false;
-        }
+        return heavy::writeStepShape(m_bodies.at(body), path, why);
     }
 
     std::string saveBody(BodyId body) const override {
@@ -4818,9 +7053,27 @@ public:
         // A mesh imported in Lite (no exact solid: Lite's triangles are the body): made into a solid as this engine's
         // own Import Mesh makes one, the triangles kept for Fit Curved Surfaces as Import Mesh keeps the file's.
         if (std::vector<double> points; bytes.size() >= 8 && bytes.compare(0, 6, "OMLITE") == 0) {
+            // The file's own triangles when the file carries them (2026-12-08): Lite's body is its triangles after its
+            // flat layout (points moved onto their planes, pinched flats split), and Fit run again on those came out
+            // other than the Heavy engine's own Fit (the Tr10 knob 164 faces against 28, a cap refused 3.1 % small).
+            if (const auto source = Sources::of(bytes)) {
+                try {
+                    const TopoDS_Shape shape = meshsolid::solid(*source, [](const char *) {});
+                    if (!shape.IsNull()) {
+                        const BodyId id = keep(shape);
+                        m_imported.emplace(id, source);
+                        engineLog("engine: a mesh imported in Lite made into a solid from the file's own %zu triangles\n", source->triangles.size());
+                        return id;
+                    }
+                    engineLog("engine: a mesh imported in Lite: its file's triangles made no solid; Lite's own taken\n");
+                } catch (const Standard_Failure &failure) {
+                    engineLog("engine: a mesh imported in Lite: its file's triangles made no solid (%s); Lite's own taken\n", failure.GetMessageString());
+                }
+            }
             std::vector<std::uint64_t> corners;
             if (!liteImportedTriangles(bytes, points, corners))
-                return 0;
+                return 0;   // no imported mesh (a Lite body with curves, a fitted one): nothing this engine reads
+            engineLog("engine: a mesh imported in Lite, no file triangles with it: Lite's own taken (%zu)\n", corners.size() / 3);
             try {
                 meshsolid::Mesh triangles;
                 triangles.points.reserve(points.size() / 3);
@@ -4935,6 +7188,125 @@ public:
         m_imported.erase(body);
     }
 
+    // Slivers out of a body going into the model (engine.h). Pieces: each solid's volume and surface area. Faces:
+    // each face's area (to 1 %, enough to tell a sliver) and outline length; any found are folded into the faces beside
+    // them by OpenCascade's Shape Healing (ShapeFix_FixSmallFace, as foldTinyFaces), kept only if the body comes out
+    // sound, with fewer faces, the same volume to a millionth and no sliver face left; else the body stays as it was
+    // and why is said in full.
+    bool withoutSlivers(BodyId body, std::string &said) override {
+        said.clear();
+        if (!m_bodies.count(body))
+            return false;
+        const auto started = std::chrono::steady_clock::now();
+        TopoDS_Shape shape = m_bodies.at(body);
+        bool changed = false;
+        const auto volumeOf = [](const TopoDS_Shape &s) { GProp_GProps p; BRepGProp::VolumeProperties(s, p); return p.Mass(); };
+        const auto areaOf = [](const TopoDS_Shape &s) { GProp_GProps p; BRepGProp::SurfaceProperties(s, p, 1e-2); return std::abs(p.Mass()); };
+        try {
+            // 1. pieces
+            std::vector<TopoDS_Shape> solids;
+            for (TopExp_Explorer e(shape, TopAbs_SOLID); e.More(); e.Next())
+                solids.push_back(e.Current());
+            if (solids.size() > 1) {
+                std::vector<TopoDS_Shape> kept;
+                int gone = 0;
+                double goneVolume = 0;
+                for (const TopoDS_Shape &s : solids) {
+                    const double v = std::abs(volumeOf(s)), a = areaOf(s);
+                    if (v < kSliverVolume || (a > 0 && 2 * v / a < kSliverWidth)) {
+                        ++gone;
+                        goneVolume += v;
+                    } else {
+                        kept.push_back(s);
+                    }
+                }
+                char line[200];
+                if (gone && !kept.empty()) {
+                    if (kept.size() == 1) {
+                        shape = kept.front();
+                    } else {
+                        TopoDS_Compound c;
+                        BRep_Builder b;
+                        b.MakeCompound(c);
+                        for (const TopoDS_Shape &s : kept)
+                            b.Add(c, s);
+                        shape = c;
+                    }
+                    changed = true;
+                    std::snprintf(line, sizeof line, "%d sliver piece(s) taken out (%.3g mm3 in all); ", gone, goneVolume);
+                    said += line;
+                } else if (gone) {
+                    std::snprintf(line, sizeof line, "every piece of it is a sliver (%d): left as it is; ", gone);
+                    said += line;
+                }
+            }
+            // 2. faces
+            const auto thinFaces = [&](const TopoDS_Shape &s, double &smallest) {
+                int thin = 0;
+                smallest = 1e300;
+                for (TopExp_Explorer f(s, TopAbs_FACE); f.More(); f.Next()) {
+                    const double a = areaOf(f.Current());
+                    GProp_GProps l;
+                    BRepGProp::LinearProperties(f.Current(), l);
+                    const double around = l.Mass(), width = around > 0 ? 2 * a / around : 0;
+                    if (a < kSliverArea || width < kSliverWidth) {
+                        ++thin;
+                        smallest = std::min(smallest, width);
+                    }
+                }
+                return thin;
+            };
+            double narrowest = 0;
+            if (const int thin = thinFaces(shape, narrowest)) {
+                int before = 0, after = 0;
+                for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next())
+                    ++before;
+                ShapeFix_FixSmallFace small;
+                small.Init(shape);
+                small.SetPrecision(kSliverWidth);
+                small.SetMaxTolerance(std::max(kSliverWidth, loosest(shape)));
+                small.Perform();
+                const TopoDS_Shape out = small.FixShape();
+                double left = 0;
+                const int still = out.IsNull() ? thin : thinFaces(out, left);
+                if (!out.IsNull())
+                    for (TopExp_Explorer f(out, TopAbs_FACE); f.More(); f.Next())
+                        ++after;
+                const double was = volumeOf(shape), now = out.IsNull() ? was : volumeOf(out);
+                const bool good = !out.IsNull() && after < before && still == 0 && soundSolid(out)
+                                  && std::abs(now - was) <= 1e-6 * std::max(1.0, std::abs(was));
+                char line[300];
+                if (good) {
+                    shape = out;
+                    changed = true;
+                    std::snprintf(line, sizeof line, "%d sliver face(s) (narrowest %.3g mm) folded into the faces beside them, %d face(s) fewer, volume %+.3g mm3; ",
+                                  thin, narrowest, before - after, now - was);
+                } else {
+                    std::snprintf(line, sizeof line, "%d sliver face(s) (narrowest %.3g mm) COULDN'T be folded in: %s (%d face(s) to %d, %d sliver(s) still, volume %+.3g mm3); ",
+                                  thin, narrowest, out.IsNull() ? "Shape Healing gave nothing back" : !soundSolid(out) ? "the result isn't sound" : "it changed more than the slivers",
+                                  before, after, still, now - was);
+                }
+                said += line;
+            }
+        } catch (const Standard_Failure &failure) {
+            said += std::string("the sliver check failed: ") + failure.GetMessageString();
+        }
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (changed) {
+            m_bodies.erase(body);
+            m_bodies.emplace(body, shape);
+            m_usable.erase(body);
+            m_sound.erase(body);
+        }
+        if (!said.empty()) {
+            said = "body " + std::to_string(body) + ": " + said;
+            engineLog("engine: slivers: %s%.2f s\n", said.c_str(), took);
+        } else if (took > 0.05) {
+            engineLog("engine: slivers: body %llu has none, checked in %.2f s\n", (unsigned long long)body, took);
+        }
+        return changed;
+    }
+
 private:
     // The body, or its mended copy: checked once, as a body never changes once made.
     const TopoDS_Shape &usable(BodyId body) {
@@ -4980,7 +7352,17 @@ private:
         Map::iterator find(BodyId id) const { back(id); return m_live.find(id); }
         Map::iterator end() const { return m_live.end(); }
         std::size_t count(BodyId id) const { return m_live.count(id) || m_onDisk.count(id); }
-        const TopoDS_Shape &at(BodyId id) const { back(id); return m_live.at(id); }
+        // A body it doesn't hold: said in the log, and an empty shape back, so the caller finds nothing there and says
+        // so its own way (owner, 2026-12-03: "tidy up"; it threw, and a throw on the window's thread or a worker closed
+        // the program, as an opened file's old body number did on 2026-12-02).
+        const TopoDS_Shape &at(BodyId id) const {
+            back(id);
+            if (const auto f = m_live.find(id); f != m_live.end())
+                return f->second;
+            engineLog("engine: body %lu asked for but not held; taken as empty\n", static_cast<unsigned long>(id));
+            static const TopoDS_Shape none;
+            return none;
+        }
         std::pair<Map::iterator, bool> emplace(BodyId id, const TopoDS_Shape &shape) { return m_live.emplace(id, shape); }
         void erase(BodyId id) {
             m_live.erase(id);
@@ -5033,6 +7415,11 @@ private:
     bool m_chamfering = false;   // combineAt is cutting for a chamfer (see mergeable)
     bool m_sweepEdges = false;   // GB-055: the set's edges all run through (see chamfer)
     std::string m_whyNot; // why the last extrude or combine that gave 0 couldn't be done, for the person
+public:
+    // Fit for Lite (owner, 2026-12-07): set, Fit's threads aren't cut here; each is worked out as it would be built and
+    // its recipe put here (FitThreadBuild), the plain wall left as it is, for the Lite engine to build them itself.
+    std::vector<FitThreadBuild> *m_liteBuilds = nullptr;
+private:
     std::unordered_map<BodyId, std::shared_ptr<const meshsolid::Mesh>> m_imported;    // the triangles an imported mesh came in as
 
     // Saved bytes -> the mesh their body came in as, for every engine in the program (the history's
@@ -5149,7 +7536,15 @@ static double deflectionFor(const TopoDS_Shape &shape) {
 }
 
 Mesh HeavyEngine::mesh(BodyId body) const {
-    const TopoDS_Shape &shape = m_bodies.at(body);
+    // A body this engine doesn't hold: nothing to draw, said, never a closed app (as Lite). Opening a file saved without
+    // its solids listed its bodies by their old numbers until the rebuild made them; the background job drawing the
+    // opened bodies asked for one and the app closed (owner, 2026-12-02: "fix the crashes").
+    const auto held = m_bodies.find(body);   // one parked on disk read back (and said if it can't be)
+    if (held == m_bodies.end()) {
+        engineLog("mesh: body %lu isn't held by this engine; nothing drawn for it\n", static_cast<unsigned long>(body));
+        return {};
+    }
+    const TopoDS_Shape &shape = held->second;
     // Test-only (owner, 2026-11-24: fillets, chamfers and a sphere "compared" at the Manifold preview's density, to see
     // where it starts to look smooth): with OMAMAKE_PREVIEW_LOOK set, each body is drawn as a Manifold preview of it
     // would be: cut into triangles at the preview's density (as Thread's quick preview, its round half the body's
@@ -5169,6 +7564,73 @@ Mesh HeavyEngine::mesh(BodyId body) const {
     return meshShape(shape, deflectionFor(shape));
 }
 
+// OCC 7.9's cone seam splitter (BRepMesh_ModelPreProcessor.cxx, SeamEdgeAmplifier::splitEdge) tells a seam's two
+// sides apart by reading each one's curve at its FirstParameter, against the other's end within 1e-7. An unbounded
+// 2D line's FirstParameter is -1e100, so a seam line leaning by even 1e-16 reads about 1e85 there; a bounded one
+// leaning more than 1e-7 across its length fails the same test. Either way the sides are swapped, the points it
+// adds along the seam land on the far side, the cone's outline crosses itself and the cone is left bare
+// (2026-12-08, the tripod knob's fitted hub and rim chamfers; Lite then refused the body). So each cone's seam
+// lines are bounded to their edge's own range, and a seam leaning less than 1e-5 mm along the cone is stood
+// straight up at its middle, the edge's tolerance raised to cover the shift (said in the log).
+static void boundConeSeams(const TopoDS_Shape &shape) {
+    BRep_Builder builder;
+    for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next()) {
+        // Read and written on the face as stored: on a reversed face OpenCascade hands back the seam's two sides
+        // the other way round, and writing them back so swapped them on the body itself (2026-12-08: Heavy's
+        // capsks came out 17 mm3 big and vartacap's Fit was refused, 179 % big).
+        const TopoDS_Face face = TopoDS::Face(f.Current().Oriented(TopAbs_FORWARD));
+        BRepAdaptor_Surface surface(face, false);
+        if (surface.GetType() != GeomAbs_Cone)
+            continue;
+        for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next()) {
+            const TopoDS_Edge edge = TopoDS::Edge(e.Current());
+            if (edge.Orientation() != TopAbs_FORWARD || !BRep_Tool::IsClosed(edge, face))
+                continue;
+            try {
+                double a0, a1, b0, b1;
+                const Handle(Geom2d_Curve) forward = BRep_Tool::CurveOnSurface(edge, face, a0, a1);
+                const Handle(Geom2d_Curve) back = BRep_Tool::CurveOnSurface(TopoDS::Edge(edge.Reversed()), face, b0, b1);
+                if (forward.IsNull() || back.IsNull() || !forward->IsKind(STANDARD_TYPE(Geom2d_Line)) ||
+                    !back->IsKind(STANDARD_TYPE(Geom2d_Line)) || !(a0 < a1) || !(b0 < b1))
+                    continue;
+                const gp_Pnt2d fs = forward->Value(a0), fe = forward->Value(a1), bs = back->Value(b0), be = back->Value(b1);
+                const double lean = std::max(std::abs(fe.X() - fs.X()), std::abs(be.X() - bs.X()));
+                // How far round the cone that lean is, at its widest.
+                double widest = 0;
+                for (const gp_Pnt2d &q : {fs, fe})
+                    widest = std::max(widest, std::abs(surface.Cone().RefRadius() + q.Y() * std::sin(surface.Cone().SemiAngle())));
+                Handle(Geom2d_Curve) f2, b2;
+                double tolerance = BRep_Tool::Tolerance(edge);
+                if (lean > 0 && lean * widest < 1e-5) {
+                    // Straight up the cone at each side's middle, over the same stretch of the edge.
+                    const auto upright = [&](const gp_Pnt2d &s0, const gp_Pnt2d &s1, double t0, double t1) -> Handle(Geom2d_Curve) {
+                        const double u = (s0.X() + s1.X()) / 2, dv = (s1.Y() - s0.Y()) / (t1 - t0);
+                        // dv is +1 or -1 (checked below), so the line's own parameter is the edge's.
+                        return new Geom2d_TrimmedCurve(new Geom2d_Line(gp_Pnt2d(u, s0.Y() - dv * t0), gp_Dir2d(0, dv > 0 ? 1 : -1)), t0, t1);
+                    };
+                    // Only where the line runs at one rate along v (a cone's seam does): then t maps straight across.
+                    if (std::abs(std::abs((fe.Y() - fs.Y()) / (a1 - a0)) - 1) > 1e-9 || std::abs(std::abs((be.Y() - bs.Y()) / (b1 - b0)) - 1) > 1e-9)
+                        continue;
+                    f2 = upright(fs, fe, a0, a1);
+                    b2 = upright(bs, be, b0, b1);
+                    tolerance = std::max(tolerance, lean * widest * 1.5);
+                    if (lean * widest > 1e-9)
+                        engineLog("mesh: a cone's seam leaned %.2e mm round it: stood straight up for the mesher, edge tolerance %.2e mm\n",
+                                  lean * widest, tolerance);
+                } else {
+                    f2 = new Geom2d_TrimmedCurve(forward, a0, a1);
+                    b2 = new Geom2d_TrimmedCurve(back, b0, b1);
+                }
+                builder.UpdateEdge(edge, f2, b2, face, tolerance);
+                for (TopExp_Explorer v(edge, TopAbs_VERTEX); v.More(); v.Next())
+                    if (BRep_Tool::Tolerance(TopoDS::Vertex(v.Current())) < tolerance)
+                        builder.UpdateVertex(TopoDS::Vertex(v.Current()), tolerance);
+            } catch (const Standard_Failure &) {
+            }
+        }
+    }
+}
+
 // A shape as a Manifold solid: meshed `deflection` close (a copy: the shape itself isn't touched), its faces'
 // shared edges' points made one.
 static manifold::Manifold manifoldOf(const TopoDS_Shape &shape, double deflection) {
@@ -5179,6 +7641,7 @@ static manifold::Manifold manifoldOf(const TopoDS_Shape &shape, double deflectio
     mesher.DeflectionInterior = deflection * kInteriorShare;
     mesher.MinSize = deflection * kInteriorShare;
     mesher.MeshAlgo = IMeshTools_MeshAlgoType_Delabella;
+    boundConeSeams(own);
     BRepMesh_IncrementalMesh(own, mesher);
     manifold::MeshGL64 m;
     m.numProp = 3;
@@ -5549,6 +8012,7 @@ static Mesh meshShape(const TopoDS_Shape &shape, double deflection) {
     mesher.MinSize = mesher.Deflection * kInteriorShare;
     mesher.InParallel = true;
     mesher.MeshAlgo = IMeshTools_MeshAlgoType_Delabella;   // ten times quicker on a face full of holes
+    boundConeSeams(shape);
     BRepMesh_IncrementalMesh(shape, mesher);
     // Delabella quietly leaves some faces bare (walls swept from an ellipse arc, as a pushed face of
     // a converted body has): those get the standard mesher, or they'd be missing from the screen.
@@ -5686,12 +8150,37 @@ static Mesh meshShape(const TopoDS_Shape &shape, double deflection) {
     for (const ShownEdge &shown : shownEdges(shape, seams)) {
         TopLoc_Location loc;
         const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(shown.face, loc);
-        const Handle(Poly_PolygonOnTriangulation) poly = BRep_Tool::PolygonOnTriangulation(shown.edge, tri, loc);
         const gp_Trsf place = loc.Transformation();
+        // Its parts' points one after another (an edge cut only where a seam ends on it is drawn as one line).
         std::vector<float> line;
-        for (int i = 1; i <= poly->NbNodes(); ++i) {
-            const gp_Pnt p = tri->Node(poly->Node(i)).Transformed(place);
-            line.insert(line.end(), {float(p.X()), float(p.Y()), float(p.Z())});
+        for (const TopoDS_Edge &piece : shown.pieces) {
+            const Handle(Poly_PolygonOnTriangulation) poly = BRep_Tool::PolygonOnTriangulation(piece, tri, loc);
+            if (poly.IsNull())
+                continue;
+            std::vector<gp_Pnt> run;
+            for (int i = 1; i <= poly->NbNodes(); ++i)
+                run.push_back(tri->Node(poly->Node(i)).Transformed(place));
+            if (!line.empty() && run.size() > 1) {
+                // The part goes on at whichever end of the line it meets: at the head, the line so far is turned round
+                // first (a chain turned round is still one chain). Only the first part's way round was checked before,
+                // and only when the line held its points alone: a two-start thread's crest rim, cut where the seam
+                // meets it, was drawn from the seam down, then 7.4 mm back up, its 0.3 mm past the seam never drawn
+                // (owner, 2026-12-02: the thread tests, 0.109 mm off Lite).
+                const auto at = [&](std::size_t k) { return gp_Pnt(line[k], line[k + 1], line[k + 2]); };
+                const gp_Pnt head = at(0), tail = at(line.size() - 3);
+                if (std::min(head.Distance(run.front()), head.Distance(run.back())) < std::min(tail.Distance(run.front()), tail.Distance(run.back()))) {
+                    std::vector<float> turned;
+                    for (std::size_t k = line.size(); k >= 3; k -= 3)
+                        turned.insert(turned.end(), line.begin() + long(k) - 3, line.begin() + long(k));
+                    line.swap(turned);
+                }
+                const gp_Pnt last = at(line.size() - 3);
+                if (last.Distance(run.back()) < last.Distance(run.front()))
+                    std::reverse(run.begin(), run.end());
+                run.erase(run.begin());    // the point they share, once
+            }
+            for (const gp_Pnt &p : run)
+                line.insert(line.end(), {float(p.X()), float(p.Y()), float(p.Z())});
         }
         for (std::size_t i = 3; i < line.size(); i += 3)
             out.edgeLines.insert(out.edgeLines.end(), line.begin() + long(i) - 3, line.begin() + long(i) + 3);
@@ -5711,7 +8200,7 @@ namespace {
 // A shape the Heavy engine holds, mended if it must be and cut into triangles for Lite (Import STEP for Lite, and a
 // Heavy-saved solid opened in Lite: one way for both).
 bool shapeTriangles(TopoDS_Shape shape, FacedTriangles &out, std::string &why, const std::function<void(const char *)> &stage,
-                    const char *what);
+                    const char *what, const std::vector<FitThread> *threads = nullptr);
 } // namespace
 
 bool stepTriangles(const std::string &path, FacedTriangles &out, std::string &why, const std::function<void(const char *)> &stage,
@@ -5765,8 +8254,10 @@ bool meshSourceRead(const std::string &bytes, std::vector<double> &points, std::
 
 bool fitTriangles(const std::vector<double> &points, const std::vector<std::uint64_t> &corners, double share, MeshStyle style,
                   FacedTriangles &out, FitResult &result, std::string &why, const std::function<void(const char *)> &stage,
-                  std::string *exact) {
+                  std::string *exact, std::vector<FitThreadBuild> *liteBuilds) {
     out = {};
+    if (liteBuilds)
+        liteBuilds->clear();
     TopoDS_Shape shape;
     try {
         // Points joined by position (as meshsolid::read and fromShape hand them): Fit finds its curves from the
@@ -5785,17 +8276,19 @@ bool fitTriangles(const std::vector<double> &points, const std::vector<std::uint
         for (std::size_t k = 0; k + 2 < corners.size(); k += 3)
             mesh.triangles.push_back({number[corners[k]], number[corners[k + 1]], number[corners[k + 2]]});
         HeavyEngine fitter;
+        fitter.m_liteBuilds = liteBuilds;
         const BodyId body = fitter.fitMesh(mesh, share, style, result, why, stage);
         if (!body)
             return false;
         shape = fitter.shapeOf(body);
+        // The plain wall alone isn't the finished part when Lite builds the threads: no exact solid kept for it.
         if (exact)
-            *exact = fitter.saveBody(body);
+            *exact = liteBuilds && !liteBuilds->empty() ? std::string() : fitter.saveBody(body);
     } catch (const Standard_Failure &failure) {
         why = failure.GetMessageString();
         return false;
     }
-    if (!shapeTriangles(std::move(shape), out, why, stage, "fitted solid for Lite"))
+    if (!shapeTriangles(std::move(shape), out, why, stage, "fitted solid for Lite", &result.threads))
         return false;
     giveMemoryBack("Fit Curved Surfaces for Lite");
     return true;
@@ -5825,7 +8318,9 @@ bool exactTriangles(const std::string &bytes, FacedTriangles &out, std::string &
 
 namespace {
 bool shapeTriangles(TopoDS_Shape shape, FacedTriangles &out, std::string &why, const std::function<void(const char *)> &stage,
-                    const char *what) {
+                    const char *what, const std::vector<FitThread> *threads) {
+    // A saved solid opened by Lite (not a STEP file: its spline faces are left as they are, no slower to open).
+    const bool exactSolid = std::strcmp(what, "exact solid for Lite") == 0;
     out = {};
     try {
         // A body OpenCascade's own check finds fault with is put right as the Heavy engine puts it right before its
@@ -5868,6 +8363,68 @@ bool shapeTriangles(TopoDS_Shape shape, FacedTriangles &out, std::string &why, c
                     std::swap(b, c);
                 out.corners.insert(out.corners.end(), {base + std::uint64_t(a - 1), base + std::uint64_t(b - 1), base + std::uint64_t(c - 1)});
                 out.face.push_back(faceNumber);
+            }
+            out.surfaces.resize(faceNumber + 1);
+            out.surfaces[faceNumber] = exactSurfaceOf(face);
+            // Fit's threads (2026-12-06): a flank told as the screw it is about its thread's own axis and lead, so
+            // Lite marks it a Helix as its own Thread tool's (and knows it a thread's when clicked).
+            if (threads && out.surfaces[faceNumber].kind == ExactSurface::Other) {
+                const std::vector<std::array<double, 6>> pts = sampleFacePoints(face, true);
+                bool screwed = false;
+                for (const FitThread &t : *threads) {
+                    ExactSurface screw;
+                    if (t.lead > 0 && screwAbout(pts, t.at, t.along, t.lead, 1e-5, screw)) {
+                        out.surfaces[faceNumber] = screw, screwed = true;
+                        break;
+                    }
+                }
+                // A crest or root strip the Thread tool left a spline on its cylinder: the cylinder it lies on.
+                if (!screwed) {
+                    const ExactSurface plain = recognizeSurface(pts, 1e-5, 1e-5);
+                    if (plain.kind <= ExactSurface::Torus)
+                        out.surfaces[faceNumber] = plain;
+                    else {   // never silent: which face stays unknown to Lite, and how near each thread's screw it came
+                        Bnd_Box box;
+                        BRepBndLib::Add(face, box);
+                        std::string near;
+                        for (const FitThread &t : *threads) {
+                            ExactSurface screw;
+                            double worst = -1;
+                            screwAbout(pts, t.at, t.along, t.lead, 1e-5, screw, &worst);
+                            const gp_Pnt o(t.at[0], t.at[1], t.at[2]);
+                            const gp_Vec d = gp_Vec(t.along[0], t.along[1], t.along[2]).Normalized();
+                            double rLo = 1e9, rHi = 0;
+                            for (const auto &q : pts) {
+                                const gp_Vec v(o, gp_Pnt(q[0], q[1], q[2]));
+                                const double r = (v - d * v.Dot(d)).Magnitude();
+                                rLo = std::min(rLo, r), rHi = std::max(rHi, r);
+                            }
+                            char b[128];
+                            std::snprintf(b, sizeof b, " %.2g [r %.3f-%.3f; thread %.3f-%.3f]", worst, rLo, rHi, std::min(t.wall, t.teeth), std::max(t.wall, t.teeth));
+                            near += b;
+                        }
+                        const gp_Pnt mid((box.CornerMin().XYZ() + box.CornerMax().XYZ()) / 2);
+                        engineLog("engine: Fit's face %d (%d points, around (%.3f %.3f %.3f)) is no screw of a thread and no plain surface: "
+                                  "Lite won't know it; off each thread's screw by (rad, -1 a plain turn):%s\n",
+                                  faceNumber, int(pts.size()), mid.X(), mid.Y(), mid.Z(), near.c_str());
+                    }
+                }
+            } else if (!threads && exactSolid && out.surfaces[faceNumber].kind == ExactSurface::Other) {
+                // A saved solid opened by Lite (2026-12-08): no thread list with it, and its thread's flanks (OpenCascade's
+                // splines) stayed unknown to Lite, every one "other" where the Heavy engine names them helical (the Tr10
+                // knob opened with no thread tags at all). Named from points on it as the Heavy engine names its own faces
+                // (Document::exactShapeNamed, recognizeSurface), to 0.00001 mm and rad.
+                const std::vector<std::array<double, 6>> pts = sampleFacePoints(face, true);
+                const ExactSurface named = pts.size() >= 12 ? recognizeSurface(pts, 1e-5, 1e-5) : ExactSurface();
+                if (named.kind != ExactSurface::Other && named.kind != ExactSurface::Spline)
+                    out.surfaces[faceNumber] = named;
+                else {   // never silent
+                    Bnd_Box box;
+                    BRepBndLib::Add(face, box);
+                    const gp_Pnt mid((box.CornerMin().XYZ() + box.CornerMax().XYZ()) / 2);
+                    engineLog("engine: %s: face %d (%d points, around (%.3f %.3f %.3f)) is no surface Lite marks; Lite draws it from its triangles\n",
+                              what, faceNumber, int(pts.size()), mid.X(), mid.Y(), mid.Z());
+                }
             }
         }
     } catch (const Standard_Failure &failure) {

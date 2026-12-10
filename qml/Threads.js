@@ -36,7 +36,7 @@ const isoCoarse = [[1, 0.25], [1.1, 0.25], [1.2, 0.25], [1.4, 0.3], [1.6, 0.35],
 // ISO 261 fine pitches: [d, [P...]]
 const isoFine = [[1, [0.2]], [1.2, [0.2]], [1.4, [0.2]], [1.6, [0.2]], [1.8, [0.2]], [2, [0.25]], [2.5, [0.35]],
     [3, [0.35]], [3.5, [0.35]], [4, [0.5]], [4.5, [0.5]], [5, [0.5]], [5.5, [0.5]], [6, [0.75]], [7, [0.75]],
-    [8, [1, 0.75]], [9, [1, 0.75]], [10, [1.25, 1, 0.75]], [11, [1, 0.75]], [12, [1.5, 1.25, 1]],
+    [8, [1, 0.75]], [9, [1, 0.75]], [10, [1.25, 1, 0.75]], [11, [1, 0.75]], [12, [1.5, 1.25, 1]], [13.5, [1]],
     [14, [1.5, 1.25, 1]], [15, [1.5, 1]], [16, [1.5, 1]], [17, [1.5, 1]], [18, [2, 1.5, 1]], [20, [2, 1.5, 1]],
     [22, [2, 1.5, 1]], [24, [2, 1.5, 1]], [25, [2, 1.5, 1]], [26, [1.5]], [27, [2, 1.5, 1]], [28, [2, 1.5, 1]],
     [30, [3, 2, 1.5, 1]], [32, [2, 1.5]], [33, [3, 2, 1.5]], [35, [1.5]], [36, [3, 2, 1.5]], [38, [1.5]],
@@ -56,6 +56,8 @@ const unef = [["#12", 32], ["1/4", 32], ["5/16", 32], ["3/8", 32], ["7/16", 28],
     ["11/16", 24], ["3/4", 20], ["13/16", 20], ["7/8", 20], ["15/16", 20], ["1", 20], ["1-1/16", 18], ["1-1/8", 18],
     ["1-3/16", 18], ["1-1/4", 18], ["1-5/16", 18], ["1-3/8", 18], ["1-7/16", 18], ["1-1/2", 18], ["1-9/16", 18],
     ["1-5/8", 18], ["1-11/16", 18]]
+// Unified special (UNS, ASME B1.1: the Unified form on a size and pitch off the series) asked for (owner, 2026-12-05).
+const uns = [["5/8", 27], ["5/8", 28], ["1/2", 36], ["0.578", 28], ["3/4", 24]]
 
 // Whitworth (BS 84)
 const bsw = [["1/16", 60], ["3/32", 48], ["1/8", 40], ["5/32", 32], ["3/16", 24], ["7/32", 24], ["1/4", 20], ["5/16", 18],
@@ -134,6 +136,7 @@ const families = {
     unc:     { label: "UNC",                 system: "inch",   rank: 0, words: "unc unified coarse sae inch standard" },
     unf:     { label: "UNF",                 system: "inch",   rank: 1, words: "unf unified fine sae inch standard" },
     unef:    { label: "UNEF",                system: "inch",   rank: 4, words: "unef unified extra fine inch" },
+    uns:     { label: "UNS",                 system: "inch",   rank: 4, words: "uns unified special sae inch standard" },
     un8:     { label: "8-UN",                system: "inch",   rank: 6, words: "un 8un 8-un constant pitch unified inch" },
     un12:    { label: "12-UN",               system: "inch",   rank: 6, words: "un 12un 12-un constant pitch unified inch" },
     un16:    { label: "16-UN",               system: "inch",   rank: 6, words: "un 16un 16-un constant pitch unified inch" },
@@ -225,6 +228,11 @@ function build() {
     unified(unc, "unc", "UNC")
     unified(unf, "unf", "UNF")
     unified(unef, "unef", "UNEF")
+    for (const [s, t] of uns) {
+        const d = fracValue(s) * IN, p = IN / t, m = iso60(d, p), shown = s[0] === "0" ? s.slice(1) : s
+        out.push(make({ fam: "uns", name: shown + "-" + tpiText(t) + " UNS", extra: shown + " " + num(fracValue(s)),
+                        major: d, pitch: p, tpi: t, angle: 60, holeMinor: m.holeMinor, shaftMinor: m.shaftMinor }))
+    }
     // constant-pitch UN series (ASME B1.1): the sizes not already UNC/UNF/UNEF at that pitch
     const taken = {}
     for (const t of out) if (t.tpi) taken[num(t.major) + "/" + t.tpi] = true
@@ -331,11 +339,77 @@ function build() {
         out.push(make({ fam: "din2353", name: series + "  M" + d + "x" + num(p), extra: series.toLowerCase() + " m" + d + " m" + d + "x" + num(p), major: d, pitch: p, angle: 60,
                         holeMinor: m.holeMinor, shaftMinor: m.shaftMinor }))
     }
-    for (let i = 0; i < out.length; ++i) out[i].order = i
+    for (let i = 0; i < out.length; ++i) {
+        const t = out[i]
+        t.order = i
+        // Shown as size - pitch, its standard last, in one of three groups (owner, 2026-12-05); the key keeps the
+        // name it was made with, so threads in saved designs are found again; search still knows the old name.
+        t.standard = t.family
+        t.group = groupNames[t.fam] || (t.system === "metric" ? "Metric" : "SAE")
+        t.family = t.group
+        t.name = shownName(t)
+        t.words += " " + t.name.toLowerCase() + " " + t.group.toLowerCase()
+        t.sizeMm = t.pipe && t.nominal ? fracValue(t.nominal) * IN : t.major
+    }
     return out
 }
 
+// ---- the three groups and the names shown (owner, 2026-12-05) ----------------------------------------------
+// SAE: every inch thread (Unified, pipe, British, ACME, hose); Metric: every metric one; Hydraulic: the fittings.
+// Names read size - pitch then the standard ("5/8 - 28 UNS", "M10 - 1.5 ISO"); each group goes from the smallest
+// size to the biggest, one size's threads from the coarsest to the finest.
+const groupOrder = ["SAE", "Metric", "Hydraulic"]
+const groupNames = { jic: "Hydraulic", orb: "Hydraulic", orfs: "Hydraulic", flare45: "Hydraulic", flareinv: "Hydraulic",
+                     iso6149: "Hydraulic", din2353: "Hydraulic" }
+const shortStandard = { iso: "ISO", isofine: "ISO Fine", unc: "UNC", unf: "UNF", unef: "UNEF", uns: "UNS", un8: "UN", un12: "UN",
+                        un16: "UN", bsw: "BSW", bsf: "BSF", ba: "BA", acme: "ACME", stub: "Stub ACME", tr: "Trapezoidal",
+                        buttress: "Buttress", npt: "NPT", nptf: "NPTF", npsm: "NPSM", npsc: "NPSC", npsh: "NPSH", ght: "GHT",
+                        nh: "NH", jic: "JIC", orb: "ORB", orfs: "ORFS", flare45: "45\u00b0 Flare", flareinv: "Inverted Flare",
+                        iso6149: "ISO 6149", din2353: "DIN 2353", bspt: "BSPT", bspp: "BSPP" }
+function shownName(t) {
+    const pitch = t.tpi ? tpiText(t.tpi) : num(t.pitch), std = shortStandard[t.fam] || t.standard
+    let m
+    if (t.fam === "iso" || t.fam === "isofine" || t.fam === "iso6149")
+        return "M" + num(t.major) + " - " + pitch + " " + std
+    if (t.fam === "din2353")
+        return "M" + num(t.major) + " - " + pitch + " " + std + " (" + t.name.split(" ")[0] + ")"
+    if (t.fam === "ba")
+        return t.name.replace("BA", "") + " - " + pitch + " BA"
+    if (t.fam === "tr") {
+        const p = t.starts > 1 ? num(t.pitch * t.starts) + " (P" + num(t.pitch) + ")" : pitch
+        return "Tr" + num(t.major) + " - " + p + " " + std
+    }
+    if (t.fam === "buttress")
+        return "S" + num(t.major) + " - " + pitch + " " + std
+    if (t.pipe && t.nominal)
+        return t.nominal + " - " + pitch + " " + std
+    if (t.fam === "jic" || t.fam === "orb" || t.fam === "orfs") {
+        m = /^(-\d+) \w+\s+(\S+)-[\d.]+$/.exec(t.name)
+        return m ? m[2] + " - " + pitch + " " + std + " " + m[1] : t.name
+    }
+    if (t.fam === "flare45" || t.fam === "flareinv") {
+        m = /^(\S+) tube .*?\s+(\S+)-[\d.]+$/.exec(t.name)
+        return m ? m[2] + " - " + pitch + " " + std + " (" + m[1] + " tube)" : t.name
+    }
+    m = /^(.*)-[\d.]+ [\w ]+$/.exec(t.name)        // Unified, UN, UNS, BSW, BSF, ACME: "1-1/8-7 UNC"
+    return m ? m[1] + " - " + pitch + " " + std : t.name
+}
+
 const all = build()
+
+// The drop-down's rows (owner, 2026-12-05): SAE, then Metric, then Hydraulic, a line between; each smallest to
+// biggest, one size coarsest to finest. A kind or a search narrows it.
+function listed(query, kind) {
+    const rows = []
+    for (const g of groupOrder) {
+        const list = all.filter(t => t.group === g && inKind(t, kind) && (!query || matches(t, query)))
+        list.sort((a, b) => a.sizeMm - b.sizeMm || b.pitch * b.starts - a.pitch * a.starts || a.order - b.order)
+        if (!list.length) continue
+        if (rows.length) rows.push({ sep: true, group: g })
+        for (const t of list) rows.push(t)
+    }
+    return rows
+}
 
 // ---- where we are: pipe threads by country ---------------------------------------------------------
 // The countries whose pipe fittings are NPT (owner, 2026-11-20: "if in US, do the NPT threads"); the rest of
@@ -354,16 +428,18 @@ function pipeFamiliesFor(country) {
 const tolInch = 0.010 * IN, tolMm = 0.25
 // Pipe threads go by their nominal size (owner, 2026-11-20: 1/2, 3/4, 1/4 must bring up the NPT and British
 // pipe threads, straight and taper), though a 1/2 pipe thread is 0.84 in across: either one is near.
-function near(t, diameterMm, metric) {
+// The size a picked round is matched by: the major; a hole Inset (ThreadTool's holeStyle), the hole's minor, its tap drill.
+function sizeOf(t, byMinor) { return byMinor && t.holeMinor > 0 ? t.holeMinor : t.major }
+function near(t, diameterMm, metric, byMinor) {
     if (!(diameterMm > 0)) return false
     if (t.pipe && Math.abs(fracValue(t.nominal) * IN - diameterMm) < 0.01) return true
-    return Math.abs(t.major - diameterMm) <= (metric ? tolMm : tolInch) + 1e-9
+    return Math.abs(sizeOf(t, byMinor) - diameterMm) <= (metric ? tolMm : tolInch) + 1e-9
 }
 function mine(t, metric, pipes) {
     return t.pipe ? pipes.indexOf(t.fam) >= 0 : (t.system === "metric") === !!metric
 }
-function groupOf(t, diameterMm, metric, pipes) {
-    if (near(t, diameterMm, metric)) return mine(t, metric, pipes) ? 0 : 1
+function groupOf(t, diameterMm, metric, pipes, byMinor) {
+    if (near(t, diameterMm, metric, byMinor)) return mine(t, metric, pipes) ? 0 : 1
     return 2
 }
 
@@ -416,7 +492,7 @@ const kinds = [{ id: "standard", label: "Standard" }, { id: "hydraulic", label: 
 const kindFamilies = { hydraulic: ["jic", "orb", "orfs", "flare45", "flareinv", "iso6149", "din2353", "npt", "nptf", "bspp"] }
 function inKind(t, kind) { return !kindFamilies[kind] || kindFamilies[kind].indexOf(t.fam) >= 0 }
 
-function listFor(diameterMm, metric, country, query, kind) {
+function listFor(diameterMm, metric, country, query, kind, byMinor) {
     const pipes = pipeFamiliesFor(country)
     // a search that is just a size ("1/2", "3/4in", "6mm") orders round that size, as a typed diameter does
     // (over the diameter typed in the box: the search is what was asked last)
@@ -429,12 +505,12 @@ function listFor(diameterMm, metric, country, query, kind) {
     const groups = [[], [], []]
     for (const t of all)
         if (inKind(t, kind) && (!query || matches(t, query)))
-            groups[groupOf(t, diameterMm, metric, pipes)].push(t)
+            groups[groupOf(t, diameterMm, metric, pipes, byMinor)].push(t)
     const mineFirst = (a, b) => (mine(b, metric, pipes) - mine(a, metric, pipes))
     // the threads that are that size first; pipe threads only named by it (their nominal) after them
     const tol = metric ? tolMm : tolInch
-    const sized = t => Math.abs(t.major - diameterMm) <= tol + 1e-9 ? 0 : 1
-    const nearOrder = (a, b) => sized(a) - sized(b) || a.rank - b.rank || Math.abs(a.major - diameterMm) - Math.abs(b.major - diameterMm) || a.order - b.order
+    const sized = t => Math.abs(sizeOf(t, byMinor) - diameterMm) <= tol + 1e-9 ? 0 : 1
+    const nearOrder = (a, b) => sized(a) - sized(b) || a.rank - b.rank || Math.abs(sizeOf(a, byMinor) - diameterMm) - Math.abs(sizeOf(b, byMinor) - diameterMm) || a.order - b.order
     groups[0].sort(nearOrder)
     groups[1].sort(nearOrder)
     groups[2].sort((a, b) => mineFirst(a, b) || a.rank - b.rank || a.order - b.order)
@@ -447,8 +523,70 @@ function listFor(diameterMm, metric, country, query, kind) {
     return rows
 }
 
+// ---- a thread Fit Curved Surfaces found on a mesh: the closest in the catalogue ------------------------------
+// (owner, 2026-12-05: every table, tapered pipe threads too; tagged with the closest; its shape stays as fitted.)
+// `m`: what Fit measured: major and minor (mm, on the diameter), lead (mm), starts, taper (on the diameter per mm
+// along, 0 if straight), internal. The closest by pitch first (a thread that doesn't screw on is no match), then
+// by the major. `custom` (owner: "leave it tagged as custom"): more than one start, or nothing in the catalogue
+// close enough that the one would screw onto the other.
+function closestTo(m) {
+    const starts = Math.max(1, m.starts || 1), pitch = m.lead / starts
+    let best = null, bestScore = Infinity
+    for (const t of all) {
+        if (t.starts !== 1 && t.starts !== starts) continue
+        const dPitch = Math.abs(t.pitch - pitch) / t.pitch, dMajor = Math.abs(t.major - m.major) / t.major
+        const dTaper = Math.abs((t.taper || 0) - (m.taper || 0)) * 16       // 1:16 against straight: a whole point
+        const score = 8 * dPitch + dMajor + dTaper + t.rank * 1e-4          // a tie: the more widely used
+        if (score < bestScore) { bestScore = score; best = t }
+    }
+    if (!best) return null
+    const dPitch = Math.abs(best.pitch - pitch), dMajor = Math.abs(best.major - m.major)
+    // Close enough to screw together: pitch within 1.5 % (over a 10-turn engagement, about a sixth of a turn), the
+    // major within 3 % (a printed thread's clearance; the minor is set by the form and the fit, not checked).
+    const why = []
+    if (starts > 1) why.push(starts + " starts")
+    if (dPitch > 0.015 * best.pitch) why.push("pitch " + pitch.toFixed(4) + " mm, closest " + best.pitch.toFixed(4))
+    if (dMajor > 0.03 * best.major) why.push("major " + m.major.toFixed(3) + " mm, closest " + best.major.toFixed(3))
+    if (Math.abs((best.taper || 0) - (m.taper || 0)) > 1 / 64) why.push(m.taper ? "tapered" : "straight, closest is tapered")
+    return { key: best.key, name: best.name, family: best.family, custom: why.length > 0, why: why.join(", "),
+             pitchOff: pitch - best.pitch, majorOff: m.major - best.major }
+}
+
+// ---- a thread Fit measured, as the Thread tool makes it (owner, 2026-12-09: "Tool tooth, measured size") -----------
+// The closest standard's form (angle, depth rules) and pitch, at the measured major and minor: Fit cuts its threads
+// with this tooth (Document's fitThreadsCut runs this very function), and the Thread tool opens such a thread on it,
+// tagged custom, until another size is picked. The pitch is the standard's when the measured one is within 1.5 % of it
+// (closestTo's "screws on"), else the measured one. Basic size, no class of fit: the measured sizes are as made.
+// Null when nothing in the catalogue is near, or either is tapered (cut straight only, as cutFor).
+function measuredThread(m, shaft) {
+    const c = m && m.major > 0 && m.minor > 0 && m.lead > 0 ? closestTo(m) : null
+    const s = c ? byKey(c.key) : null
+    if (!s || (s.taper || 0) || (m.taper || 0))
+        return null
+    const starts = Math.max(1, m.starts || 1), measuredPitch = m.lead / starts
+    const pitch = Math.abs(measuredPitch - s.pitch) <= 0.015 * s.pitch ? s.pitch : measuredPitch
+    // The form's depths below the major, in proportion to the pitch (each family's are so many pitches).
+    const below = v => m.major - (s.major - v) * pitch / s.pitch
+    const t = Object.assign({}, s, { fam: "", custom: true, closest: c.key, starts: starts, pitch: pitch, major: m.major,
+                                     pd: below(s.pd),
+                                     holeMinor: shaft ? below(s.holeMinor) : m.minor,
+                                     shaftMinor: shaft ? m.minor : below(s.shaftMinor) })
+    const mm = v => (Math.round(v * 1000) / 1000).toString()
+    // The key holds the measurement itself (byKey makes the thread again from it): a file saved with it opens to it.
+    t.key = ["measured", shaft ? "shaft" : "hole", m.major, m.minor, m.lead, starts].join(":")
+    t.name = "Custom " + mm(m.major) + " x " + mm(pitch) + " mm (closest " + s.name + ")"
+    return t
+}
+
 function everything() { return all }
-function byKey(key) { for (const t of all) if (t.key === key) return t; return null }
+function byKey(key) {
+    if (typeof key === "string" && key.startsWith("measured:")) {   // measuredThread's: the measurement in the key
+        const f = key.split(":")
+        return f.length === 6 ? measuredThread({ major: +f[2], minor: +f[3], lead: +f[4], starts: +f[5] }, f[1] === "shaft") : null
+    }
+    for (const t of all) if (t.key === key) return t
+    return null
+}
 
 // ---- the cut: what Document's Thread step takes away ----------------------------------------------------
 // Hole/Thread phase 2 (owner, 2026-11-20). A hole is first made the thread's minor diameter (the drill size), a
@@ -478,6 +616,47 @@ function cutFor(t, shaft, loose, fit) {
                           : [[Math.max(rIn - clear, rIn / 2), -a], [rIn, -a], [rOut, -b], [rOut, b], [rIn, a], [Math.max(rIn - clear, rIn / 2), a]]
     return { radiusTo: (shaft ? t.major / 2 + dc : t.holeMinor / 2 + dc) + shift, pitch: p, starts: t.starts || 1, left: false,
              profile: profile, name: t.name, fitLabel: f.label }
+}
+
+// ---- tap drills (owner, 2026-12-10: CNC holes are drilled to it; the Thread tool's Tap Drill box defaults to it) ------
+// Standard twist drill sizes, in inches (ASME B94.11M): number drills #1..#80, letters A..Z; fractional ones by 1/64.
+const numberDrills = [0.2280, 0.2210, 0.2130, 0.2090, 0.2055, 0.2040, 0.2010, 0.1990, 0.1960, 0.1935, 0.1910, 0.1890, 0.1850,
+    0.1820, 0.1800, 0.1770, 0.1730, 0.1695, 0.1660, 0.1610, 0.1590, 0.1570, 0.1540, 0.1520, 0.1495, 0.1470, 0.1440, 0.1405,
+    0.1360, 0.1285, 0.1200, 0.1160, 0.1130, 0.1110, 0.1100, 0.1065, 0.1040, 0.1015, 0.0995, 0.0980, 0.0960, 0.0935, 0.0890,
+    0.0860, 0.0820, 0.0810, 0.0785, 0.0760, 0.0730, 0.0700, 0.0670, 0.0635, 0.0595, 0.0550, 0.0520, 0.0465, 0.0430, 0.0420,
+    0.0410, 0.0400, 0.0390, 0.0380, 0.0370, 0.0360, 0.0350, 0.0330, 0.0320, 0.0310, 0.0292, 0.0280, 0.0260, 0.0250, 0.0240,
+    0.0225, 0.0210, 0.0200, 0.0180, 0.0160, 0.0145, 0.0135]
+const letterDrills = [0.234, 0.238, 0.242, 0.246, 0.250, 0.257, 0.261, 0.266, 0.272, 0.277, 0.281, 0.290, 0.295, 0.302, 0.316,
+    0.323, 0.332, 0.339, 0.348, 0.358, 0.368, 0.377, 0.386, 0.397, 0.404, 0.413]
+function inchDrills() {
+    const out = []
+    numberDrills.forEach((d, i) => out.push({ inch: d, label: "#" + (i + 1) }))
+    letterDrills.forEach((d, i) => out.push({ inch: d, label: String.fromCharCode(65 + i) }))
+    for (let n = 1; n <= 64 * 8; ++n) {     // 1/64 .. 8 in, labelled as the charts do ("1-7/64")
+        const whole = Math.floor(n / 64)
+        let a = n % 64, b = 64
+        while (a > 0 && a % 2 === 0) { a /= 2; b /= 2 }
+        out.push({ inch: n / 64, label: a === 0 ? whole + "" : (whole ? whole + "-" : "") + a + "/" + b })
+    }
+    return out
+}
+// The thread's standard tap drill: { mm, label, rule }. Unified: the standard drill nearest major - 0.974 / TPI (about
+// 75 % thread, the tap charts' rule: 1/4-20 #7, 1/2-13 27/64, 3/8-24 Q); ISO metric: major - pitch (ISO 2306's rule,
+// M10 8.5); other forms: the hole's minor (what Fusion's cosmetic thread sizes a hole to).
+function tapDrill(t) {
+    if (!t)
+        return { mm: 0, label: "", rule: "" }
+    if (unifiedFams[t.fam] && t.tpi > 0 && !t.taper) {
+        const want = t.major / IN - 0.974 / t.tpi
+        let best = null
+        for (const d of inchDrills())
+            if (!best || Math.abs(d.inch - want) < Math.abs(best.inch - want))
+                best = d
+        return { mm: best.inch * IN, label: best.label, rule: "nearest drill to 75 % thread" }
+    }
+    if (metricFams[t.fam] && !t.taper)
+        return { mm: t.major - t.pitch, label: "", rule: "major - pitch" }
+    return { mm: t.holeMinor > 0 ? t.holeMinor : t.major - t.pitch, label: "", rule: "the hole's minor" }
 }
 
 // ---- classes of fit (owner, 2026-11-20: "follow those established guidelines for tolerances and fitment, THEN our

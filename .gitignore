@@ -13,3 +13,7 @@ qml/shaders/*.qsb
 
 # Failed operations' logs (dev builds write them here)
 logs/
+
+# Private working copies of a file before a change (name.before-what-date), kept beside the source
+*.before*
+*.with-parallelsteps

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 
@@ -601,12 +603,40 @@ struct Known {
     Point2 a, b, c;        // a line's ends; an arc from a round to b anticlockwise; centre
     double r = 0;
     double room = 0;       // an outline's own room (Outline::room), else 0 (the loop's tol)
+    const Path *path = nullptr;   // a stretch of an exact path: its points from..to (a and b their box's corners)
+    std::size_t from = 0, to = 0;
 };
+
+// The nearest point to p on path's flats i0..i1 (point indices), its place along it (index + share) and distance.
+double nearOnPath(const Path &path, std::size_t i0, std::size_t i1, const Point2 &p, Point2 &at, double &where) {
+    double best = std::numeric_limits<double>::infinity();
+    for (std::size_t i = i0; i < i1 && i + 1 < path.pts.size(); ++i) {
+        const Point2 &a = path.pts[i], &b = path.pts[i + 1];
+        const double dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+        const double u = l2 > 0 ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0) : 0;
+        const Point2 q{a.x + dx * u, a.y + dy * u};
+        if (const double d = gap(q, p); d < best) {
+            best = d;
+            at = q;
+            where = double(i) + u;
+        }
+    }
+    return best;
+}
 
 double angleOf(const Point2 &p, const Point2 &c) { return std::atan2(p.y - c.y, p.x - c.x); }
 
 // How far p lies off the curve, or infinity when beyond its ends (by more than tol).
 double offCurve(const Known &k, const Point2 &p, double tol) {
+    if (k.path) {
+        Point2 at;
+        double where;
+        const double d = nearOnPath(*k.path, k.from, k.to, p, at, where);
+        // Beyond the path's own ends: not on it.
+        if ((where <= 0 && k.from == 0) || (where >= double(k.path->pts.size() - 1) && k.to + 1 >= k.path->pts.size()))
+            return d <= tol ? d : std::numeric_limits<double>::infinity();
+        return d;
+    }
     if (!k.round) {
         const double dx = k.b.x - k.a.x, dy = k.b.y - k.a.y, l = std::hypot(dx, dy);
         if (l <= 0)
@@ -627,6 +657,12 @@ double offCurve(const Known &k, const Point2 &p, double tol) {
 }
 
 Point2 ontoCurve(const Known &k, const Point2 &p) {
+    if (k.path) {
+        Point2 at = p;
+        double where;
+        nearOnPath(*k.path, 0, k.path->pts.size(), p, at, where);
+        return at;
+    }
     if (!k.round) {
         const double dx = k.b.x - k.a.x, dy = k.b.y - k.a.y, s = ((p.x - k.a.x) * dx + (p.y - k.a.y) * dy) / (dx * dx + dy * dy);
         return {k.a.x + dx * s, k.a.y + dy * s};
@@ -636,9 +672,87 @@ Point2 ontoCurve(const Known &k, const Point2 &p) {
 }
 
 // Where two curves cross, nearest p (within tol of it); false when they don't there.
-bool crossing(const Known &e, const Known &f, const Point2 &p, double tol, Point2 &out) {
+// `touch`: a path that only touches a line or circle meets it there (else only true crossings count).
+bool crossing(const Known &e, const Known &f, const Point2 &p, double tol, Point2 &out, bool touch = true) {
     std::vector<Point2> at;
-    if (!e.round && !f.round) {
+    if (e.path || f.path) {
+        // Each flat of the path near p against the other curve (a path against a path: flat against flat).
+        const Known &k = e.path ? e : f, &o = e.path ? f : e;
+        const auto flats = [&](const Known &w) {
+            std::vector<std::pair<Point2, Point2>> out;
+            for (std::size_t i = 0; i + 1 < w.path->pts.size(); ++i) {
+                const Point2 &a = w.path->pts[i], &b = w.path->pts[i + 1];
+                const double dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+                const double u = l2 > 0 ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0) : 0;
+                if (gap({a.x + dx * u, a.y + dy * u}, p) <= tol)
+                    out.push_back({a, b});
+            }
+            return out;
+        };
+        const auto segSeg = [&](const Point2 &a, const Point2 &b, const Point2 &c, const Point2 &d, bool cdLine) {
+            const double ax = b.x - a.x, ay = b.y - a.y, bx = d.x - c.x, by = d.y - c.y, den = ax * by - ay * bx;
+            // Parallel (to 1e-12 of the lengths): a flat lying along the line meets it nowhere in particular.
+            if (std::abs(den) <= 1e-12 * std::hypot(ax, ay) * std::hypot(bx, by))
+                return;
+            const double s = ((c.x - a.x) * by - (c.y - a.y) * bx) / den, t = ((c.x - a.x) * ay - (c.y - a.y) * ax) / den;
+            if (s >= -1e-9 && s <= 1 + 1e-9 && (cdLine || (t >= -1e-9 && t <= 1 + 1e-9)))
+                at.push_back({a.x + ax * s, a.y + ay * s});
+        };
+        for (const auto &[a, b] : flats(k)) {
+            if (o.path) {
+                for (const auto &[c, d] : flats(o))
+                    segSeg(a, b, c, d, false);
+            } else if (!o.round) {
+                segSeg(a, b, o.a, o.b, true);
+            } else {
+                const double dx = b.x - a.x, dy = b.y - a.y, fx = a.x - o.c.x, fy = a.y - o.c.y;
+                const double A = dx * dx + dy * dy, B = 2 * (fx * dx + fy * dy), C = fx * fx + fy * fy - o.r * o.r, D = B * B - 4 * A * C;
+                if (A > 0 && D >= 0)
+                    for (const double sg : {-1.0, 1.0})
+                        if (const double s = (-B + sg * std::sqrt(D)) / (2 * A); s >= -1e-9 && s <= 1 + 1e-9)
+                            at.push_back({a.x + dx * s, a.y + dy * s});
+            }
+        }
+        // None crossing near p: a path that only touches a line or circle (a thread's crest edge seen side on touches
+        // the crest's straight outline, then curves away from it, 2026-12-02). They meet where the path comes nearest
+        // it: the path's point nearest the other curve, on the touch nearest p when that one is clearly the one meant.
+        if (touch && at.empty() && !o.path) {
+            const double len = o.round ? 0 : gap(o.a, o.b);
+            const auto off = [&](const Point2 &q) {
+                return o.round ? std::abs(gap(q, o.c) - o.r)
+                               : std::abs((o.b.x - o.a.x) * (q.y - o.a.y) - (o.b.y - o.a.y) * (q.x - o.a.x)) / len;
+            };
+            // A path lying along the curve (an end face's edge seen edge on, along the face's straight outline)
+            // touches it everywhere: no one place to meet, left to the corners.
+            const std::vector<Point2> &pts = k.path->pts;
+            std::size_t along = 0, most = 0;
+            for (const Point2 &q : pts) {
+                along = off(q) <= 1e-10 * (1 + std::abs(q.x) + std::abs(q.y)) ? along + 1 : 0;
+                most = std::max(most, along);
+            }
+            if ((o.round || len > 0) && most < 3) {
+                double first = std::numeric_limits<double>::infinity(), second = first;
+                Point2 touch{};
+                for (std::size_t i = 1; i + 1 < pts.size(); ++i) {
+                    const double d = off(pts[i]);
+                    if (d > tol || d > off(pts[i - 1]) || d > off(pts[i + 1]))
+                        continue;
+                    const double g = gap(pts[i], p);
+                    if (g < first) {
+                        second = first;
+                        first = g;
+                        touch = pts[i];
+                    } else if (g < second) {
+                        second = g;
+                    }
+                }
+                if (std::isfinite(first) && second > 3 * first) {
+                    out = touch;
+                    return true;
+                }
+            }
+        }
+    } else if (!e.round && !f.round) {
         const double ax = e.b.x - e.a.x, ay = e.b.y - e.a.y, bx = f.b.x - f.a.x, by = f.b.y - f.a.y, d = ax * by - ay * bx;
         if (std::abs(d) < 1e-15 * std::hypot(ax, ay) * std::hypot(bx, by))
             return false;
@@ -675,6 +789,8 @@ bool crossing(const Known &e, const Known &f, const Point2 &p, double tol, Point
 }
 
 bool sameCurve(const Known &e, const Known &f, double eps) {
+    if (e.path || f.path)
+        return e.path == f.path;
     if (e.round != f.round)
         return false;
     if (e.round)
@@ -688,16 +804,23 @@ bool sameCurve(const Known &e, const Known &f, double eps) {
 
 std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Point2>> &loops, const std::vector<std::vector<Point2>> &edges,
                                               const std::vector<bool> &closed, double eps, double tol, double most, int *free,
-                                              const std::vector<Outline> &outlines) {
+                                              const std::vector<Outline> &outlines, const std::vector<std::vector<FlatPiece>> *exact,
+                                              const std::vector<Path> *paths) {
     // The catalogue: every edge read exactly, and the corners where its pieces meet.
     std::vector<Known> known;
     std::vector<Point2> corners;
     for (std::size_t e = 0; e < edges.size(); ++e) {
         if (edges[e].empty())
             continue;
-        corners.push_back(edges[e].front());
-        corners.push_back(edges[e].back());
-        for (const FlatPiece &f : flatPieces(edges[e], closed[e], eps, most)) {
+        const bool given = exact && e < exact->size() && !(*exact)[e].empty();
+        if (given && !closed[e]) {   // its exact ends, not its corners'
+            corners.push_back((*exact)[e].front().a);
+            corners.push_back((*exact)[e].back().b);
+        } else if (!given) {
+            corners.push_back(edges[e].front());
+            corners.push_back(edges[e].back());
+        }
+        for (const FlatPiece &f : given ? (*exact)[e] : flatPieces(edges[e], closed[e], eps, most)) {
             Known k;
             if (f.kind == FlatPiece::Point)
                 continue;
@@ -709,6 +832,16 @@ std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Poin
             k.r = k.round ? gap(f.a, f.c) : 0;
             if (!k.round && gap(k.a, k.b) <= eps)
                 continue;
+            if (given && k.round) {
+                // An exact curve drawn as flats: the flats' middles lie inside it by their sag, and so does the shadow
+                // drawn from them. Room for that (twice the deepest, plus the drawing's own stray), as round faces have.
+                double sag = 0;
+                for (std::size_t i = 0; i + 1 < edges[e].size(); ++i) {
+                    const Point2 m{(edges[e][i].x + edges[e][i + 1].x) / 2, (edges[e][i].y + edges[e][i + 1].y) / 2};
+                    sag = std::max(sag, std::abs(gap(m, k.c) - k.r));
+                }
+                k.room = 2 * sag + tol;
+            }
             known.push_back(k);
             corners.push_back(f.a);
             corners.push_back(f.b);
@@ -734,6 +867,31 @@ std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Poin
             corners.push_back(k.b);
         }
     }
+    // Exact paths, in stretches of 16 flats (each with its own box in the grid below; neighbours share their end).
+    if (paths)
+        for (const Path &path : *paths) {
+            if (path.pts.size() < 2)
+                continue;
+            if (path.edge) {
+                corners.push_back(path.pts.front());
+                corners.push_back(path.pts.back());
+            }
+            for (std::size_t i = 0; i + 1 < path.pts.size(); i += 16) {
+                Known k;
+                k.path = &path;
+                k.from = i;
+                k.to = std::min(i + 16, path.pts.size() - 1);
+                k.room = std::max(tol, path.room);
+                k.a = k.b = path.pts[i];
+                for (std::size_t j = i; j <= k.to; ++j) {
+                    k.a = {std::min(k.a.x, path.pts[j].x), std::min(k.a.y, path.pts[j].y)};
+                    k.b = {std::max(k.b.x, path.pts[j].x), std::max(k.b.y, path.pts[j].y)};
+                }
+                known.push_back(k);
+            }
+        }
+    for (const Known &k : known)
+        widest = std::max(widest, k.room);
     // One circle read off several edges (a wall's top and bottom rim, a cap's outline) is one circle, and one corner
     // one point: else their hair-wide differences land either side of the sketch's own merging of points.
     {
@@ -779,12 +937,17 @@ std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Poin
         }
         corners = std::move(one);
     }
+    if (std::getenv("OMAMAKE_PROJECT_TRACE"))
+        for (const Known &k : known)
+            if (k.round)
+                std::fprintf(stderr, "lite: TRACE known %s c (%.12g, %.12g) r %.12g room %.3g\n", k.whole ? "circle" : "arc", k.c.x, k.c.y, k.r, k.room);
     // A grid over the catalogue's curves (each in every cell its box covers), for the loops' corners to look up.
     double lo[2] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, hi[2] = {-lo[0], -lo[1]};
     std::vector<std::array<double, 4>> box(known.size());
     for (std::size_t i = 0; i < known.size(); ++i) {
         const Known &k = known[i];
-        box[i] = k.round ? std::array<double, 4>{k.c.x - k.r, k.c.y - k.r, k.c.x + k.r, k.c.y + k.r}
+        box[i] = k.path ? std::array<double, 4>{k.a.x, k.a.y, k.b.x, k.b.y}
+               : k.round ? std::array<double, 4>{k.c.x - k.r, k.c.y - k.r, k.c.x + k.r, k.c.y + k.r}
                          : std::array<double, 4>{std::min(k.a.x, k.b.x), std::min(k.a.y, k.b.y), std::max(k.a.x, k.b.x), std::max(k.a.y, k.b.y)};
         lo[0] = std::min(lo[0], box[i][0] - widest); lo[1] = std::min(lo[1], box[i][1] - widest);
         hi[0] = std::max(hi[0], box[i][2] + widest); hi[1] = std::max(hi[1], box[i][3] + widest);
@@ -905,11 +1068,104 @@ std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Poin
         const auto vertex = [&](std::size_t i) { return loop[(start + i) % n]; };
         // Where each run starts: the corner both runs' curves pass through, else where they cross, else onto the curve.
         std::vector<Point2> meet(spans.size());
+        // A run along no curve may lie along exact paths (onPaths below): the path its first and last side lie on
+        // stands in for its curve where it meets its neighbours, so a corner where a path touches a line is placed
+        // on the path (a thread's crest edge running on to the crest's straight outline, 2026-12-02).
+        // The paths a run lies along, in order (each probe, 8 a side, on the nearest path within its room), and the
+        // first probe on each; false if a probe is on none.
+        const auto pathSeq = [&](const std::vector<Point2> &run, std::vector<const Path *> &seq, std::vector<Point2> &where) {
+            if (!paths || paths->empty() || run.size() < 2)
+                return false;
+            // The first and last sides run from the corners as placed (on the curves either side), not along the
+            // drawn facets: a probe there on no path is passed over (a corner placed where a path touches a line, the
+            // side from it to the next drawn corner cuts across the path's bend).
+            std::vector<std::pair<Point2, bool>> probe;
+            for (std::size_t i = 0; i + 1 < run.size(); ++i)
+                for (int q = 0; q < 8; ++q)
+                    probe.push_back({{run[i].x + (run[i + 1].x - run[i].x) * q / 8, run[i].y + (run[i + 1].y - run[i].y) * q / 8},
+                                     q > 0 && (i == 0 || i + 2 == run.size())});
+            probe.push_back({run.back(), false});
+            for (const auto &[p, loose] : probe) {
+                // The paths' stretches in the catalogue's grid near p (each in every cell its box and room cover).
+                const Path *best = nullptr;
+                double bestD = std::numeric_limits<double>::infinity();
+                for (const int k : near(p)) {
+                    const Known &c = known[std::size_t(k)];
+                    if (!c.path)
+                        continue;
+                    Point2 at;
+                    double w;
+                    const double d = nearOnPath(*c.path, c.from, c.to, p, at, w);
+                    if (d <= std::max(tol, c.path->room) && d < bestD)
+                        bestD = d, best = c.path;
+                }
+                if (!best && loose)
+                    continue;
+                if (!best)
+                    return false;
+                if (seq.empty() || seq.back() != best)
+                    seq.push_back(best), where.push_back(p);
+            }
+            return true;
+        };
+        // Each such run's paths (seq, the first probe on each in where), and the share of them it keeps (lo..hi):
+        // its ends are placed where its neighbours' curves meet a path near each end, the paths beyond left off
+        // (a thread's root edge bends out past where the flank's outline crosses the root's straight outline,
+        // hidden behind the flank, 2026-12-02).
+        struct Along { std::vector<const Path *> seq; std::vector<Point2> where; std::size_t lo = 0, hi = 0; };
+        std::vector<Along> along(spans.size());
         for (std::size_t k = 0; k < spans.size(); ++k) {
-            const Span &before = spans[(k + spans.size() - 1) % spans.size()], &here = spans[k];
+            const Span &sp = spans[k];
+            if (sp.curve >= 0 || sp.to <= sp.from)
+                continue;
+            std::vector<Point2> run;
+            for (std::size_t v = sp.from; v <= sp.to; ++v)
+                run.push_back(vertex(v));
+            Along &a = along[k];
+            if (!pathSeq(run, a.seq, a.where))
+                a.seq.clear(), a.where.clear();
+            a.hi = a.seq.size();
+        }
+        const auto asKnown = [&](const Path *path) {
+            Known kp;
+            kp.path = path;
+            kp.to = path->pts.size() - 1;
+            kp.room = std::max(tol, path->room);
+            return kp;
+        };
+        for (std::size_t k = 0; k < spans.size(); ++k) {
+            const std::size_t kb = (k + spans.size() - 1) % spans.size();
+            const Span &before = spans[kb], &here = spans[k];
             const Point2 p = vertex(here.from);
             const Known *e = before.curve >= 0 ? &known[std::size_t(before.curve)] : nullptr;
             const Known *f = here.curve >= 0 ? &known[std::size_t(here.curve)] : nullptr;
+            // A curve against a run along paths: a true crossing with its last (or first) path or the one before
+            // (after) it, else where its last (first) path touches the curve. One run alone is left as it was.
+            if ((e == nullptr) != (f == nullptr) && kb != k) {
+                Along &a = along[e ? k : kb];
+                const bool atStart = e != nullptr;   // the run starts here
+                if (!a.seq.empty()) {
+                    const Known &curve = e ? *e : *f;
+                    const double r = std::max(roomOf(curve), tol);
+                    bool found = false;
+                    for (int pass = 0; pass < 3 && !found; ++pass) {
+                        const std::size_t n = a.seq.size(), i = atStart ? std::min<std::size_t>(pass == 1 ? 1 : 0, n - 1)
+                                                                        : n - 1 - std::min<std::size_t>(pass == 1 ? 1 : 0, n - 1);
+                        const Known kp = asKnown(a.seq[i]);
+                        Point2 at;
+                        if (crossing(curve, kp, p, std::max(r, kp.room), at, pass == 2)) {
+                            found = true;
+                            meet[k] = at;
+                            if (atStart)
+                                a.lo = i;
+                            else
+                                a.hi = i + 1;
+                        }
+                    }
+                    if (found)
+                        continue;
+                }
+            }
             meet[k] = p;
             bool done = false;
             const double reach = std::max(e ? roomOf(*e) : tol, f ? roomOf(*f) : tol);
@@ -935,21 +1191,123 @@ std::vector<std::vector<FlatPiece>> snapLoops(const std::vector<std::vector<Poin
                 meet[k] = ontoCurve(e ? *e : *f, p);
         }
         std::vector<FlatPiece> pieces;
+        // A run along an exact path from a to b: the path's own points between (whichever way it goes), as a spline.
+        const auto pathPiece = [&](const Path &path, const Point2 &a, const Point2 &b, std::vector<FlatPiece> &into) {
+            Point2 pa, pb;
+            double wa = 0, wb = 0;
+            nearOnPath(path, 0, path.pts.size(), a, pa, wa);
+            nearOnPath(path, 0, path.pts.size(), b, pb, wb);
+            std::vector<Point2> run{a};
+            if (wa <= wb) {
+                for (std::size_t i = std::size_t(std::floor(wa)) + 1; double(i) < wb; ++i)
+                    run.push_back(path.pts[i]);
+            } else {
+                for (long i = long(std::ceil(wa)) - 1; i > long(std::floor(wb)); --i)
+                    run.push_back(path.pts[std::size_t(i)]);
+            }
+            run.push_back(b);
+            std::vector<Point2> clean;
+            for (const Point2 &q : run)
+                if (clean.empty() || gap(clean.back(), q) > eps)
+                    clean.push_back(q);
+            std::vector<Point2> poles;
+            if (clean.size() >= 4 && splineThrough(clean, kProjectFit, tol, poles)) {
+                FlatPiece f;
+                f.kind = FlatPiece::Spline;
+                f.a = poles.front();
+                f.b = poles.back();
+                f.poles = std::move(poles);
+                into.push_back(std::move(f));
+            } else if (clean.size() >= 2) {
+                for (const FlatPiece &f : flatPieces(std::move(clean), false, eps, most))
+                    if (f.kind != FlatPiece::Point)
+                        into.push_back(f);
+            }
+        };
+        // A run along no one curve whose every point lies on some exact path (a thread's flank drawn as one flat from
+        // its crest helix to its root: the crest edge, the flank's outline, the root edge): those paths one after
+        // another, each meeting the next at the outline's own end (where it reaches the edge), else where they cross.
+        const auto onPaths = [&](const std::vector<Point2> &run, const Along &a, std::vector<FlatPiece> &into) {
+            if (a.lo >= a.hi)
+                return false;
+            const std::vector<const Path *> seq(a.seq.begin() + long(a.lo), a.seq.begin() + long(a.hi));
+            const std::vector<Point2> where(a.where.begin() + long(a.lo), a.where.begin() + long(a.hi));
+            std::vector<Point2> joins{run.front()};
+            for (std::size_t i = 1; i < seq.size(); ++i) {
+                const Path &x = *seq[i - 1], &y = *seq[i];
+                const Point2 p = where[i];
+                Point2 join;
+                bool done = false;
+                double bestD = std::numeric_limits<double>::infinity();
+                for (const Path *o : {&x, &y}) {
+                    if (o->edge)
+                        continue;
+                    const Path &other = o == &x ? y : x;
+                    for (const Point2 &end : {o->pts.front(), o->pts.back()}) {
+                        Point2 at;
+                        double w;
+                        const double d = nearOnPath(other, 0, other.pts.size(), end, at, w);
+                        if (d <= std::max(tol, other.room) && gap(end, p) < bestD)
+                            bestD = gap(end, p), join = end, done = true;
+                    }
+                }
+                if (!done) {
+                    Known kx, ky;
+                    kx.path = &x, kx.to = x.pts.size() - 1;
+                    ky.path = &y, ky.to = y.pts.size() - 1;
+                    done = crossing(kx, ky, p, std::max({tol, x.room, y.room}), join);
+                }
+                if (!done)
+                    return false;
+                joins.push_back(join);
+            }
+            joins.push_back(run.back());
+            for (std::size_t i = 0; i < seq.size(); ++i)
+                if (gap(joins[i], joins[i + 1]) > eps)
+                    pathPiece(*seq[i], joins[i], joins[i + 1], into);
+            return true;
+        };
         for (std::size_t k = 0; k < spans.size(); ++k) {
             const Span &sp = spans[k];
             const Point2 a = meet[k], b = meet[(k + 1) % spans.size()];
             if (sp.curve < 0) {
                 ++freeRuns;
+                if (std::getenv("OMAMAKE_PROJECT_TRACE")) {
+                    std::string near;
+                    for (std::size_t v = sp.from; v <= sp.to && v < sp.from + 6; ++v) {
+                        const Point2 p = vertex(v);
+                        double best = std::numeric_limits<double>::infinity(), room = 0;
+                        if (paths)
+                            for (const Path &path : *paths) {
+                                Point2 at;
+                                double where;
+                                if (const double d = nearOnPath(path, 0, path.pts.size(), p, at, where); d < best)
+                                    best = d, room = path.room;
+                            }
+                        char buf[96];
+                        std::snprintf(buf, sizeof buf, " (%.4f,%.4f) path %.2e/%.2e", p.x, p.y, best, room);
+                        near += buf;
+                    }
+                    std::fprintf(stderr, "lite: TRACE free run %zu sides:%s\n", sp.to - sp.from, near.c_str());
+                }
                 std::vector<Point2> run{a};
                 for (std::size_t v = sp.from + 1; v < sp.to; ++v)
                     run.push_back(vertex(v));
                 run.push_back(b);
+                if (onPaths(run, along[k], pieces)) {
+                    --freeRuns;
+                    continue;
+                }
                 for (const FlatPiece &f : flatPieces(std::move(run), false, tol / 2, most))
                     if (f.kind != FlatPiece::Point)
                         pieces.push_back(f);
                 continue;
             }
             const Known &c = known[std::size_t(sp.curve)];
+            if (c.path) {
+                pathPiece(*c.path, a, b, pieces);
+                continue;
+            }
             FlatPiece f;
             f.a = a;
             f.b = b;

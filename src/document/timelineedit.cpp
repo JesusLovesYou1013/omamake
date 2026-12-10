@@ -293,9 +293,43 @@ QVariantMap Document::beginEdit(int step) {
         emit structureChanged();
     }
     qInfo().noquote() << "timeline: editing" << a.value(QStringLiteral("summary")).toString() << "(step" << step + 1 << "of" << end << ")";
+    // Each face the step works on, by where it is (faceWhere): the tool opens on the faces of the body as this engine
+    // numbers them (owner, 2026-12-02: a Thread made in Heavy, edited in Lite, came up on Heavy's numbers; Lite's face 0
+    // there is the plate, so the preview never came and Done said "that face isn't round"). Replay does the same.
+    QJsonObject spec = a.value(QStringLiteral("spec")).toObject();
+    int moved = 0, unplaced = 0;
+    std::function<QJsonValue(const QJsonValue &)> place = [&](const QJsonValue &v) -> QJsonValue {
+        if (v.isArray()) {
+            QJsonArray out;
+            for (const QJsonValue &e : v.toArray())
+                out.append(place(e));
+            return out;
+        }
+        if (!v.isObject())
+            return v;
+        QJsonObject o = v.toObject();
+        for (auto it = o.begin(); it != o.end(); ++it)
+            if (it.value().isArray() || it.value().isObject())
+                it.value() = place(it.value());
+        const QJsonObject where = o.value(QStringLiteral("where")).toObject();
+        if (!where.isEmpty() && o.contains(QStringLiteral("face")) && o.contains(QStringLiteral("body"))) {
+            const int was = o.value(QStringLiteral("face")).toInt(-1);
+            const int g = faceByWhere(o.value(QStringLiteral("body")).toInt(), was, where.toVariantMap());
+            if (g < 0)
+                ++unplaced;
+            else if (g != was) {
+                o.insert(QStringLiteral("face"), g);
+                ++moved;
+            }
+        }
+        return o;
+    };
+    spec = place(spec).toObject();
+    if (moved || unplaced)
+        std::fprintf(stderr, "timeline: edit: %d face(s) found again by where they are, %d not found\n", moved, unplaced);
     emit editChanged();
     return {{QStringLiteral("ok"), true}, {QStringLiteral("type"), type},
-            {QStringLiteral("spec"), a.value(QStringLiteral("spec")).toObject().toVariantMap()},
+            {QStringLiteral("spec"), spec.toVariantMap()},
             {QStringLiteral("sketch"), sketch}, {QStringLiteral("record"), a.toVariantMap()}};
 }
 
@@ -756,17 +790,29 @@ void Document::replayOne(Replay &r) {
         m_actions[m_actions.size() - 1] = last;
         refreshMesh();
     } else if (type == QLatin1String("fit_surfaces")) {
-        const int from = r.id(int(B.body)), fitted = int(A.body);
-        if (m_bodies.count(from) && fitted && !A.beforeFit.empty()) {
-            m_beforeFit.push_back({omamake::BodyId(from), A.beforeFit.back().file});
+        // Each body it fitted (several since 2026-12-07), as it was fitted, on that body followed through the edit; a
+        // record from before (no "fits"): the newest body then.
+        const std::vector<FitPair> pairs = fitPairs(a);
+        const std::size_t have = A.beforeFit.size();
+        bool gone = false, moved = false;
+        for (std::size_t k = 0; k < pairs.size(); ++k) {
+            const int was = pairs[k].from < 0 ? int(B.body) : pairs[k].from;
+            const int from = r.id(was), fitted = pairs[k].from < 0 ? int(A.body) : pairs[k].body;
+            const std::size_t at = have >= pairs.size() ? have - pairs.size() + k : have;   // its entry in A's list
+            if (!m_bodies.count(from) || !fitted || at >= have) {
+                gone = true;
+                continue;
+            }
+            m_beforeFit.push_back({omamake::BodyId(from), A.beforeFit[at].file, omamake::BodyId(fitted)});
             swapBody(from, omamake::BodyId(fitted));
             r.adopted.insert(fitted);
             r.toNew[fitted] = fitted;
-            if (from != int(B.body))
-                r.mark(QStringLiteral("yellow"), QStringLiteral("Fitted as the body was before the edit (Fit Curved Surfaces isn't run again by itself)."));
-        } else {
-            r.mark(QStringLiteral("red"), QStringLiteral("The body it fitted is gone."));
+            moved = moved || from != was;
         }
+        if (gone)
+            r.mark(QStringLiteral("red"), pairs.size() > 1 ? QStringLiteral("A body it fitted is gone.") : QStringLiteral("The body it fitted is gone."));
+        else if (moved)
+            r.mark(QStringLiteral("yellow"), QStringLiteral("Fitted as the body was before the edit (Fit Curved Surfaces isn't run again by itself)."));
         record(a, summary);
         refreshMesh();
     } else {
@@ -1053,6 +1099,15 @@ void Document::replayChamfer(Replay &r) {
         QJsonObject set = sv.toObject();
         set.insert(QStringLiteral("edges"), list(QStringLiteral("edge"), set.value(QStringLiteral("edges")).toArray()));
         set.insert(QStringLiteral("faces"), list(QStringLiteral("face"), set.value(QStringLiteral("faces")).toArray()));
+        if (set.contains(QStringLiteral("edits"))) {   // a thread's change: its body as it is now (no face to find)
+            QJsonArray edits;
+            for (const QJsonValue &v : set.value(QStringLiteral("edits")).toArray()) {
+                QJsonObject e = v.toObject();
+                e.insert(QStringLiteral("body"), r.id(e.value(QStringLiteral("body")).toInt()));
+                edits.append(e);
+            }
+            set.insert(QStringLiteral("edits"), edits);
+        }
         set.insert(QStringLiteral("points"), list(QStringLiteral("point"), set.value(QStringLiteral("points")).toArray()));
         QJsonArray features;
         for (const QJsonValue &fv : set.value(QStringLiteral("features")).toArray()) {
@@ -1070,7 +1125,7 @@ void Document::replayChamfer(Replay &r) {
         r.mark(QStringLiteral("yellow"), QStringLiteral("Some of what it worked on isn't there any more; the rest is made."));
     lost = false;
     for (const QJsonValue &sv : sets)
-        for (const char *key : {"edges", "faces", "points"})
+        for (const char *key : {"edges", "faces", "points", "edits"})
             for (const QJsonValue &v : sv.toObject().value(QLatin1String(key)).toArray())
                 lost = lost || !m_bodies.count(v.toObject().value(QStringLiteral("body")).toInt());
     QString failed;
@@ -1628,8 +1683,8 @@ int Document::refindProfile(int sketch, int profile, const SketchGeometry &was, 
     const auto live = m_sketches.find(sketch);
     if (live == m_sketches.end() || profile < 0)
         return -1;
-    const auto [paths, groups] = profilePaths(was);
-    const std::vector<profiles::Profile> then = profiles::find(paths, 0, 1e-4, groups).profiles;
+    const auto [paths, groups, exact] = profilePaths(was);
+    const std::vector<profiles::Profile> then = profiles::find(paths, 0, 1e-4, groups, exact).profiles;
     const std::vector<profiles::Profile> &now = profilesOf(sketch, live->second);
     if (std::size_t(profile) >= then.size())
         return std::size_t(profile) < now.size() ? profile : -1;      // not known as it was: as numbered

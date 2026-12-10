@@ -24,6 +24,15 @@ bool threadSite(const manifold::Manifold &body, const Mesh &shown, int face, boo
 std::string cutsKey(const std::vector<ThreadCut> &cuts);
 
 // `body` with every cut's thread made, or an empty Manifold and why.
+// thread()'s `why` when its cuts took the whole body away: an empty body, not a failure (2026-12-09).
+inline constexpr const char *kThreadTookAll = "the cuts took the whole body away";
 manifold::Manifold thread(const manifold::Manifold &body, const Mesh &shown, const std::vector<ThreadCut> &cuts, std::string &why);
+
+// Fit's thread built by Lite (owner, 2026-12-07): the piece the Heavy engine worked out (FitThreadBuild), threaded with
+// Lite's own Thread tool; to be joined to the part (b.join) or cut out of it. Empty, and why, if it can't be made.
+manifold::Manifold fitThreadPiece(const FitThreadBuild &b, std::string &why);
+
+// One thread's cut at its site, in place (the Heavy engine's quick look at a tooth that stops, 2026-12-10).
+manifold::Manifold threadCutter(const ThreadSite &site, const ThreadCut &cut, std::string &why);
 
 } // namespace omamake::lite

@@ -237,10 +237,114 @@ bool Document::cpSurface(const QVariantMap &ref, const double near[3], omamake::
         return false;
     }
     if (!m_engine->surfaceAt(omamake::BodyId(r.value(QStringLiteral("body")).toInt()), r.value(QStringLiteral("face")).toInt(), near, s)) {
-        why = m_engine->name().rfind("Lite", 0) == 0 ? QStringLiteral("Planes on curved faces need the Heavy engine (Settings, Engine).")
-                                                     : QStringLiteral("That face's surface can't be read.");
+        why = QStringLiteral("That face's surface can't be read.");
         return false;
     }
+    // The surface's two directions by one rule, the same in both engines (owner, 2026-12-04; each engine's own were
+    // its surface's inner layout, which the other can't know). A cylinder or cone: its axis pointed one fixed way (up,
+    // else +Y, else +X), u round it anticlockwise seen from that end, v along. Any other face: u is world X laid on
+    // its tangent plane (world Y where X stands square to it). v = normal x u.
+    const V n = unit(v3(s.normal)), P = v3(s.point);
+    V u;
+    if (s.kind == 1 || s.kind == 2) {
+        V D = unit(v3(s.axisDir));
+        if (std::abs(D[2]) > 1e-9 ? D[2] < 0 : std::abs(D[1]) > 1e-9 ? D[1] < 0 : D[0] < 0)
+            D = mul(D, -1);
+        put(s.axisDir, D);
+        const V A = v3(s.axisPoint);
+        const V out = sub(P, add(A, mul(D, dot(sub(P, A), D))));
+        u = unit(cross(D, out));
+    } else {
+        u = sub(V{1, 0, 0}, mul(n, n[0]));
+        if (len(u) < 1e-6)
+            u = sub(V{0, 1, 0}, mul(n, n[1]));
+        u = unit(u);
+    }
+    put(s.u, u);
+    put(s.v, unit(cross(n, u)));
+    return true;
+}
+
+bool Document::cpEdgeWay(const QVariantMap &ref, EdgeWay &w) const {
+    const QVariantMap r = edgeRef(ref.value(QStringLiteral("edge")).toInt());
+    if (r.isEmpty())
+        return false;
+    w = EdgeWay{};
+    w.body = omamake::BodyId(r.value(QStringLiteral("body")).toInt());
+    w.edge = r.value(QStringLiteral("edge")).toInt();
+    double a[3], b[3], t[3];
+    if (!m_engine->edgeAt(w.body, w.edge, 0, a, t, w.length) || !m_engine->edgeAt(w.body, w.edge, w.length, b, t, w.length) || !(w.length > 0))
+        return false;
+    const bool clicked = ref.contains(QStringLiteral("at"));
+    const V at = clicked ? fromList(ref.value(QStringLiteral("at"))) : V{0, 0, 0};
+    w.closed = len(sub(v3(a), v3(b))) < 1e-6;
+    if (!w.closed) {
+        const auto lower = [](const V &p, const V &q) {   // p before q: lower in z, then y, then x (to 1e-6 mm)
+            for (const int k : {2, 1, 0})
+                if (std::abs(p[std::size_t(k)] - q[std::size_t(k)]) > 1e-6)
+                    return p[std::size_t(k)] < q[std::size_t(k)];
+            return false;
+        };
+        w.flip = clicked ? len(sub(v3(b), at)) < len(sub(v3(a), at)) : lower(v3(b), v3(a));
+        return true;
+    }
+    // Closed: points round it the engine's way; the way round it turns (its area's direction, pointed up as an axis
+    // is) and where the click is nearest (none: the point furthest along world X, then Y).
+    constexpr int kSteps = 720;
+    std::vector<V> pts;
+    for (int i = 0; i < kSteps; ++i) {
+        double p[3];
+        if (!m_engine->edgeAt(w.body, w.edge, w.length * i / kSteps, p, t, w.length))
+            return false;
+        pts.push_back(v3(p));
+    }
+    V area{0, 0, 0};
+    for (int i = 0; i < kSteps; ++i)
+        area = add(area, cross(pts[std::size_t(i)], pts[std::size_t((i + 1) % kSteps)]));
+    V up = unit(area);
+    if (std::abs(up[2]) > 1e-9 ? up[2] < 0 : std::abs(up[1]) > 1e-9 ? up[1] < 0 : up[0] < 0)
+        up = mul(up, -1);
+    w.sense = dot(area, up) >= 0 ? 1 : -1;
+    const auto score = [&](const V &p) { return clicked ? -len(sub(p, at)) : p[0] + 1e-3 * p[1]; };
+    int best = 0;
+    for (int i = 1; i < kSteps; ++i)
+        if (score(pts[std::size_t(i)]) > score(pts[std::size_t(best)]))
+            best = i;
+    // Narrowed between its neighbours (golden section) to 1e-9 of the length.
+    double lo = w.length * (best - 1) / kSteps, hi = w.length * (best + 1) / kSteps;
+    const auto scoreAt = [&](double s) {
+        double p[3], tt[3], l = 0;
+        m_engine->edgeAt(w.body, w.edge, std::fmod(s + w.length, w.length), p, tt, l);
+        return score(v3(p));
+    };
+    const double g = (std::sqrt(5.0) - 1) / 2;
+    double x1 = hi - g * (hi - lo), x2 = lo + g * (hi - lo), f1 = scoreAt(x1), f2 = scoreAt(x2);
+    while (hi - lo > 1e-9 * w.length) {
+        if (f1 > f2)
+            hi = x2, x2 = x1, f2 = f1, x1 = hi - g * (hi - lo), f1 = scoreAt(x1);
+        else
+            lo = x1, x1 = x2, f1 = f2, x2 = lo + g * (hi - lo), f2 = scoreAt(x2);
+    }
+    w.from = std::fmod((lo + hi) / 2 + w.length, w.length);
+    return true;
+}
+
+bool Document::cpEdgeAt(const EdgeWay &w, double along, double p[3], double t[3]) const {
+    double l = 0;
+    if (!w.closed) {
+        if (!m_engine->edgeAt(w.body, w.edge, w.flip ? w.length - along : along, p, t, l))
+            return false;
+        if (w.flip)
+            for (int k = 0; k < 3; ++k)
+                t[k] = -t[k];
+        return true;
+    }
+    const double s = std::fmod(std::fmod(w.from + w.sense * along, w.length) + w.length, w.length);
+    if (!m_engine->edgeAt(w.body, w.edge, s, p, t, l))
+        return false;
+    if (w.sense < 0)
+        for (int k = 0; k < 3; ++k)
+            t[k] = -t[k];
     return true;
 }
 
@@ -648,13 +752,12 @@ QVariantMap Document::planeFrame(const QVariantMap &spec) const {
                 const QVariantMap er = edgeRef(r.value(QStringLiteral("edge")).toInt());
                 if (er.isEmpty())
                     return fail(QStringLiteral("That edge isn't there any more."));
-                const omamake::BodyId body = omamake::BodyId(er.value(QStringLiteral("body")).toInt());
-                const int e = er.value(QStringLiteral("edge")).toInt();
-                double length = 0, p[3], t[3];
-                if (m_engine->edgeAt(body, e, 0, p, t, length)) {
-                    const int steps = std::max(1, std::min(2000, int(length / 0.05)));
+                EdgeWay way;
+                double p[3], t[3];
+                if (cpEdgeWay(r, way)) {
+                    const int steps = std::max(1, std::min(2000, int(way.length / 0.05)));
                     for (int i = 0; i <= steps; ++i) {
-                        m_engine->edgeAt(body, e, length * i / steps, p, t, length);
+                        cpEdgeAt(way, way.length * i / steps, p, t);
                         piece.pts.push_back(v3(p));
                     }
                 } else {
@@ -736,15 +839,12 @@ QVariantMap Document::planeFrame(const QVariantMap &spec) const {
         o = add(path[i - 1], mul(dir, s - at[i - 1]));
         // On a model edge, the exact direction where the plane goes.
         if (parts.size() == 1 && parts.front().ref.value(QStringLiteral("kind")).toString() == QLatin1String("edge")) {
-            const QVariantMap er = edgeRef(parts.front().ref.value(QStringLiteral("edge")).toInt());
-            double length = 0, p[3], t[3];
-            const omamake::BodyId body = omamake::BodyId(er.value(QStringLiteral("body")).toInt());
-            const int e = er.value(QStringLiteral("edge")).toInt();
-            if (m_engine->edgeAt(body, e, 0, p, t, length)) {
-                const bool forward = len(sub(v3(p), path.front())) < 1e-3;
-                m_engine->edgeAt(body, e, forward ? s : length - s, p, t, length);
-                o = v3(p);
-                dir = forward ? v3(t) : mul(v3(t), -1);
+            EdgeWay way;
+            double p[3], t[3];
+            if (cpEdgeWay(parts.front().ref, way) && cpEdgeAt(way, std::max(0.0, std::min(way.length, s)), p, t)) {
+                const double past = s - std::max(0.0, std::min(way.length, s));   // past an end: on straight
+                o = add(v3(p), mul(v3(t), past));
+                dir = v3(t);
             }
         }
         n = unit(dir);

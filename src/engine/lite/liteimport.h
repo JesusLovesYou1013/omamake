@@ -23,8 +23,11 @@ namespace omamake::lite {
 constexpr double kMeshFlatDegrees = 1.0;    // as the Heavy engine's flatAreas
 constexpr double kDetachedSpeck = 0.02;     // mm, as meshsolid.h
 
-// False, and why, if the file can't be read or holds no triangles.
-bool readMeshFile(const std::string &path, FacedTriangles &out, std::string &why);
+// False, and why, if the file can't be read or holds no triangles. `out`: the faces the Heavy engine's Import Mesh
+// makes (meshsolid::flatLayout, 2026-12-04: the same code, so both engines give the same faces, planes and points),
+// each face marked as its plane. `source`: the file's own triangles as cleaned, before any point was moved (what Fit
+// Curved Surfaces works from, as the Heavy engine's does).
+bool readMeshFile(const std::string &path, FacedTriangles &out, std::string &why, FacedTriangles *source = nullptr);
 // Triangles with faces made a Lite body: one faceted shape. Empty, and why, if they don't close round a solid.
 manifold::Manifold facedBody(FacedTriangles &&triangles, std::string &why);
 

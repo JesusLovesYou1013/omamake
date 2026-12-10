@@ -10,6 +10,7 @@
 // them (pocket walls and floor, solid), only inside the region; 2: a lit or picked part, none inside the region.
 // Lines: bodyline.frag, the same test (keep the two in step).
 VARYING vec3 objPos;
+VARYING vec4 curveColour;
 
 // A face lying in the start or end plane counts as inside, and so does one on the profile's own outline (a wall
 // the cut takes away), within `edge`: three quarters of a mask texel, the field's own accuracy.
@@ -59,7 +60,7 @@ void MAIN()
     // role 1 (the bodies as the cut leaves them, Document::fillExtrudeCutResult): nothing outside it.
     if (inside != (role > 0.5 && role < 1.5))
         discard;
-    BASE_COLOR = vec4(tint.rgb, 1.0);
+    BASE_COLOR = vec4(curveTint > 0.5 ? curveColour.rgb : tint.rgb, 1.0);
     METALNESS = metal;
     ROUGHNESS = rough;
 }

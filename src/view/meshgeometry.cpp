@@ -21,6 +21,27 @@ MeshGeometry::Packed MeshGeometry::pack(const omamake::Mesh &mesh, bool lines) {
                                   qsizetype(mesh.edgeLines.size() * sizeof(float)));
         return out;
     }
+    // TrueCurve debug tint (OMAMAKE_DEBUG_CURVES): each triangle's colour after each corner's normal. Lite's drawing
+    // gives every triangle its own three corners, so a corner's triangle is its index / 3.
+    if (!mesh.curveTint.empty() && mesh.curveTint.size() * 3 == mesh.indices.size() && mesh.indices.size() == mesh.positions.size() / 3) {
+        static const float colours[4][4] = {{0.55f, 0.55f, 0.55f, 1}, {0.35f, 0.8f, 0.35f, 1}, {0.3f, 0.5f, 1.0f, 1}, {1.0f, 0.25f, 0.2f, 1}};
+        const std::size_t count = mesh.positions.size() / 3;
+        out.tinted = true;
+        out.vertices = QByteArray(qsizetype(count * 10 * sizeof(float)), Qt::Uninitialized);
+        auto *v = reinterpret_cast<float *>(out.vertices.data());
+        for (std::size_t i = 0; i < count; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                v[i * 10 + c] = mesh.positions[i * 3 + c];
+                v[i * 10 + 3 + c] = mesh.normals[i * 3 + c];
+            }
+            const float *col = colours[std::min<std::uint8_t>(mesh.curveTint[mesh.indices[i] / 3], 3)];
+            for (int c = 0; c < 4; ++c)
+                v[i * 10 + 6 + c] = col[c];
+        }
+        out.indices = QByteArray(reinterpret_cast<const char *>(mesh.indices.data()),
+                                 qsizetype(mesh.indices.size() * sizeof(std::uint32_t)));
+        return out;
+    }
     // Interleaved: position then normal.
     const std::size_t count = mesh.positions.size() / 3;
     out.vertices = QByteArray(qsizetype(count * 6 * sizeof(float)), Qt::Uninitialized);
@@ -86,6 +107,15 @@ void MeshGeometry::setPacked(const Packed &packed) {
         setStride(3 * sizeof(float));
         setVertexData(packed.vertices);
         addAttribute(Attribute::PositionSemantic, 0, Attribute::F32Type);
+    } else if (packed.tinted) {
+        setPrimitiveType(PrimitiveType::Triangles);
+        setStride(10 * sizeof(float));
+        setVertexData(packed.vertices);
+        setIndexData(packed.indices);
+        addAttribute(Attribute::PositionSemantic, 0, Attribute::F32Type);
+        addAttribute(Attribute::NormalSemantic, 3 * sizeof(float), Attribute::F32Type);
+        addAttribute(Attribute::ColorSemantic, 6 * sizeof(float), Attribute::F32Type);
+        addAttribute(Attribute::IndexSemantic, 0, Attribute::U32Type);
     } else {
         setPrimitiveType(PrimitiveType::Triangles);
         setStride(6 * sizeof(float));
@@ -95,6 +125,20 @@ void MeshGeometry::setPacked(const Packed &packed) {
         addAttribute(Attribute::NormalSemantic, 3 * sizeof(float), Attribute::F32Type);
         addAttribute(Attribute::IndexSemantic, 0, Attribute::U32Type);
     }
+    update();
+}
+
+void MeshGeometry::setSkin(const std::vector<float> &posNormalBand, const std::vector<std::uint32_t> &indices, const QVector3D &min, const QVector3D &max) {
+    clear();
+    setBounds(min, max);
+    setPrimitiveType(PrimitiveType::Triangles);
+    setStride(8 * sizeof(float));
+    setVertexData(QByteArray(reinterpret_cast<const char *>(posNormalBand.data()), qsizetype(posNormalBand.size() * sizeof(float))));
+    setIndexData(QByteArray(reinterpret_cast<const char *>(indices.data()), qsizetype(indices.size() * sizeof(std::uint32_t))));
+    addAttribute(Attribute::PositionSemantic, 0, Attribute::F32Type);
+    addAttribute(Attribute::NormalSemantic, 3 * sizeof(float), Attribute::F32Type);
+    addAttribute(Attribute::TexCoord0Semantic, 6 * sizeof(float), Attribute::F32Type);
+    addAttribute(Attribute::IndexSemantic, 0, Attribute::U32Type);
     update();
 }
 

@@ -29,6 +29,7 @@
 class gp_Sphere;
 class gp_Cylinder;
 class gp_Cone;
+class gp_Torus;
 class gp_Lin;
 
 //! This class provides the computation of the contours
@@ -58,6 +59,19 @@ public:
 
   Standard_EXPORT void Perform(const gp_Cone& C, const gp_Pnt& Eye);
 
+  //! Contours of a torus seen along direction D. They are
+  //! circles when D is parallel to the axis of the torus (two
+  //! circles of radius R + r and R - r) or normal to it (four
+  //! circles: radius R at the top and bottom, radius r at the
+  //! two sides). For any other direction, or a torus whose minor
+  //! radius is not smaller than its major radius, the contours
+  //! are not circles and IsDone() returns False.
+  Standard_EXPORT void Perform(const gp_Torus& T, const gp_Dir& D);
+
+  //! Returns True if the contours of the torus T seen along
+  //! direction D are circles, computed by Perform(T, D).
+  Standard_EXPORT static Standard_Boolean HasCircles(const gp_Torus& T, const gp_Dir& D);
+
   Standard_Boolean IsDone() const;
 
   Standard_Integer NbContours() const;
@@ -67,6 +81,10 @@ public:
   GeomAbs_CurveType TypeContour() const;
 
   gp_Circ Circle() const;
+
+  //! Returns the contour of range Index, when
+  //! TypeContour() returns GeomAbs_Circle.
+  Standard_EXPORT gp_Circ Circle(const Standard_Integer Index) const;
 
   Standard_EXPORT gp_Lin Line(const Standard_Integer Index) const;
 
@@ -84,6 +102,9 @@ private:
   gp_Dir            dir3;
   gp_Dir            dir4;
   Standard_Real     prm;
+  gp_Circ           circ2;
+  gp_Circ           circ3;
+  gp_Circ           circ4;
 };
 
 #include <Contap_ContAna.lxx>

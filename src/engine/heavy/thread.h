@@ -13,6 +13,7 @@
 #include <TopoDS_Shape.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <gp_Pnt.hxx>
 
 #include <memory>
 
@@ -23,7 +24,8 @@
 namespace thread {
 
 // The face read as a thread sees it; false and why when it isn't a whole round (cylindrical) face.
-bool site(const TopoDS_Shape &body, const TopoDS_Face &face, bool fromEnd, omamake::ThreadSite &out, std::string &why);
+// `part`: a round face that isn't a whole turn is read too (Fit's plain wall, in halves: the cut turns it whole).
+bool site(const TopoDS_Shape &body, const TopoDS_Face &face, bool fromEnd, omamake::ThreadSite &out, std::string &why, bool part = false);
 
 // The same, for many faces of one body: what every read needs of the body (which faces meet at each edge, the
 // test for a point inside) worked out once (Thread's instant preview reads 54 holes at once).
@@ -31,7 +33,7 @@ class SiteReader {
 public:
     explicit SiteReader(const TopoDS_Shape &body);
     ~SiteReader();
-    bool read(const TopoDS_Face &face, bool fromEnd, omamake::ThreadSite &out, std::string &why);
+    bool read(const TopoDS_Face &face, bool fromEnd, omamake::ThreadSite &out, std::string &why, bool part = false);
 private:
     TopoDS_Shape m_body;
     std::unique_ptr<TopTools_IndexedDataMapOfShapeListOfShape> m_edgeFaces;
@@ -70,6 +72,9 @@ std::vector<TopoDS_Shape> endCones(const omamake::ThreadSite &s, const omamake::
 // A head bevel's part outside the shaft (its radius out to the bevel's, 45 degrees), joined once the thread's cut:
 // it touches only the shaft's plain round and the head, never the thread.
 std::vector<TopoDS_Shape> bevelOutside(const omamake::ThreadSite &s, const omamake::ThreadCut &cut);
+// A point inside each of those bevels (same order), off the shaft and off the head: metal once it's joined. The join
+// is checked there (owner, 2026-12-02: joined all at once, 4 of 22 shafts' bevels went missing with no error).
+std::vector<gp_Pnt> bevelOutsidePoints(const omamake::ThreadSite &s, const omamake::ThreadCut &cut);
 
 // The probes `grooves` gives (none for a thread under two turns long), for a thread placed as it places it.
 std::vector<Probe> probesFor(const omamake::ThreadSite &s, const omamake::ThreadCut &cut, double trimFrom, double trimTo, double turn);
@@ -104,6 +109,10 @@ struct GrooveMesh {
     std::vector<Triangles> starts;
     double origin[3] = {0, 0, 0}, dir[3] = {0, 0, 1};
 };
+// A band swept along a helix (FitSolid with lead > 0, engine.h): Fit's thread stopping short of its trim. Its profile
+// (r0 to r1 out, `half` each side along) swept as the grooves are; null and why when it can't be built.
+TopoDS_Shape helixBand(const omamake::FitSolid &f, std::string &why);
+
 GrooveMesh grooveTriangles(const omamake::ThreadSite &s, const omamake::ThreadCut &cut, double trimFrom, double trimTo, double turn,
                            double deflection);
 

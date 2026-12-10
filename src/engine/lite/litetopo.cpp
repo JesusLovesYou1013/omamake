@@ -1,7 +1,13 @@
 #include "engine/lite/litetopo.h"
+
+#include <chrono>
 #include "engine/lite/liteimport.h"
+#include "engine/lite/litecurves.h"
+
+#include <atomic>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <mutex>
 #include <numeric>
@@ -59,8 +65,165 @@ bool isFaceted(std::uint32_t shape) {
     return g_faceted.count(shape) != 0;
 }
 
+} // namespace omamake::lite
+
+namespace omamake {
+namespace {
+std::atomic<int> g_faceRule{2};
+}
+void setFaceRule(int rule) { g_faceRule.store(rule >= 2 ? 2 : 1); }
+int faceRule() { return g_faceRule.load(); }
+} // namespace omamake
+
+namespace omamake::lite {
+
+// Each corner's true place (Topo::corner): where the three marked surfaces round it meet. Never farther than half its
+// shortest edge (past that it would be another corner's); a corner among four or more surfaces, an unmarked one, or one
+// whose surfaces don't meet that near keeps its vertex, and is counted in one log line.
+static void trueCorners(Topo &t, const std::vector<curves::Surface> &placed) {
+    if (placed.size() != t.face.size() || t.points.empty())
+        return;
+    std::unordered_map<std::uint64_t, double> shortest;
+    for (const auto &line : t.edges) {
+        if (line.size() < 2 || line.front() == line.back())
+            continue;
+        double len = 0;
+        for (std::size_t i = 1; i < line.size(); ++i)
+            len += la::length(t.pos[line[i]] - t.pos[line[i - 1]]);
+        for (const std::uint64_t v : {line.front(), line.back()}) {
+            const auto it = shortest.find(v);
+            if (it == shortest.end() || len < it->second)
+                shortest[v] = len;
+        }
+    }
+    const double tol = 1e-7 * std::max(1.0, t.size);
+    std::size_t curvedCorners = 0, moved = 0, many = 0, unknown = 0, unsolved = 0;
+    double farthest = 0;
+    for (const std::uint64_t v : t.points) {
+        std::vector<const curves::Surface *> round;
+        bool unmarked = false, curved = false;
+        for (std::uint32_t i = t.vertexTriStart[v]; i < t.vertexTriStart[v + 1]; ++i) {
+            const curves::Surface &m = placed[t.vertexTris[i]];
+            if (m.kind == curves::Surface::Unknown) {
+                unmarked = true;
+                continue;
+            }
+            curved = curved || m.curved();
+            if (std::none_of(round.begin(), round.end(), [&](const curves::Surface *o) { return o->same(m, tol); }))
+                round.push_back(&m);
+        }
+        if (!curved || round.size() < 3)
+            continue;   // flat faces only: Manifold's own corner is already exact; fewer than 3: not a corner of surfaces
+        ++curvedCorners;
+        if (unmarked) {
+            ++unknown;
+            continue;
+        }
+        if (round.size() > 3) {
+            ++many;
+            continue;
+        }
+        const vec3 was = t.pos[v];
+        // Already on all three, to rounding (not to `tol`: where two meet tangentially, a round running into the face
+        // it rounds onto, a point 6e-8 mm off both lies 0.0004 mm along from where they meet; 2026-12-02, a spline
+        // round's end corner 0.0013 mm from Heavy's).
+        const double exact = 1e-12 * std::max(1.0, t.size);
+        if (round[0]->off(was) <= exact && round[1]->off(was) <= exact && round[2]->off(was) <= exact)
+            continue;
+        const auto found = shortest.find(v);
+        const double reach = found == shortest.end() ? 0 : 0.5 * found->second;
+        vec3 p = was;
+        if (!curves::cornerOf(*round[0], *round[1], *round[2], p, tol, reach)) {
+            ++unsolved;
+            continue;
+        }
+        farthest = std::max(farthest, la::length(p - was));
+        t.corner.emplace(v, p);
+        ++moved;
+    }
+    if (many || unknown || unsolved)
+        std::fprintf(stderr, "topology: %zu of %zu corner(s) on curved faces at their true point (farthest %.3g mm from its vertex); "
+                     "kept at their vertex: %zu among 4 or more surfaces, %zu beside an unmarked face, %zu whose surfaces don't meet "
+                     "within half their shortest edge\n", moved, curvedCorners, farthest, many, unknown, unsolved);
+}
+
+// Corners of four surfaces (2026-12-02): where four faces meet at one true point the triangles often can't, and part
+// it into two corners of three a short line apart (a thread's flank at the top where its chamfer ends on the root
+// circle: top, flank, chamfer and root all meet there; Heavy has one corner, Lite had two 0.03 mm apart on a short edge
+// between the top and the flank). A short edge whose two ends' surfaces, four together, meet at one point is no edge:
+// left out, its two ends one corner at that point (the first; the other end's place is moved there too, so the edges
+// running on from it start there).
+static void fourSurfaceCorners(Topo &t, const std::vector<curves::Surface> &placed) {
+    if (placed.size() != t.face.size() || t.points.empty())
+        return;
+    const double tol = 1e-7 * std::max(1.0, t.size), meet = 1e-6 * std::max(1.0, t.size);
+    const auto surfacesAt = [&](std::uint64_t v, std::vector<const curves::Surface *> &round) {
+        for (std::uint32_t i = t.vertexTriStart[v]; i < t.vertexTriStart[v + 1]; ++i) {
+            const curves::Surface &m = placed[t.vertexTris[i]];
+            if (m.kind == curves::Surface::Unknown)
+                return false;
+            if (std::none_of(round.begin(), round.end(), [&](const curves::Surface *o) { return o->same(m, tol); }))
+                round.push_back(&m);
+        }
+        return true;
+    };
+    std::vector<bool> isPoint(t.pos.size(), false);
+    for (const std::uint64_t v : t.points)
+        isPoint[v] = true;
+    std::vector<bool> drop(t.edges.size(), false);
+    std::vector<bool> gone(t.pos.size(), false);
+    std::size_t merged = 0;
+    for (std::size_t e = 0; e < t.edges.size(); ++e) {
+        const auto &line = t.edges[e];
+        if (line.size() < 2 || line.front() == line.back())
+            continue;
+        const std::uint64_t a = line.front(), b = line.back();
+        if (!isPoint[a] || !isPoint[b] || gone[a] || gone[b])
+            continue;
+        double len = 0;
+        for (std::size_t i = 1; i < line.size(); ++i)
+            len += la::length(t.pos[line[i]] - t.pos[line[i - 1]]);
+        if (len > 1e-2 * std::max(1.0, t.size))
+            continue;
+        std::vector<const curves::Surface *> ra, all;
+        if (!surfacesAt(a, ra) || ra.size() != 3 || !surfacesAt(b, all))
+            continue;
+        const std::size_t own = all.size();
+        for (const curves::Surface *m : ra)
+            if (std::none_of(all.begin(), all.end(), [&](const curves::Surface *o) { return o->same(*m, tol); }))
+                all.push_back(m);
+        if (own != 3 || all.size() != 4 || std::none_of(all.begin(), all.end(), [](const curves::Surface *m) { return m->curved(); }))
+            continue;
+        // Their point, from a's three surfaces, started between the two ends; the fourth must pass through it too.
+        vec3 p = (t.at(a) + t.at(b)) * 0.5;
+        if (!curves::cornerOf(*ra[0], *ra[1], *ra[2], p, tol, 2 * len + la::length(t.at(a) - t.at(b))))
+            continue;
+        if (std::any_of(all.begin(), all.end(), [&](const curves::Surface *m) { return m->off(p) > meet; }))
+            continue;
+        t.corner[a] = p;
+        t.corner[b] = p;
+        drop[e] = true;
+        gone[b] = true;
+        ++merged;
+    }
+    if (!merged)
+        return;
+    std::vector<std::vector<std::uint64_t>> edges;
+    for (std::size_t e = 0; e < t.edges.size(); ++e)
+        if (!drop[e])
+            edges.push_back(std::move(t.edges[e]));
+    t.edges = std::move(edges);
+    t.points.erase(std::remove_if(t.points.begin(), t.points.end(), [&](std::uint64_t v) { return gone[v]; }), t.points.end());
+    std::fprintf(stderr, "topology: %zu corner(s) of four surfaces made one (a short edge between two corners left out)\n", merged);
+}
+
 Topo topology(const manifold::Manifold &body) {
+    // Timed (2026-12-07: a Thingiverse tripod ring of 4864 faces took 6.6 minutes to open a thread for changing, with
+    // nothing in the log to say where).
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
     Topo t;
+    t.rule = faceRule();
     const manifold::MeshGL64 gl = body.GetMeshGL64();
     const std::size_t stride = gl.numProp, nv = gl.NumVert(), nt = gl.NumTri();
     t.pos.resize(nv);
@@ -91,6 +254,28 @@ Topo topology(const manifold::Manifold &body) {
             for (std::size_t k = 0; k < nt; ++k)
                 if (faceted.count(t.source[k]))
                     facetedFace[k] = std::uint32_t(gl.faceID[k]);
+        }
+    }
+    // Face splitting (rule 2, 2026-11-27): a marked shape's triangles (TrueCurve) join only on the same surface (the
+    // same mark), whatever they bend, so a flat side and the round it runs smoothly into are two faces, as Heavy's.
+    // A marked triangle never joins an unmarked one of another shape (or one of no table), so an untagged body can't
+    // bridge two marked faces back into one; two marked shapes' triangles join only on the same placed surface.
+    // An unmarked triangle whose placed surface is known joins a marked one on that same surface (2026-12-08).
+    std::vector<std::uint32_t> markFace;
+    std::vector<curves::Surface> placed;
+    if (t.rule >= 2 && gl.faceID.size() == nt) {
+        std::unordered_map<std::uint32_t, bool> marked;
+        for (const std::uint32_t id : gl.runOriginalID)
+            if (!isFaceted(id) && curves::hasTable(id))
+                marked[id] = true;
+        if (!marked.empty()) {
+            markFace.assign(nt, UINT32_MAX);
+            for (std::size_t k = 0; k < nt; ++k)
+                if (marked.count(t.source[k]))
+                    markFace[k] = std::uint32_t(gl.faceID[k]);
+            placed = curves::surfacesOf(body);
+            if (placed.size() != nt)
+                placed.clear();
         }
     }
     // Every line between two vertices and its triangles, sorted by (smaller << 32 | larger): used while building only.
@@ -147,7 +332,17 @@ Topo topology(const manifold::Manifold &body) {
         if (j - i == 2) {
             const std::uint32_t p = lineTris[i].tri, q = lineTris[i + 1].tri;
             const double d = la::dot(t.normal[p], t.normal[q]);
-            if (!facetedFace.empty() && t.source[p] == t.source[q] && facetedFace[p] != UINT32_MAX) {
+            const bool markP = !markFace.empty() && markFace[p] != UINT32_MAX, markQ = !markFace.empty() && markFace[q] != UINT32_MAX;
+            if (markP && t.source[p] == t.source[q]) {
+                if (markFace[p] == markFace[q])
+                    parent[root(p)] = root(q);
+            } else if (markP || markQ) {
+                // Or one unmarked whose surface is still known, the same one (2026-12-08: a thread's edit left a line
+                // round a head's flat top, Fit's unmarked flat against the Thread tool's marked one; Heavy merges them).
+                if (!placed.empty() && placed[p].kind != curves::Surface::Unknown && placed[q].kind != curves::Surface::Unknown
+                    && placed[p].same(placed[q], 1e-7 * std::max(1.0, t.size)))
+                    parent[root(p)] = root(q);
+            } else if (!facetedFace.empty() && t.source[p] == t.source[q] && facetedFace[p] != UINT32_MAX) {
                 // One imported shape: one face exactly where the file had one.
                 if (facetedFace[p] == facetedFace[q])
                     parent[root(p)] = root(q);
@@ -166,6 +361,86 @@ Topo topology(const manifold::Manifold &body) {
             }
         }
         i = j;
+    }
+
+    // Slivers (2026-12-02): a small marked face lying wholly on a neighbouring face's true surface, to within that
+    // surface's facets' sag, is part of that face: a bit of one surface showing only because the other's facets sag
+    // inside it (a thread chamfer ending on the root: one-triangle bits of the cone between the root's facets, faces
+    // of their own; Heavy, on the true surfaces, has none). The bit takes the neighbour's mark (Topo::markFrom).
+    // Corners alone are not enough: each triangle's middle must lie on it too.
+    if (!placed.empty()) {
+        constexpr std::size_t kSliverTris = 8;
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> group;
+        for (std::size_t k = 0; k < nt; ++k)
+            group[root(std::uint32_t(k))].push_back(std::uint32_t(k));
+        // How far a facet may sag inside its surface there (3e-3 of the distance from its axis, as the thread's fits).
+        const auto sagAt = [&](const curves::Surface &s, const vec3 &p) {
+            double r = 0;
+            switch (s.kind) {
+            case curves::Surface::Plane: return 1e-6 * std::max(1.0, t.size);
+            case curves::Surface::Sphere: r = s.r; break;
+            case curves::Surface::Extrusion:
+            case curves::Surface::Revolution: r = s.curve ? s.curve->extent : 0; break;
+            case curves::Surface::Swept: r = s.r > 0 ? s.r : (s.curve ? s.curve->extent : 0); break;
+            case curves::Surface::Blend: r = s.blend ? s.blend->size : 0; break;
+            default: {
+                const vec3 w = p - s.c, d = la::normalize(s.d);
+                r = la::length(w - d * la::dot(w, d));
+            }
+            }
+            return 4e-3 * r + 1e-6 * std::max(1.0, t.size);
+        };
+        std::size_t absorbed = 0;
+        for (auto &[g, tris] : group) {
+            if (tris.size() > kSliverTris || placed[tris.front()].kind == curves::Surface::Unknown)
+                continue;
+            // Its neighbours across its lines: the first whose surface holds every corner of it.
+            std::uint32_t into = UINT32_MAX;
+            for (const std::uint32_t k : tris) {
+                for (int e = 0; e < 3 && into == UINT32_MAX; ++e) {
+                    const std::uint64_t a = t.tri[k * 3 + std::size_t(e)], b = t.tri[k * 3 + std::size_t((e + 1) % 3)];
+                    const std::uint64_t key = a < b ? (a << 32) | b : (b << 32) | a;
+                    auto it = std::lower_bound(lineTris.begin(), lineTris.end(), LineTri{key, 0});
+                    for (; it != lineTris.end() && it->key == key; ++it) {
+                        const std::uint32_t q = it->tri;
+                        if (root(q) == g || placed[q].kind == curves::Surface::Unknown || group[root(q)].size() <= kSliverTris)
+                            continue;
+                        const curves::Surface &s = placed[q];
+                        // Its corners and its triangles' middles: a flat face whose corners all touch a round
+                        // surface (a box side cut by a cylinder) has its middle well off it.
+                        bool on = true;
+                        for (const std::uint32_t m : tris) {
+                            vec3 mid(0.0);
+                            for (int c = 0; c < 3 && on; ++c) {
+                                const vec3 &v = t.pos[t.tri[m * 3 + std::size_t(c)]];
+                                on = s.off(v) <= sagAt(s, v);
+                                mid += v / 3.0;
+                            }
+                            if (!on || s.off(mid) > sagAt(s, mid)) {
+                                on = false;
+                                break;
+                            }
+                        }
+                        if (on) {
+                            into = q;
+                            break;
+                        }
+                    }
+                }
+                if (into != UINT32_MAX)
+                    break;
+            }
+            if (into == UINT32_MAX)
+                continue;
+            for (const std::uint32_t k : tris) {
+                t.markFrom[k] = into;
+                placed[k] = placed[into];
+            }
+            parent[root(g)] = root(into);
+            ++absorbed;
+        }
+        if (absorbed)
+            std::fprintf(stderr, "topology: %zu sliver face(s) joined to the face whose true surface they lie on\n", absorbed);
     }
 
     // Faces numbered by where they are: smallest corner, middle (to a millionth of a mm), triangle count.
@@ -277,6 +552,12 @@ Topo topology(const manifold::Manifold &body) {
         if (t.pos[p[1]] != t.pos[q[1]]) return lessAt(t.pos[p[1]], t.pos[q[1]]);
         return p.size() < q.size();
     });
+    const double edged = ms();
+    trueCorners(t, placed);
+    const double cornered = ms();
+    fourSurfaceCorners(t, placed);
+    std::fprintf(stderr, "topology: %zu faces, %zu edges, %zu triangles in %.1f ms (faces and edges %.1f, true corners %.1f, four-surface corners %.1f)\n",
+                 placed.size(), t.edges.size(), t.tri.size() / 3, ms(), edged, cornered - edged, ms() - cornered);
     return t;
 }
 
@@ -306,12 +587,13 @@ Mesh meshOf(const Topo &t) {
     for (const auto &line : t.edges) {
         std::vector<float> e;
         e.reserve(line.size() * 3);
+        const auto place = [&](std::size_t i) { return i == 0 || i + 1 == line.size() ? t.at(line[i]) : t.pos[line[i]]; };
         for (std::size_t i = 0; i < line.size(); ++i) {
-            const vec3 &p = t.pos[line[i]];
+            const vec3 p = place(i);
             for (int a = 0; a < 3; ++a)
                 e.push_back(float(p[a]));
             if (i > 0) {
-                const vec3 &q = t.pos[line[i - 1]];
+                const vec3 q = place(i - 1);
                 for (int a = 0; a < 3; ++a)
                     out.edgeLines.push_back(float(q[a]));
                 for (int a = 0; a < 3; ++a)
@@ -322,7 +604,7 @@ Mesh meshOf(const Topo &t) {
     }
     for (const std::uint64_t v : t.points)
         for (int a = 0; a < 3; ++a)
-            out.points.push_back(float(t.pos[v][a]));
+            out.points.push_back(float(t.at(v)[a]));
     return out;
 }
 
@@ -457,3 +739,4 @@ bool faceOutline(const Topo &t, int face, Placement &place, Profile &profile, st
 }
 
 } // namespace omamake::lite
+

@@ -34,7 +34,8 @@ namespace projectexact {
 // Nothing covered (a face seen edge on): its edges laid flat, each a loop of its own. False and why
 // when it can't be worked out.
 bool shadow(const std::vector<TopoDS_Shape> &shapes, const omamake::Placement &plane,
-            std::vector<std::vector<omamake::FlatPiece>> &loops, std::string &why);
+            std::vector<std::vector<omamake::FlatPiece>> &loops, std::string &why,
+            const std::vector<omamake::FlatCurve> &known = {});
 
 // One edge laid flat on the plane (a Point when it is seen end on).
 bool edge(const TopoDS_Edge &edge, const omamake::Placement &plane, std::vector<omamake::FlatPiece> &pieces, std::string &why);

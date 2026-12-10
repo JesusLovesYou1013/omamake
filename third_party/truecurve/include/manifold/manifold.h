@@ -360,6 +360,11 @@ class Manifold {
   ///@{
   int OriginalID() const;
   Manifold AsOriginal() const;
+  // TrueCurve (GPL-3.0-or-later): an original with each triangle's face ID set
+  // (one per triangle, in GetMeshGL's order, which an original keeps); IDs,
+  // triangles and everything else unchanged. Not an original, or a count that
+  // doesn't match: the shape returned as it is.
+  Manifold WithFaceIDs(const std::vector<int>& faceID) const;
   static uint32_t ReserveIDs(uint32_t);
   ///@}
 
