@@ -7,6 +7,7 @@
 
 #include "engine/engine.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -34,6 +35,11 @@ bool stepTriangles(const std::string &path, FacedTriangles &out, std::string &wh
 // understand true solids when opening but display in the more effience triangles"): read, cut into triangles as
 // Import STEP's, each knowing its face. False, and why, if the bytes aren't such a solid.
 bool exactTriangles(const std::string &bytes, FacedTriangles &out, std::string &why, const std::function<void(const char *)> &stage);
+// Delete Edge for Lite (2026-12-11): the Heavy engine's Delete Edge (deleteedge.h) run on an exact solid (saveBody's
+// bytes), the edges nearest each point of `at` (mm) deleted; the result as exactTriangles gives it, and its saved
+// bytes in `exact`. False, and why (the Heavy engine's own words); `log`: what was done.
+bool deleteEdgesTriangles(const std::string &bytes, const std::vector<std::array<double, 3>> &at, FacedTriangles &out, std::string &exact,
+                          std::string &why, std::string &log, const std::function<void(const char *)> &stage);
 
 // An imported mesh's source triangles (the file's own, as Import Mesh cleaned them) as a design file keeps them: the
 // Heavy engine's "OMAMESH1" bytes, so a design's sources read the same in either engine. Read: false if not such bytes.

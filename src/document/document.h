@@ -359,6 +359,10 @@ public:
     Q_INVOKABLE QVariantMap chamfer(const QVariantMap &spec);
     // The same off the main thread; the answer comes as chamferFinished.
     Q_INVOKABLE QVariantMap chamferInBackground(const QVariantMap &spec);
+    // Delete Edge (owner, 2026-12-11; an OmaMake extra): the picked edges ([edgeRef]) deleted, the faces either side of
+    // each joined into one surface (engine.h deleteEdges). One history item per call; back-to-back ones show as ONE
+    // Timeline marker (HistoryTimeline.qml), and Ctrl+Z takes back the last call only. {ok, note} or {ok: false, why}.
+    Q_INVOKABLE QVariantMap deleteEdges(const QVariantList &edges);
     // A picked part (the model's mesh numbering) as a ref; {} when it isn't a body's.
     Q_INVOKABLE QVariantMap edgeRef(int edge) const;
     Q_INVOKABLE QVariantMap faceRef(int face) const;

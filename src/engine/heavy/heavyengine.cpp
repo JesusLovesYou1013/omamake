@@ -81,6 +81,7 @@
 #include "engine/heavy/refine.h"
 #include "engine/heavy/projectexact.h"
 #include "engine/heavy/pushface.h"
+#include "engine/heavy/deleteedge.h"
 #include "engine/heavy/chamfer.h"
 #include "engine/heavy/thread.h"
 #include <Standard_Failure.hxx>
@@ -2031,6 +2032,17 @@ public:
             return 0;
         }
         return keep(made);
+    }
+
+    // Delete Edge (deleteedge.h): the faces either side of each picked edge joined into one surface.
+    BodyId deleteEdges(BodyId body, const std::vector<std::array<double, 3>> &at, std::string &why, std::string &log) override {
+        const auto found = m_bodies.find(body);
+        if (found == m_bodies.end()) {
+            why = "no such body";
+            return 0;
+        }
+        const TopoDS_Shape joined = deleteedge::heal(found->second, at, why, log);
+        return joined.IsNull() ? 0 : keep(joined);
     }
 
     BodyId pushFace(BodyId body, int faceNumber, const Placement &place, double distance, std::string &why) override {
@@ -8291,6 +8303,36 @@ bool fitTriangles(const std::vector<double> &points, const std::vector<std::uint
     if (!shapeTriangles(std::move(shape), out, why, stage, "fitted solid for Lite", &result.threads))
         return false;
     giveMemoryBack("Fit Curved Surfaces for Lite");
+    return true;
+}
+
+// Delete Edge for Lite (2026-12-11): the Heavy engine's own Delete Edge (deleteedge.h) on the body's exact solid, the
+// result cut into triangles as Import STEP's, each knowing its face, and saved as the Heavy engine saves it (`exact`).
+bool deleteEdgesTriangles(const std::string &bytes, const std::vector<std::array<double, 3>> &at, FacedTriangles &out, std::string &exact,
+                          std::string &why, std::string &log, const std::function<void(const char *)> &stage) {
+    out = {};
+    TopoDS_Shape shape;
+    try {
+        stage("Reading the exact solid");
+        HeavyEngine engine;
+        const BodyId body = engine.loadBody(bytes);
+        if (!body) {
+            why = "The body's exact solid couldn't be read.";
+            return false;
+        }
+        stage("Joining the faces");
+        const BodyId made = engine.deleteEdges(body, at, why, log);
+        if (!made)
+            return false;
+        exact = engine.saveBody(made);
+        shape = engine.shapeOf(made);
+    } catch (const Standard_Failure &failure) {
+        why = failure.GetMessageString();
+        return false;
+    }
+    if (!shapeTriangles(std::move(shape), out, why, stage, "deleted edges for Lite"))
+        return false;
+    giveMemoryBack("deleted edges for Lite");
     return true;
 }
 

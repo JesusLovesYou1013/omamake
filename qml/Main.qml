@@ -1483,8 +1483,13 @@ Window {
                     fileJobShow.stop()
                     fileJobCover.shown = false
                     fileJobCover.asking = false
-                    if (fileJobCover.focusBefore)
+                    // The keys go back where they were; when nothing had them (a Save picked in the file dialog: the
+                    // window had no focused item yet as the save began), to the window's own key handler. Left on
+                    // the cover, every key and shortcut was swallowed after the save (owner, 2026-12-11).
+                    if (fileJobCover.focusBefore && fileJobCover.focusBefore.visible)
                         fileJobCover.focusBefore.forceActiveFocus()
+                    else
+                        enterKey.forceActiveFocus()
                     fileJobCover.focusBefore = null
                 }
             }
@@ -2049,6 +2054,7 @@ Window {
                 { name: "Plane Along Path", words: "construction plane path along curve edge normal sweep station", hint: "A plane square to a path (edges, sketch lines, arcs, curves), part way along it", group: "Construct", modes: ["model"], keys: "", run: () => Qt.callLater(() => planeTool.begin("along_path")) },
                 { name: "Chamfer", words: "chamfer bevel edge corner equal distance two distances angle miter blend tangent chain", hint: "Bevel edges: equal, two distances or distance and angle; runs on through where it's too big", group: "Modify", modes: ["model"], keys: "", run: () => { filletTool.cancel(); threadTool.cancel(); Qt.callLater(chamferTool.begin) } },
                 { name: "Fillet", sym: "filletmodel", words: "fillet round radius edge corner constant chord length tangent chain blend", hint: "Round edges: a constant radius or chord length; runs on through where it's too big", group: "Modify", modes: ["model"], keys: "", run: () => { chamferTool.cancel(); threadTool.cancel(); Qt.callLater(filletTool.begin) } },
+                { name: "Delete Edge", words: "delete remove heal join merge split line edge seam faces one surface", hint: "Delete the picked edges: the faces either side of each become one surface (key: Delete)", group: "Modify", modes: ["model"], keys: "", run: () => root.deleteEdges() },
                 // (Listed before New Component: "new" finds New Sketch first, owner 2026-11-19.)
                 // New Sketch (owner, 2026-11-19; was Create Sketch, its keys kept by the id): one flat face or plane picked
                 // already is sketched on straight away; none, or several, asks for one.
@@ -3884,9 +3890,10 @@ Window {
         z: 1001
         visible: doc.fileJob
         // Every key held here: no shortcut, tool or typing reaches the window underneath.
-        Keys.onShortcutOverride: event => event.accepted = true
-        Keys.onPressed: event => event.accepted = true
-        Keys.onReleased: event => event.accepted = true
+        // Only while a file job runs: an idle cover that still had the focus must never eat a key.
+        Keys.onShortcutOverride: event => event.accepted = doc.fileJob
+        Keys.onPressed: event => event.accepted = doc.fileJob
+        Keys.onReleased: event => event.accepted = doc.fileJob
         MouseArea {
             anchors.fill: parent
             hoverEnabled: true
@@ -5245,13 +5252,35 @@ Window {
     // Delete on a picked Browser row or Timeline item (GB-106): its delete buttons slide out.
     readonly property bool deleteKeyReady: !keyBindingsWindow.open && !sketch.active && !root.toolInUse && !search.open && !modeMenu.open
                                            && !planeMenu.open && browserTree.renaming === "" && !doc.editing
-                                           && ((browserTree.selectedKey !== "" && browserTree.deletable(browserTree.findNode(browserTree.selectedKey)))
+                                           && (root.pickedEdges.length > 0
+                                               || (browserTree.selectedKey !== "" && browserTree.deletable(browserTree.findNode(browserTree.selectedKey)))
                                                || (historyTimeline.pickedStep >= 0 && historyTimeline.pickedItem >= 0))
+    // Edges picked on the model (Delete Edge, owner 2026-12-11): Delete joins the faces either side of each into one.
+    readonly property var pickedEdges: selection.selected.filter(p => p.kind === "edge")
     function deleteKey() {
-        if (browserTree.selectedKey !== "")
+        if (root.pickedEdges.length > 0)
+            root.deleteEdges()
+        else if (browserTree.selectedKey !== "")
             browserTree.deleteOpen = true
         else
             historyTimeline.deleteOpen = true
+    }
+    // Delete Edge (owner, 2026-12-11): the picked edges deleted, the faces either side of each joined into ONE surface
+    // (no blend, no bow). One history item each time; back-to-back ones share one Timeline marker. A failure says why
+    // and changes nothing.
+    function deleteEdges() {
+        const refs = []
+        for (const p of root.pickedEdges) {
+            const r = doc.edgeRef(p.index)
+            if (r.body)
+                refs.push(r)
+        }
+        if (!refs.length)
+            return sketch.say("Those edges aren't on a body.", 6000)
+        const r = doc.deleteEdges(refs)
+        if (!r.ok)
+            return sketch.say(r.why, 10000)
+        selection.clear()
     }
     // Ctrl+Z: take back the newest action in the document's history, in Model and Sketch
     // mode alike, one at a time in the order they were done (owner, 2026-10-29). The

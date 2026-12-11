@@ -2211,3 +2211,73 @@ Stock: Manifold Booleans, `BRepPrimAPI_MakeCylinder`. Ours: everything above. UI
   - Probes: history/tools/probes/parity4/filletlip.qml, filletsprue.qml; standalone history/tools/probes/sprue/ (post.cpp, exact.py, plain.cpp).
 - **Not changed:** threads, Fit and CNC don't use this code. Lite's own round over the same lip is still off (7 mm3 on the post; 0.36 mm3 even at 0.5 mm with no lip involved): a Lite fillet gap, open.
 - **UI:** Fillet and Chamfer tools (no change).
+
+### Lite fillet: the round's frame from the true surfaces (2026-12-11)
+
+- **Problem:** a Lite round took each chain point's face normals and edge direction from the facets either side. On a drafted round post that put the round a little off (0.5 mm round, 0.36 degree draft: Lite 16878.30, exact 16877.94 mm3).
+- **Changed (`src/engine/lite/litechamfer.cpp`, `trueFrame`, called from `edgeTool` where the edge isn't a curved meeting):** where both faces at a chain point are one exact plane, cylinder, cone, sphere or torus (same mark along the neighbouring segments, the point on it within 1e-5 of the size), the normals, edge direction and cross directions come from those surfaces, with signs matched to the facets. It is skipped when they disagree with the facets (dot < 0.9) or the faces are tangent.
+- **Check (history/tools/probes/parity4/filletlip.qml):** 0.5 mm round on the 0.36 degree post: Lite 16877.937240 mm3, the same as Heavy and the exact value (the round's torus radius 13.330352 in both).
+- **Still open:** a Lite round that runs over the short straight lip onto the face below (2.54 mm on the same post: Lite 16766.32, exact 16768.68 mm3). It needs the face past the lip, not just the two faces at the edge.
+- **UI:** Fillet tool (no change).
+
+## Delete Edge (2026-12-11, an OmaMake extra)
+
+- **What:** pick edges on the model and press Delete (or Command Search → Delete Edge). The faces either side of each become ONE face. It is not a fillet and not a blend, and there is no bow: the new face is the surface the joined faces' outer edges make. A split line from another CAD program goes away and the side carries straight on. A taper stays a taper; faces that were flat together stay flat.
+  - Example: on a Fusion-made part with a 0.03 in straight band over a 0.40 degree draft, the faces move at most 0.00025 in. That is far under anything a 3D print shows.
+- **Stock:** nothing. OpenCascade's `BRepAlgoAPI_Defeaturing` was tried first and dropped:
+  - It gives up once a neighbour was already joined, because the faces then meet exactly tangent (one at a time, it failed from the 10th line on).
+  - It also failed for batches of 10 and 12.
+  - A smooth patch (`BRepOffsetAPI_MakeFilling`) is a blend, so it was ruled out.
+- **Ours (`src/engine/heavy/deleteedge.h/.cpp`, `deleteedge::heal`; both engines run this one code):**
+  - **Edges:** the one nearest each picked point (the shown edge's middle), plus every other piece between the same two faces. An edge without a face on each side (a seam, an open edge) is refused.
+  - **Groups:** faces joined across deleted edges (union-find). Each group becomes one face.
+  - **Same surface first:** where every face of a group lies on one surface, facing the same way (9 × 9 points within 1e-7 mm, `onSameSurface`; a split face, or a line at any angle across one face), the group is joined on that very surface and nothing moves. OpenCascade's merge (`ShapeUpgrade_UnifySameDomain`, 1e-7 mm) does it, held by `KeepShapes` to those lines: every other edge and corner of the body is kept; edges with the group on both sides and the group's own seams go too (a round face also cut along its seam line). It must give exactly the expected face count, check out, and keep the volume; otherwise the ways below run. Lines between different surfaces in the same Delete then go through the ways below, on the merged body.
+  - **First way: the long faces carry on (`extendJoin`).** Each group's "long" face is the one meeting its neighbours smoothly (normals within 1 degree, 3 points an edge) along the most length; where none do, the largest. A flat running tangent into a round corner wins over a bigger wedge face planed off across it, and the plain part comes back. The other faces are and the others are thin bands between it and one face beyond. The long face's own surface is carried on through each band, so it meets its neighbours exactly as before: tangent stays tangent, with no new kink.
+    - Each band must have one deleted edge, two side edges and one edge to the face beyond; otherwise the second way is used. A three-sided thin face (a wedge's tip) counts too: one of its two other edges is the edge beyond, and at that end the corner already sits on the face beyond and stays.
+    - At each end of the band, the new corner edge is where the long surface meets the neighbour's surface (`GeomAPI_IntSS`), and it must reach the old corner within 0.05 mm. If the neighbour is joined in the same run, the seam below is carried on instead, in one piece from its low corner.
+    - The new top edge is where the long surface meets the face beyond (`GeomAPI_IntSS`), between the two new corners.
+    - Each new edge gets its own exact curve on each face it bounds (81 points placed on the surface, interpolated, `Geom2dAPI_Interpolate`), put in the face's own turn of a round surface. OpenCascade's own fixers (`BRepBuilderAPI_MakeFace`, `ShapeFix_Face`, `ShapeFix_Shape`) can move a round face's curves a full turn; the fillet then fails at that corner, so they run only where needed.
+    - Each edge's stated tolerance covers how far its curves on its faces really are from it (`ShapeAnalysis_Edge::CheckSameParameter`); then corners cover their edges (`BRepLib::UpdateTolerances`). Done before the solid is checked, so a loose edge never sends it to `ShapeFix_Shape`.
+    - It works on a copy (`BRepBuilderAPI_Copy`), so a failed try leaves the body as it was, and the volume check compares with the body as given.
+    - If this way can't be used, the log says why, and the second way runs.
+    - **Limit:** faces move at most 1/8 in (3.175 mm, `kMostMove`), measured square to the thin face. Over that, nothing changes and the message gives the move in in and mm (owner, 2026-12-11: no real use moves faces more). Both ways are held to it; the search for new corners and top edges reaches 4 × that.
+    - **True surfaces:** a face on a trimmed surface is made again on the whole one, so a face carried past the old trim stays on its surface (a fillet or cut past the trim failed otherwise). A spline patch that is really a plane, cylinder or cone (lofts give these) is taken as that surface: only the face's own part is converted (`GeomConvert_SurfToAnaSurf`, 1e-6 mm), and 9 × 9 of its points must lie within 1e-6 mm; the face is turned if the new surface faces the other way.
+    - **Exact curves:** a straight spline edge (a loft's corner) is carried on as an exact line; a new edge's curve on a face is the exact one where there is one (`GeomProjLib::Curve2d`: a line or circle, checked against the fitted points within 1e-7 mm), the fitted one otherwise.
+    - **Sharp corners:** where the long face meets a neighbour that stays at over 30 degrees, their crossing is exact and the new corner may land up to the move limit from the old one (deleting one side's line of a tapered box at a time). At shallower meetings the new corner must land within 0.05 mm (a 3-degree round corner beside a straight flat crossed in a sliver, and later fillets failed on it).
+    - **Rings:** a closed band all round a round part (a cylinder split by a ring line) joins as one ring: the new top edge is the whole circle where the long surface meets the face beyond; `ShapeFix_Face` adds the seam, which is then made an exact straight line again (`exactSeams`, 1e-7 mm).
+    - **Refused:** a round corner (cone) on the long face that narrows to a point before reaching the face beyond (a steep taper carried up): nothing can be carried on, so it is refused with why, and the second way isn't tried.
+  - **Smooth run, before the second way (`heal` around `healPicked`):** when the picked lines can't be joined on their own (first way and same surface both fail), the lines running on smoothly from them are added and the join is tried again: at each end of a line, a line going on in the same direction (within 1 degree) between faces meeting at 30 degrees or under, and so on (like Fusion's tangent-chain pick). The log says which lines were added. A refusal (over the move limit, a cone narrowing to a point) stays a refusal. One line of a split band on a tapered rounded part, deleted alone, now takes the whole band, so one at a time gives the same shape as all at once.
+  - **Second way, the surface (last resort):** where the group has two "rails" (its outer edges that touch no deleted edge: a band's very top and very bottom), the ruled surface between them, straight lines from one to the other, so it goes exactly through both. Of the two ways the rails can be paired, it takes the one nearest the old faces (17 × 17 points on each; the other one twists). It is named a true plane, cylinder or cone where it is one within 1e-6 mm (`ShapeAnalysis_CanonicalRecognition`). With no two rails (one side in many pieces), it uses the group's own face whose surface the others lie nearest.
+  - **Corners:** a corner left with just two outer edges joins them into one edge.
+    - A straight line where both pieces are within 0.001 mm of their chords.
+    - Otherwise a spline through 21 points of each piece, so it follows them. A curve built from the ends' slopes alone bowed 0.03 mm, and a fillet on it then came out invalid.
+  - **Rebuild (second way):** the outline is joined into one wire (0.001 mm) and the face is made on the surface (`ShapeFix_Face` at 1e-7). For both ways, the faces are then sewn (0.01 mm) into a solid; `ShapeFix_Shape` runs only if the solid doesn't check out.
+  - **Checks:** OpenCascade's checker, and the volume may change by no more than the faces moving could (4 × joined area × the move, plus 0.1 % of the volume). Any failure says why (which part, what about it), is logged, and changes nothing.
+- **Heavy:** `HeavyEngine::deleteEdges` (heavyengine.cpp) runs it on the body's shape.
+- **Lite:** `LiteEngine::deleteEdges` (liteengine.cpp) runs the same code on the body's exact solid, through `deleteEdgesTriangles` (steptriangles.h, beside `exactTriangles`).
+  - The exact solid is the one the body carries (imports, Fit). Otherwise it is made from Lite's own faces and edges, as Lite's STEP export makes it (`exactSolidBytes`, exactstep.h).
+  - The result is cut into triangles as Import STEP does, each knowing its face, and its exact solid is kept with it.
+  - Lite refuses, with why, a body with a face other than plane, cylinder, cone, sphere or torus and no kept exact solid.
+- **History (`Document::deleteEdges`, document.cpp):** each Delete is its own step, `delete_edge`, with `{edges: [edgeRef]}`.
+  - Undo works as for a fillet (old bodies kept by token). The rebuild replays it, finding the edges by where they are, and renumbering follows the swapped bodies.
+  - Timeline (HistoryTimeline.qml `deletesJoined`): back-to-back deletes with nothing else between show as ONE item, "Delete Edge: N edges". Ctrl+Z takes back the last delete only; the item goes when it holds none.
+  - Deleting the item from the Timeline deletes the whole run (`Document::deleteStep`). It has nothing to edit (`editableWhy`).
+- **UI:** Model mode, picked edges + Delete; Command Search → Delete Edge (Modify group).
+- **Check:** history/tools/probes/deleteedge/delete.qml (run through probes/step3/run.sh with PROBE=../deleteedge/delete.qml) on the drafted part (16 split lines): one, then the other 15.
+  - Lite: 260 → 244 faces, 11947.63 → 11950.34 mm3, 0.5 s then 2.1 s.
+  - Heavy: 260 → 244 faces, 11947.27 → 11951.19 mm3, 0.4 s then 2.2 s.
+  - Undo, redo, save, reopen (background rebuild), and scrubbing the marker back and forward all give the same faces and volume.
+  - Standalone: history/tools/probes/sprue/test-heal.cpp. All 16 at once, one at a time, or one then 15: all take the first way, faces move at most 0.0053 mm, about 0.2 s for all 16.
+    - A fillet on the top afterwards (0.5, 1.27, 2.54 mm), with no cut and after cuts at z 25 to 27.70 mm: valid every time, the same as on the part before the delete (leaves/badfaces.cpp).
+  - The owner's steps (Delete Edge on 16, sketch offset, extrude cut to z 27.5921 mm, Fillet of the top face 0.05 in; probe deleteedge/fillet2.qml on repro/owner-saved2.omamake): Heavy "all 16 edge(s) in one go", 0.9 s; Lite made too.
+  - Made shapes (probes/deleteedge/shapes/shapes.cpp; results run7.txt all at once, run7-seq.txt one at a time):
+    - Level lines: straight, rounded and round parts, drafts 0, 0.4, 3, 10, 20, 30 degrees, and a skirt.
+    - Tilted and upright lines: the same three parts split by a plane at 15 to 90 degrees (same surface both sides); wedges planed off at 0 to 90 degrees on a straight and a rounded part.
+    - 20 operations each, before and after: top fillets 0.5/1.27/2.54 mm, top chamfer 1.27, cuts at and across the line with fillets, tilted cuts 15 and 40 degrees, pocket, side hole, corner fillets, and slots across the line at 30, 45, 60 and 90 degrees with their rims filleted or chamfered 0.5. Each runs in its own process (OpenCascade's fillet crashed outright on a slot in a plain cylinder).
+    - Controls: the shapes the drafted parts become, made whole (never split); an operation failing after the delete counts against it only if the whole shape passes.
+    - All at once and one at a time alike: 68 parts, 53 joined, 4 refused as meant (over 1/8 in, or a cone narrowing to a point); 1060 operations: none fail only after the delete, 19 fail as the whole shape does. No part takes the second way. Wedges come back to the exact part before the wedge (box 10972.800 mm3, rounded 10787.384 mm3, every angle).
+- **Known:**
+  - A 20 degree taper carried up 8 mm shrinks its round corners to 0.088 mm; a 1.27 mm chamfer of the top fails, the same as on that shape made whole.
+  - Four lobes stay ruled splines, not cones: their top and bottom arcs aren't on one axis in the file, 0.00024 mm apart.
+  - A face with a hole in it isn't joined yet (refused with why).
+- **Not touched:** Fit, threads, CNC.

@@ -424,6 +424,20 @@ QVariantMap Document::deleteStep(int step) {
         steps = stepsMaking(QStringLiteral("s%1").arg(a.value(QStringLiteral("id")).toInt()));
         what = a.value(QStringLiteral("name")).toString();
     }
+    // Back-to-back Delete Edge steps are one Timeline item (HistoryTimeline.qml): the whole run goes.
+    if (type == QLatin1String("delete_edge")) {
+        const auto deleting = [this](int i) {
+            return i >= 0 && i < int(m_actions.size()) && m_actions[i].toObject().value(QStringLiteral("type")).toString() == QLatin1String("delete_edge");
+        };
+        int edges = 0;
+        for (int i = step; deleting(i); --i)
+            steps.insert(i);
+        for (int i = step + 1; deleting(i); ++i)
+            steps.insert(i);
+        for (const int i : steps)
+            edges += m_actions[i].toObject().value(QStringLiteral("spec")).toObject().value(QStringLiteral("edges")).toArray().size();
+        what = QStringLiteral("Delete Edge: %1 edge%2").arg(edges).arg(edges == 1 ? "" : "s");
+    }
     return rewriteSteps(steps, {}, QStringLiteral("Deleted %1").arg(what));
 }
 

@@ -721,6 +721,53 @@ std::vector<std::vector<vec3>> curveRunOn(const CurveEdge &k, bool back, double 
     return rings;
 }
 
+// The frame turned to the faces' true surfaces (2026-12-11): the facets beside a round edge only stand for its faces,
+// and on a short face (a 0.762 mm straight lip over a drafted side, the owner's Fusion STEP) their normals lean, so the
+// round came out 0.0096 mm off the Heavy engine's (which reads the true faces). Where both faces at this point are one
+// plane, cylinder, cone, sphere or torus each and the point lies on them, n1, n2, t, u1 and u2 come from those surfaces,
+// each turned the way the facets say. Anything else keeps the facets' frame.
+void trueFrame(const Topo &topo, const Edge &e, std::size_t j, const std::vector<Surface> &marks, Frame &f) {
+    const std::size_t segs = e.segments(), n = e.chain.size();
+    std::vector<std::size_t> near;
+    if (e.closed || j > 0)
+        near.push_back((j + segs - 1) % segs);
+    if (e.closed || j < segs)
+        near.push_back(j % segs);
+    if (near.empty() || marks.size() != topo.face.size() || n < 2)
+        return;
+    const double tol = 1e-7 * std::max(1.0, topo.size), onTol = 1e-5 * std::max(1.0, topo.size);
+    const auto exact = [](const Surface &m) {
+        return m.kind == Surface::Plane || m.kind == Surface::Cylinder || m.kind == Surface::Cone || m.kind == Surface::Sphere
+               || m.kind == Surface::Torus;
+    };
+    const Surface &m1 = marks[e.t1[near[0]]], &m2 = marks[e.t2[near[0]]];
+    if (!exact(m1) || !exact(m2))
+        return;
+    for (const std::size_t s : near)
+        if (!marks[e.t1[s]].same(m1, tol) || !marks[e.t2[s]].same(m2, tol))
+            return;
+    vec3 n1, n2;
+    if (m1.off(f.p, &n1) > onTol || m2.off(f.p, &n2) > onTol)
+        return;
+    n1 = unit(n1), n2 = unit(n2);
+    if (la::dot(n1, f.n1) < 0)
+        n1 = -n1;
+    if (la::dot(n2, f.n2) < 0)
+        n2 = -n2;
+    vec3 t = la::cross(n1, n2);
+    if (la::length(t) < 1e-6 || la::dot(n1, f.n1) < 0.9 || la::dot(n2, f.n2) < 0.9)
+        return;
+    t = unit(t);
+    if (la::dot(t, f.t) < 0)
+        t = -t;
+    vec3 u1 = unit(la::cross(t, n1)), u2 = unit(la::cross(t, n2));
+    if (la::dot(u1, f.u1) < 0)
+        u1 = -u1;
+    if (la::dot(u2, f.u2) < 0)
+        u2 = -u2;
+    f.t = t, f.n1 = n1, f.n2 = n2, f.u1 = u1, f.u2 = u2;
+}
+
 // `square`: that end (front, back) stops square across at its last point, a patch joining it there. `marks`: the
 // body's (marksOf), for an edge along a sketch curve.
 bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std::array<bool, 2> square = {false, false},
@@ -743,6 +790,9 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
         for (std::size_t j = 0; j < n; ++j) {
             frames[j] = curveFrame(onCurve, onCurve.at[j]);   // its point on the curve exactly (the body's own, to rounding)
         }
+    else if (marks)
+        for (std::size_t j = 0; j < n; ++j)
+            trueFrame(topo, e, j, *marks, frames[j]);
     // Outside or inside: the other face turns away from d1's face's outside (an outside edge) or toward it.
     const Frame &mid = frames[n / 2];
     tool.cut = la::dot(mid.u2, mid.n1) < 0;

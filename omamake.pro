@@ -81,6 +81,7 @@ HEADERS += \
     src/engine/lite/liteimport.h \
     src/engine/heavy/refine.h \
     src/engine/heavy/pushface.h \
+    src/engine/heavy/deleteedge.h \
     src/engine/heavy/chamfer.h \
     src/engine/heavy/projectexact.h \
     src/engine/heavy/taper.h \
@@ -130,6 +131,7 @@ SOURCES += \
     src/engine/heavy/meshsolid.cpp \
     src/engine/heavy/refine.cpp \
     src/engine/heavy/pushface.cpp \
+    src/engine/heavy/deleteedge.cpp \
     src/engine/heavy/chamfer.cpp \
     src/engine/heavy/projectexact.cpp \
     src/engine/heavy/taper.cpp \

@@ -400,6 +400,8 @@ static bool filletSpec(const QVariantMap &spec) {
     return spec.value(QStringLiteral("feature")).toString() == QLatin1String("fillet");
 }
 static bool edgeStep(const QString &type) { return type == QLatin1String("chamfer") || type == QLatin1String("fillet") || type == QLatin1String("thread"); }
+// Delete Edge (2026-12-11): a step that swaps bodies as an edge step does, its spec only edge refs.
+static bool deleteEdgeStep(const QString &type) { return type == QLatin1String("delete_edge"); }
 
 namespace {
 
@@ -2229,7 +2231,7 @@ bool Document::undoInto(std::vector<Redo> &into, QJsonObject &undone) {
         emit structureChanged();
         refreshMesh();
         emit changed();
-    } else if (type == QLatin1String("extrude") || edgeStep(type)) {
+    } else if (type == QLatin1String("extrude") || edgeStep(type) || deleteEdgeStep(type)) {
         const auto kept = m_extrudeKeep.find(last.value(QStringLiteral("token")).toInt());
         if (kept == m_extrudeKeep.end())
             return false;                    // made before this file was opened: the old solids aren't kept
@@ -2925,7 +2927,7 @@ void Document::renumberRecord(QJsonObject &a, const std::function<int(int)> &id)
         if (!threads.isEmpty())
             a.insert(QStringLiteral("threads"), threads);
     }
-    if (kind == QLatin1String("extrude") || edgeStep(kind) || kind == QLatin1String("cube")
+    if (kind == QLatin1String("extrude") || edgeStep(kind) || deleteEdgeStep(kind) || kind == QLatin1String("cube")
         || kind == QLatin1String("import_step") || kind == QLatin1String("import_mesh")) {
         if (a.contains(QStringLiteral("body")))
             a.insert(QStringLiteral("body"), id(a.value(QStringLiteral("body")).toInt()));
@@ -2962,6 +2964,16 @@ void Document::renumberRecord(QJsonObject &a, const std::function<int(int)> &id)
             a.insert(QStringLiteral("spec"), spec);
         } else if (edgeStep(kind)) {
             a.insert(QStringLiteral("spec"), chamferBodies(a.value(QStringLiteral("spec")).toObject(), id));
+        } else if (deleteEdgeStep(kind)) {
+            QJsonObject spec = a.value(QStringLiteral("spec")).toObject();
+            QJsonArray refs;
+            for (const QJsonValue &v : spec.value(QStringLiteral("edges")).toArray()) {
+                QJsonObject r = v.toObject();
+                r.insert(QStringLiteral("body"), id(r.value(QStringLiteral("body")).toInt()));
+                refs.append(r);
+            }
+            spec.insert(QStringLiteral("edges"), refs);
+            a.insert(QStringLiteral("spec"), spec);
         }
     } else if ((kind == QLatin1String("visibility") || kind == QLatin1String("move") || kind == QLatin1String("rename")
                 || kind == QLatin1String("remove"))
@@ -3020,7 +3032,7 @@ QJsonObject Document::chamferBodies(const QJsonObject &spec, const std::function
 
 bool Document::changesBodies(const QJsonObject &a) {
     const QString type = a.value(QStringLiteral("type")).toString();
-    return type == QLatin1String("extrude") || edgeStep(type) || type == QLatin1String("import_step") || type == QLatin1String("import_mesh")
+    return type == QLatin1String("extrude") || edgeStep(type) || deleteEdgeStep(type) || type == QLatin1String("import_step") || type == QLatin1String("import_mesh")
         || type == QLatin1String("fit_surfaces") || type == QLatin1String("cube")
         || ((type == QLatin1String("visibility") || type == QLatin1String("move") || type == QLatin1String("rename"))
             && a.value(QStringLiteral("key")).toString().startsWith(QLatin1Char('b')))
@@ -3384,6 +3396,38 @@ bool Document::runPlan(Document &r, const std::vector<BuildStep> &plan, bool lit
                 else
                     r.addBody(body, o.value(QStringLiteral("component")).toInt(), o.value(QStringLiteral("name")).toString());
                 toR[o.value(QStringLiteral("id")).toInt()] = int(body);
+            }
+        } else if (deleteEdgeStep(type)) {
+            // Delete Edge: the same edges, by where they are, on this rebuild's bodies.
+            QVariantList refs;
+            bool lost = false;
+            for (const QJsonValue &v : a.value(QStringLiteral("spec")).toObject().value(QStringLiteral("edges")).toArray()) {
+                QVariantMap ref = v.toObject().toVariantMap();
+                const auto found = toR.find(ref.value(QStringLiteral("body")).toInt());
+                lost = lost || found == toR.end();
+                if (found != toR.end())
+                    ref.insert(QStringLiteral("body"), found->second);
+                refs << ref;
+            }
+            if (lost) {
+                fail(QStringLiteral("a body it deleted edges on can't be followed"));
+                continue;
+            }
+            const QVariantMap done = r.deleteEdges(refs);
+            if (!done.value(QStringLiteral("ok")).toBool()) {
+                fail(QStringLiteral("a Delete Edge couldn't be made again: ") + done.value(QStringLiteral("why")).toString());
+                continue;
+            }
+            stepToR[s.count - 1] = int(r.m_actions.size()) - 1;
+            const auto &swaps = r.m_extrudeKeep.at(r.m_extrudeToken - 1);
+            for (const QJsonValue &v : a.value(QStringLiteral("swaps")).toArray()) {
+                const QJsonArray pair = v.toArray();
+                const auto from = toR.find(pair[0].toInt());
+                if (from == toR.end())
+                    continue;
+                for (const auto &[old, now] : swaps)
+                    if (old == from->second)
+                        toR[pair[1].toInt()] = now;
             }
         } else if (edgeStep(type)) {
             bool lost = false;
@@ -16062,6 +16106,66 @@ QVariantMap Document::chamfer(const QVariantMap &spec) {
         r = computeChamfer(job);
     }
     return applyChamfer(std::move(r), spec, job.lost);
+}
+
+// Delete Edge (owner, 2026-12-11; engine.h deleteEdges, heavy/deleteedge.cpp). Each picked edge's body gets a new body
+// with those edges deleted and the faces either side joined into one surface; ONE history item, its old bodies kept
+// for Ctrl+Z (as a fillet's). Every failure is said in full and logged; nothing is changed then.
+QVariantMap Document::deleteEdges(const QVariantList &edges) {
+    const auto no = [](const QString &why) { return QVariantMap{{QStringLiteral("ok"), false}, {QStringLiteral("why"), why}}; };
+    if (m_working || m_importing)
+        return no(QStringLiteral("Still working on the last one."));
+    std::map<int, std::vector<std::array<double, 3>>> byBody;
+    QJsonArray refs;
+    for (const QVariant &v : edges) {
+        const QVariantMap ref = v.toMap();
+        const int body = ref.value(QStringLiteral("body")).toInt();
+        const QVariantList at = ref.value(QStringLiteral("at")).toList();
+        if (!m_bodies.count(body) || at.size() != 3)
+            return no(QStringLiteral("A picked edge isn't on a body."));
+        byBody[body].push_back({at[0].toDouble(), at[1].toDouble(), at[2].toDouble()});
+        refs.append(QJsonObject::fromVariantMap(ref));
+    }
+    if (byBody.empty())
+        return no(QStringLiteral("Pick the edges to delete first."));
+    std::vector<std::pair<int, int>> swaps;   // old body, new body
+    QStringList log;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const auto &[body, at] : byBody) {
+        std::string why, said;
+        omamake::BodyId made = 0;
+        {
+            const omamake::HeavyScope heavy;   // GB-089: the memory guard watches while this runs
+            made = m_engine->deleteEdges(omamake::BodyId(body), at, why, said);
+        }
+        std::fprintf(stderr, "engine: delete edge, body %d, %zu edge(s): %s\n%s\n", body, at.size(), made ? "made" : ("FAILED: " + why).c_str(), said.c_str());
+        if (!made) {
+            for (const auto &[old, now] : swaps)           // bodies already made for this call: let go, nothing changes
+                m_engine->release(omamake::BodyId(now));
+            return no(QStringLiteral("Couldn't delete %1: %2. Nothing was changed.")
+                          .arg(at.size() == 1 ? QStringLiteral("that edge") : QStringLiteral("those edges"), QString::fromStdString(why)));
+        }
+        swaps.push_back({body, int(made)});
+        log << QString::fromStdString(said);
+    }
+    for (const auto &[old, now] : swaps)
+        swapBody(old, omamake::BodyId(now), true);
+    const int token = m_extrudeToken++;
+    m_extrudeKeep[token] = swaps;
+    QJsonArray swapList;
+    for (const auto &[old, now] : swaps)
+        swapList.append(QJsonArray{old, now});
+    const int n = int(edges.size());
+    record({{QStringLiteral("type"), QStringLiteral("delete_edge")}, {QStringLiteral("token"), token},
+            {QStringLiteral("created"), QJsonArray{}}, {QStringLiteral("components"), QJsonArray{}},
+            {QStringLiteral("swaps"), swapList}, {QStringLiteral("body"), swaps.front().second},
+            {QStringLiteral("spec"), QJsonObject{{QStringLiteral("edges"), refs}}}},
+           QStringLiteral("Delete Edge: %1 edge%2").arg(n).arg(n == 1 ? "" : "s"));
+    refreshMesh();
+    emit changed();
+    emit structureChanged();
+    std::fprintf(stderr, "engine: delete edge done in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("note"), QString()}};
 }
 
 QVariantMap Document::chamferInBackground(const QVariantMap &spec) {

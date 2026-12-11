@@ -211,6 +211,8 @@ QString Document::editableWhy(const QString &type) {
         return QStringLiteral("Nothing to edit: a rename has no settings");
     if (type == QLatin1String("cube"))
         return QStringLiteral("Nothing to edit: the starting cube has no settings");
+    if (type == QLatin1String("delete_edge"))
+        return QStringLiteral("Nothing to edit: Delete Edge has no settings (Ctrl+Z takes back the last one)");
     return QStringLiteral("Nothing to edit in this step");
 }
 
