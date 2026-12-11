@@ -64,6 +64,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <BinTools.hxx>
 #include <type_traits>
 
 namespace omamake {
@@ -443,6 +444,23 @@ bool writeExactStep(const std::vector<ExactStepBody> &bodies, const std::string 
         }
         const TopoDS_Shape shape = bodies.size() == 1 ? TopoDS_Shape(TopoDS_Iterator(all).Value()) : TopoDS_Shape(all);
         return heavy::writeStepShape(shape, path, why);
+    } catch (const Standard_Failure &failure) {
+        why = std::string("OpenCascade: ") + failure.GetMessageString();
+        return false;
+    }
+}
+
+// The body's solid from its exact shape as the Heavy engine saves a body (saveBody's bytes): Delete Edge in the Lite
+// engine runs the Heavy engine's code on it (2026-12-11).
+bool exactSolidBytes(const ExactStepBody &body, std::string &bytes, std::string &why, std::string &log) {
+    try {
+        TopoDS_Shape solid;
+        if (!solidOf(body, 0, solid, why, log))
+            return false;
+        std::ostringstream out(std::ios::binary);
+        BinTools::Write(solid, out, false, false, BinTools_FormatVersion_CURRENT);
+        bytes = out.str();
+        return true;
     } catch (const Standard_Failure &failure) {
         why = std::string("OpenCascade: ") + failure.GetMessageString();
         return false;

@@ -26,5 +26,7 @@ struct ExactStepBody {
 // not valid, or its volume more than 0.001 % off the engine's): nothing is written then, and the caller exports
 // another way. `log` gets a line on what was made and how close it came.
 bool writeExactStep(const std::vector<ExactStepBody> &bodies, const std::string &path, std::string &why, std::string &log);
+// One body's solid made the same way, as the Heavy engine's saved bytes (saveBody). False, and why, as above.
+bool exactSolidBytes(const ExactStepBody &body, std::string &bytes, std::string &why, std::string &log);
 
 } // namespace omamake

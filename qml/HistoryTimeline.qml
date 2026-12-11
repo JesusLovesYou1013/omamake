@@ -213,6 +213,37 @@ Item {
         return out
     }
 
+    // Delete Edge (owner, 2026-12-11): deletes one after another with nothing else between are ONE item, "Delete Edge:
+    // N edges", so deleting edge after edge round a model doesn't fill the row. Each is still its own history step:
+    // Ctrl+Z takes back the last one only, and the item goes when it holds none. Its step is its first one's (where
+    // the marker stops before it); deleting the item deletes the whole run (Document::deleteStep).
+    function deletesJoined(list) {
+        const out = []
+        let i = 0
+        while (i < list.length) {
+            if (list[i].type !== "delete_edge") {
+                out.push(list[i])
+                ++i
+                continue
+            }
+            let j = i, edges = 0
+            while (j < list.length && list[j].type === "delete_edge" && list[j].future === list[i].future) {
+                const m = /(\d+) edge/.exec(String(list[j].summary))
+                edges += m ? Number(m[1]) : 1
+                ++j
+            }
+            const one = Object.assign({}, list[i])
+            const why = doc.editableWhy("delete_edge")
+            one.summary = "Delete Edge: " + edges + " edge" + (edges === 1 ? "" : "s") + (one.future ? "" : "  ·  " + why)
+            for (let k = i; k < j; ++k)
+                if (list[k].issue && !one.issue)
+                    one.issue = list[k].issue, one.issueText = list[k].issueText
+            out.push(one)
+            i = j
+        }
+        return out
+    }
+
     // Which run of moves is open (the index in `actions` of its first move; -1: none). Opened by
     // hovering the folded icon, folded again foldDelay ms after the mouse has left the run.
     property int openRun: -1
@@ -230,7 +261,7 @@ Item {
     // the open run: then its moves are separate items, each tagged with the run's `run` index.
     readonly property var items: {
         const out = []
-        const list = actions
+        const list = timeline.deletesJoined(actions)
         let i = 0
         while (i < list.length) {
             if (!list[i].move) {

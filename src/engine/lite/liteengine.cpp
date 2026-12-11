@@ -5,6 +5,7 @@
 #include "engine/lite/litechamfer.h"
 #include "engine/lite/litecurves.h"
 #include "engine/exactflat.h"
+#include "engine/exactstep.h"
 #include "engine/lite/liteexact.h"
 #include "engine/lite/liteimport.h"
 #include "engine/lite/litethread.h"
@@ -1310,6 +1311,46 @@ public:
         manifold::Manifold body = lite::facedBody(std::move(triangles), why);
         return body.IsEmpty() ? 0 : keepExact(std::move(body), std::make_shared<const std::string>(std::move(exact)));
     }
+    // Delete Edge (owner, 2026-12-11): the Heavy engine's own Delete Edge (deleteedge.h) on the body's exact solid, one
+    // code for both engines, as Fit; the result a Lite body as Import STEP makes one, its exact solid kept with it. The
+    // exact solid: the one the body carries (an import, Fit), else made from Lite's own faces and edges as Lite's STEP
+    // export makes it (exactstep.h).
+    BodyId deleteEdges(BodyId body, const std::vector<std::array<double, 3>> &at, std::string &why, std::string &log) override {
+        if (!m_bodies.count(body)) {
+            why = "no such body";
+            return 0;
+        }
+        std::string bytes = exactOf(body);
+        if (bytes.empty()) {
+            ExactStepBody b;
+            if (!exactShape(body, b.shape)) {
+                why = "the body's faces and edges couldn't be read";
+                return 0;
+            }
+            for (std::size_t f = 0; f < b.shape.faces.size(); ++f)
+                if (b.shape.faces[f].kind > ExactSurface::Torus) {
+                    why = "face " + std::to_string(f) + " isn't a plane, cylinder, cone, sphere or torus, so Lite can't hand this body to the exact "
+                          "code yet";
+                    return 0;
+                }
+            b.edgePoints.resize(b.shape.edges.size());
+            for (std::size_t e = 0; e < b.shape.edges.size(); ++e)
+                if (b.shape.edges[e].kind != ExactCurve::Line)
+                    b.edgePoints[e] = exactEdgePoints(body, e);
+            b.volume = volume(body);
+            std::string made;
+            if (!exactSolidBytes(b, bytes, why, made))
+                return 0;
+            log += made;
+        }
+        FacedTriangles triangles;
+        std::string exact;
+        if (!deleteEdgesTriangles(bytes, at, triangles, exact, why, log, [](const char *) {}))
+            return 0;
+        manifold::Manifold joined = lite::facedBody(std::move(triangles), why);
+        return joined.IsEmpty() ? 0 : keepExact(std::move(joined), std::make_shared<const std::string>(std::move(exact)));
+    }
+
     const manifold::Manifold &solidOf(BodyId body) const { return m_bodies.at(body); }
     std::string exactOf(BodyId body) const override {
         const auto found = m_exact.find(body);

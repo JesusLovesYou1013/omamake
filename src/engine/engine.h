@@ -633,6 +633,15 @@ public:
         report.note = "Chamfer and Fillet need the exact engine";
         return 0;
     }
+    // Delete Edge (owner, 2026-12-11; an OmaMake extra): a new body, `body` with the edges nearest each point of `at` (mm,
+    // a picked edge's middle) deleted and the faces either side of each joined into ONE surface, the one their outer
+    // edges make (no blend, no bow). Both engines run the same code (heavy/deleteedge.cpp). 0, and why, when it can't be
+    // done; `log`: what was done.
+    virtual BodyId deleteEdges(BodyId body, const std::vector<std::array<double, 3>> &at, std::string &why, std::string &log) {
+        (void)body; (void)at; (void)log;
+        why = "this engine can't delete edges";
+        return 0;
+    }
     // One face's edges (numbered as in the mesh); every edge joined on smoothly to these, on and on (Tangent
     // Chain); and a feature's edges: those of `now` on faces lying where `after` has a face `before` hadn't
     // (before 0: all of after's).
