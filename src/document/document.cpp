@@ -4733,6 +4733,28 @@ void Document::refreshMesh() {
     m_faceBody.clear();
     m_edgeBody.clear();
     m_pointBody.clear();
+    // Room for every shown body's mesh made first (2026-12-11, low memory): grown a body at a time, the joined model
+    // took up to twice its size (4 threaded plates: 254 MB for 192).
+    {
+        std::size_t pos = 0, idx = 0, lines = 0, faces = 0, edges = 0, points = 0;
+        for (const auto &entry : m_bodies) {
+            if (m_shownSet && !m_shown.count(entry.first))
+                continue;
+            const auto cached = m_meshCache.find(entry.first);
+            if (cached == m_meshCache.end())
+                continue;
+            const omamake::Mesh &one = cached->second;
+            pos += one.positions.size(), idx += one.indices.size(), lines += one.edgeLines.size();
+            faces += one.triangleFace.size(), edges += one.edges.size(), points += one.points.size();
+        }
+        m_mesh.positions.reserve(pos);
+        m_mesh.normals.reserve(pos);
+        m_mesh.indices.reserve(idx);
+        m_mesh.edgeLines.reserve(lines);
+        m_mesh.triangleFace.reserve(faces);
+        m_mesh.edges.reserve(edges);
+        m_mesh.points.reserve(points);
+    }
     bool first = true;
     for (const auto &entry : m_bodies) {
         if (m_shownSet && !m_shown.count(entry.first))
@@ -16794,6 +16816,15 @@ omamake::Mesh Document::modelWith(const std::map<int, omamake::Mesh> &instead, c
 
 omamake::Mesh Document::joinParts(const std::vector<const omamake::Mesh *> &parts) {
     omamake::Mesh out = emptyMesh();
+    {   // room made first (2026-12-11, low memory: grown part by part it took up to twice its size)
+        std::size_t pos = 0, idx = 0, lines = 0;
+        for (const omamake::Mesh *p : parts)
+            pos += p->positions.size(), idx += p->indices.size(), lines += p->edgeLines.size();
+        out.positions.reserve(pos);
+        out.normals.reserve(pos);
+        out.indices.reserve(idx);
+        out.edgeLines.reserve(lines);
+    }
     for (const omamake::Mesh *p : parts) {
         const omamake::Mesh &one = *p;
         const auto base = std::uint32_t(out.positions.size() / 3);

@@ -601,7 +601,7 @@ void Manifold::Impl::MakeEmpty(Error status) {
   faceNormal_.clear();
   halfedgeTangent_.clear();
   meshRelation_ = MeshRelationD();
-  collider_ = {};
+  SetCollider({});
   status_ = status;
 }
 
@@ -684,16 +684,9 @@ Manifold::Impl Manifold::Impl::Transform(const mat3x4& transform_) const {
   result.SetEpsilon(result.epsilon_);
 
   if (!result.IsEmpty()) {
-    if (Collider::IsAxisAligned(transform_)) {
-      result.collider_ = collider_;
-      result.collider_.Transform(transform_);
-    } else if (!result.IsEmpty()) {
-      result.collider_ = collider_;
-      Vec<Box> faceBox;
-      Vec<uint32_t> faceMorton;
-      result.GetFaceBoxMorton(faceBox, faceMorton);
-      result.collider_.UpdateBoxes(faceBox);
-    }
+    // TrueCurve (2026-12-11): the same tree shape; its boxes made from the moved faces when a tool asks.
+    result.collider_ = collider_;
+    result.colliderCache_.Reset();
   }
   return result;
 }

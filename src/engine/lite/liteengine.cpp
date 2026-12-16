@@ -18,6 +18,8 @@
 #include <manifold/manifold.h>
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1528,6 +1530,86 @@ public:
             LiteSources::tie(bytes, source->second);
         return bytes;
     }
+    // The memory stop (memoryspill.cpp, as the Heavy engine's): a body kept for later written to disk as Save writes
+    // it, then let go (parkOnDisk) and read back the first time anything asks for it (BodyStore). An imported mesh's
+    // body stays in memory (its source triangles are tied to it), as in the Heavy engine.
+    std::size_t writeBody(BodyId body, const std::string &path) const override {
+        const auto found = m_bodies.find(body);
+        if (found == m_bodies.end() || m_imported.count(body))
+            return 0;
+        const std::string bytes = saveBody(body);
+        if (bytes.empty())
+            return 0;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), std::streamsize(bytes.size()));
+        out.close();
+        return out ? bytes.size() : 0;
+    }
+    bool parkOnDisk(BodyId body, const std::string &path) override {
+        if (m_imported.count(body) || !m_bodies.park(body, path))
+            return false;
+        {
+            std::lock_guard<std::mutex> hold(m_copyLock);
+            if (m_exact.erase(body))
+                trimCopies();
+        }
+        {
+            std::lock_guard<std::mutex> hold(m_topoLock);
+            m_topo.erase(std::remove_if(m_topo.begin(), m_topo.end(), [body](const auto &t) { return t.first == body; }), m_topo.end());
+        }
+        {
+            std::lock_guard<std::mutex> hold(m_volumeLock);
+            m_volumes.erase(body);
+        }
+        {
+            std::lock_guard<std::mutex> hold(m_siteLock);
+            if (m_siteBody == body)
+                m_sites.clear(), m_siteBody = 0;
+        }
+        if (m_lastThreadKey.rfind(std::to_string(body) + "|", 0) == 0)
+            m_lastThreadKey.clear(), m_lastThread = manifold::Manifold();
+        giveMemoryBack("a body parked on disk");
+        return true;
+    }
+    std::size_t bodiesHeld() const override { return m_bodies.live(); }
+    std::string memoryDetail() const override {
+        std::string out;
+        char line[512];
+        for (const auto &[id, m] : m_bodies.all()) {
+            std::size_t b = 0;
+            const std::string parts = m.MemoryParts(b);
+            std::snprintf(line, sizeof line, "body %llu: %zu tris, %.1f MB (%s); ", (unsigned long long)id, m.NumTri(), b / 1048576.0, parts.c_str());
+            out += line;
+        }
+        std::size_t topo = 0, topoTris = 0;
+        {
+            std::lock_guard<std::mutex> hold(m_topoLock);
+            for (const auto &[id, t] : m_topo) {
+                topoTris += t->face.size();
+                topo += t->pos.capacity() * sizeof(manifold::vec3) + t->tri.capacity() * 4 + t->normal.capacity() * sizeof(manifold::vec3) +
+                        t->source.capacity() * 4 + t->face.capacity() * 4 + t->points.capacity() * 8 + t->vertexTriStart.capacity() * 4 +
+                        t->vertexTris.capacity() * 4 + t->corner.size() * 48 + t->markFrom.size() * 24;
+                for (const auto &e : t->edges)
+                    topo += e.capacity() * 8 + 24;
+            }
+            out += "faces cache " + std::to_string(m_topo.size()) + " bodies " + std::to_string(topoTris) + " tris " +
+                   std::to_string(topo / 1048576) + " MB; ";
+        }
+        std::size_t inserts = 0;
+        for (const auto &[k, mesh] : m_threadInserts)
+            if (mesh)
+                inserts += (mesh->positions.capacity() + mesh->normals.capacity()) * 4 + mesh->indices.capacity() * 4;
+        out += "thread inserts " + std::to_string(m_threadInserts.size()) + " " + std::to_string(inserts / 1048576) + " MB; ";
+        out += "last thread " + std::to_string(m_lastThread.NumTri()) + " tris; ";
+        std::size_t exact = 0;
+        for (const auto &[id, e] : m_exact)
+            exact += e ? e->size() : 0;
+        out += "exact " + std::to_string(exact / 1048576) + " MB; volumes " + std::to_string(m_volumes.size());
+        return out;
+    }
+    std::size_t bodiesOnDisk() const override { return m_bodies.onDisk(); }
+    bool bodyOnDisk(BodyId body) const override { return m_bodies.onDisk(body); }
+
     // The recovery's writer makes the bytes on its own thread (fast-save, 2026-11-26; before, Lite had none, so its
     // recovery files held no bodies): its own copy of the solid (shared, never changed), worked out here first.
     std::function<std::string()> saveBodyLater(BodyId body) const override {
@@ -2006,8 +2088,48 @@ public:
         const auto it = m_bodies.find(body);
         if (it == m_bodies.end())
             return false;
+        return readSite(body, face, fromEnd, nullptr, site);
+    }
+    // A face read as a thread site, kept while the body stays the one asked about (as the Heavy engine keeps its own:
+    // each pick asks, then the instant preview asks again for every picked hole). `shown`: the body as drawn, when the
+    // caller has it (saves drawing it again). Locked: picks and previews ask from different threads.
+    bool readSite(BodyId body, int face, bool fromEnd, const Mesh *shown, ThreadSite &site) const {
+        {
+            std::lock_guard<std::mutex> hold(m_siteLock);
+            if (m_siteBody != body)
+                m_sites.clear(), m_siteBody = body;
+            else if (const auto got = m_sites.find({face, fromEnd}); got != m_sites.end()) {
+                site = got->second.second;
+                return got->second.first;
+            }
+        }
+        const auto it = m_bodies.find(body);
+        if (it == m_bodies.end())
+            return false;
         std::string why;
-        return lite::threadSite(it->second, mesh(body), face, fromEnd, site, why);
+        ThreadSite s;
+        const bool ok = shown ? lite::threadSite(it->second, *shown, face, fromEnd, s, why) : lite::threadSite(it->second, mesh(body), face, fromEnd, s, why);
+        std::lock_guard<std::mutex> hold(m_siteLock);
+        if (m_siteBody == body)
+            m_sites[{face, fromEnd}] = {ok, s};
+        site = s;
+        return ok;
+    }
+    // Thread's instant hole preview: the Heavy engine's own (threadInstantMesh, one code for both), on the holes as
+    // this engine reads them (2026-12-11, owner: TrueCurve (Lite) as fast as can be on low hardware). Before this
+    // the preview built the whole threaded body for every change.
+    bool threadInstant(BodyId body, const std::vector<ThreadCut> &cuts, const Mesh &shown, Mesh &out) override {
+        if (!m_bodies.count(body))
+            return false;
+        std::vector<ThreadSite> sites;
+        sites.reserve(cuts.size());
+        for (const ThreadCut &c : cuts) {
+            ThreadSite s;
+            if (!readSite(body, c.face, c.fromEnd, &shown, s))
+                return false;
+            sites.push_back(s);
+        }
+        return threadInstantMesh(sites, cuts, shown, out, m_threadInserts);
     }
     BodyId thread(BodyId body, const std::vector<ThreadCut> &cuts, std::string &why) override {
         const auto it = m_bodies.find(body);
@@ -3026,7 +3148,78 @@ private:
         }
     };
 
-    std::unordered_map<BodyId, manifold::Manifold> m_bodies;
+    // The bodies by id; one parked on disk (parkOnDisk, the memory stop's OK: kept for Undo, Redo or the Timeline and
+    // not shown) is read back the first time anything asks for it, under the same id, as the Heavy engine's BodyStore
+    // (2026-12-11, owner: item 5 of the engine gap list, for low-memory machines). Its file holds the body as Save
+    // writes it (saveBody: triangles, faces, curve marks and its exact solid), read back by loadOwn.
+    class BodyStore {
+    public:
+        using Map = std::unordered_map<BodyId, manifold::Manifold>;
+        explicit BodyStore(LiteEngine *owner) : m_owner(owner) {}
+        Map::iterator find(BodyId id) const { back(id); return m_live.find(id); }
+        Map::iterator end() const { return m_live.end(); }
+        std::size_t count(BodyId id) const { return m_live.count(id) || m_onDisk.count(id); }
+        manifold::Manifold &at(BodyId id) const {
+            back(id);
+            return m_live.at(id);
+        }
+        std::pair<Map::iterator, bool> emplace(BodyId id, manifold::Manifold m) { return m_live.emplace(id, std::move(m)); }
+        void erase(BodyId id) {
+            m_live.erase(id);
+            if (const auto f = m_onDisk.find(id); f != m_onDisk.end()) {
+                std::remove(f->second.c_str());
+                m_onDisk.erase(f);
+            }
+        }
+        bool park(BodyId id, const std::string &path) {
+            if (!m_live.count(id))
+                return false;
+            m_live.erase(id);
+            m_onDisk[id] = path;
+            return true;
+        }
+        std::size_t live() const { return m_live.size(); }
+        const Map &all() const { return m_live; }
+        std::size_t onDisk() const { return m_onDisk.size(); }
+        bool onDisk(BodyId id) const { return m_onDisk.count(id) > 0; }
+    private:
+        void back(BodyId id) const {
+            if (m_live.count(id))
+                return;
+            const std::lock_guard<std::mutex> lock(m_reading);
+            const auto f = m_onDisk.find(id);
+            if (f == m_onDisk.end() || m_live.count(id))
+                return;
+            std::ifstream in(f->second, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // Read as a saved body (a new id for a moment), then put under its own id again, its exact solid too.
+            const BodyId made = bytes.empty() ? 0 : m_owner->loadOwn(bytes);
+            if (!made) {
+                std::fprintf(stderr, "memory: a body parked on disk couldn't be read back (%s)\n", f->second.c_str());
+                return;
+            }
+            auto node = m_live.extract(made);
+            node.key() = id;
+            m_live.insert(std::move(node));
+            if (auto exact = m_owner->m_exact.extract(made); !exact.empty()) {
+                exact.key() = id;
+                m_owner->m_exact.insert(std::move(exact));
+            }
+            std::remove(f->second.c_str());
+            m_onDisk.erase(f);
+            std::fprintf(stderr, "memory: body %llu read back from disk\n", (unsigned long long)id);
+        }
+        LiteEngine *m_owner;
+        mutable Map m_live;
+        mutable std::unordered_map<BodyId, std::string> m_onDisk;
+        mutable std::mutex m_reading;
+    };
+    BodyStore m_bodies{this};
+    // Thread: holes read (readSite) for the one body last asked about, and the instant preview's inserts, one a size.
+    mutable std::mutex m_siteLock;
+    mutable BodyId m_siteBody = 0;
+    mutable std::map<std::pair<int, bool>, std::pair<bool, ThreadSite>> m_sites;
+    ThreadInsertCache m_threadInserts;
     // exactOf (engine.h): the exact solid a body was opened or imported from, while it is that body (a body made from
     // it by any tool is a new body, with none). Shared: copies of the body hand the same bytes on.
     std::unordered_map<BodyId, std::shared_ptr<const std::string>> m_exact;
@@ -3422,6 +3615,14 @@ Mesh LiteEngine::mesh(BodyId body) const {
 }
 
 } // namespace
+
+void liteMemoryLimit(long mb) {
+    // The collision trees' boxes (about half a solid's memory) kept for the solids tools used last: 1/32 of the
+    // memory, 64 to 512 MB (a 4 GB machine: 128 MB, about three threaded 24-hole plates).
+    const long budget = std::clamp(mb / 32, 64L, 512L);
+    manifold::Manifold::SetColliderBudget(std::size_t(budget) << 20);
+    std::fprintf(stderr, "lite: collision boxes kept up to %ld MB (of %ld MB)\n", budget, mb);
+}
 
 std::unique_ptr<GeometryEngine> makeLiteEngine() {
     return std::make_unique<LiteEngine>();

@@ -265,3 +265,20 @@ bool Document::meshFromDisk(int id, omamake::Mesh &out) const {
     m_meshOnDisk.erase(f);
     return ok;
 }
+
+// Test only (2026-12-11, low-memory work): OmaMake's memory now and each body's drawn mesh (triangles, points, bytes).
+QVariantMap Document::testMemory() const {
+    ::malloc_trim(0);
+    QVariantList bodies;
+    for (const auto &[id, shared] : m_meshCache) {
+        const omamake::Mesh &mesh = shared;
+        bodies.append(QVariantMap{{QStringLiteral("id"), id}, {QStringLiteral("shown"), m_bodies.count(id) > 0},
+                                  {QStringLiteral("tris"), qlonglong(mesh.indices.size() / 3)},
+                                  {QStringLiteral("points"), qlonglong(mesh.positions.size() / 3)},
+                                  {QStringLiteral("mb"), double(meshBytes(mesh)) / 1048576.0}});
+    }
+    return {{QStringLiteral("rssMb"), qlonglong(statusKb("VmRSS:") / 1024)}, {QStringLiteral("anonMb"), qlonglong(statusKb("RssAnon:") / 1024)}, {QStringLiteral("peakMb"), qlonglong(statusKb("VmHWM:") / 1024)},
+            {QStringLiteral("modelMb"), double(meshBytes(m_mesh)) / 1048576.0}, {QStringLiteral("frames"), qlonglong(m_rewindFrames.size())},
+            {QStringLiteral("held"), qlonglong(m_engine->bodiesHeld())}, {QStringLiteral("bodies"), bodies},
+            {QStringLiteral("engine"), QString::fromStdString(m_engine->memoryDetail())}};
+}

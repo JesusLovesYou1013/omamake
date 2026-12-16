@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #pragma once
+#include <list>
+#include <memory>
+#include <mutex>
 #include "manifold/common.h"
 #include "parallel.h"
 #include "utils.h"
@@ -355,6 +358,31 @@ class Collider {
     return true;
   }
 
+ // TrueCurve (2026-12-11, low memory): the tree without its boxes (its shape, kept for every solid: about 16 bytes
+  // a triangle), and its boxes filled in again from the faces' own (when a tool needs them: ColliderCache).
+  Collider WithoutBoxes() const {
+    Collider out;
+    out.nodeParent_ = nodeParent_;
+    out.internalChildren_ = internalChildren_;
+    return out;
+  }
+  void FillBoxes(const VecView<const Box>& leafBB) {
+    if (NumLeaves() == 0 || leafBB.size() != NumLeaves()) return;
+    nodeBBox_.resize_nofill(2 * NumLeaves() - 1);
+    UpdateBoxes(leafBB);
+  }
+  bool HasBoxes() const { return NumLeaves() == 0 || !nodeBBox_.empty(); }
+  size_t BoxBytes() const { return 2 * NumLeaves() * sizeof(Box); }
+  size_t NumLeaves() const {
+    return internalChildren_.empty() ? 0 : (NumInternal() + 1);
+  };
+
+ // TrueCurve (2026-12-11): bytes held, for the memory readout.
+  size_t Bytes() const {
+    return nodeBBox_.capacity() * sizeof(Box) + nodeParent_.capacity() * sizeof(int) +
+           internalChildren_.capacity() * sizeof(std::pair<int, int>);
+  }
+
  private:
   Vec<Box> nodeBBox_;
   Vec<int> nodeParent_;
@@ -362,9 +390,117 @@ class Collider {
   Vec<std::pair<int, int>> internalChildren_;
 
   size_t NumInternal() const { return internalChildren_.size(); };
-  size_t NumLeaves() const {
-    return internalChildren_.empty() ? 0 : (NumInternal() + 1);
-  };
+};
+
+// TrueCurve (2026-12-11, owner: "optimize as much as possible" for a 4 GB machine): a solid's collision tree with
+// its boxes, made when a tool first asks (Impl::GetCollider) and kept for the solids asked most recently, up to a
+// budget (Manifold::SetColliderBudget); the others give their boxes back and make them again from their faces when
+// asked. The boxes are about 96 bytes a triangle: half of a solid's memory. A copy starts empty (it makes its own).
+class ColliderCache {
+ public:
+  ColliderCache() = default;
+  ColliderCache(const ColliderCache&) {}
+  ColliderCache& operator=(const ColliderCache&) {
+    Reset();
+    return *this;
+  }
+  ~ColliderCache() { Reset(); }
+  // The tree with its boxes: this one's, or `shape` with its boxes made by `boxes` (the faces' boxes, in order).
+  template <typename F>
+  std::shared_ptr<const Collider> Get(const std::shared_ptr<const Collider>& shape, F boxes) const {
+    if (!shape) return std::make_shared<const Collider>();
+    if (shape->HasBoxes()) return shape;
+    {
+      std::lock_guard<std::mutex> hold(Lock());
+      if (full_) {
+        Touch();
+        return full_;
+      }
+    }
+    Vec<Box> faceBox;
+    boxes(faceBox);
+    auto made = std::make_shared<Collider>(*shape);
+    made->FillBoxes(faceBox);
+    std::shared_ptr<const Collider> keep;
+    std::lock_guard<std::mutex> hold(Lock());
+    if (!full_) {
+      full_ = made;
+      Used().push_front({this, made->BoxBytes()});
+      Total() += made->BoxBytes();
+      Trim();
+    } else
+      Touch();
+    return full_;
+  }
+  // Seeded with the tree just made (its boxes at hand), so a chain of Booleans doesn't make them twice.
+  void Seed(std::shared_ptr<const Collider> full) const {
+    std::lock_guard<std::mutex> hold(Lock());
+    Drop();
+    full_ = std::move(full);
+    Used().push_front({this, full_->BoxBytes()});
+    Total() += full_->BoxBytes();
+    Trim();
+  }
+  void Reset() const {
+    std::lock_guard<std::mutex> hold(Lock());
+    Drop();
+  }
+  size_t Bytes() const {
+    std::lock_guard<std::mutex> hold(Lock());
+    return full_ ? full_->Bytes() : 0;
+  }
+  static void SetBudget(size_t bytes) {
+    std::lock_guard<std::mutex> hold(Lock());
+    Budget() = bytes;
+    Trim();
+  }
+  static void DropAll() {
+    std::lock_guard<std::mutex> hold(Lock());
+    while (!Used().empty()) Used().back().first->Drop();
+  }
+
+ private:
+  mutable std::shared_ptr<const Collider> full_;
+  using Entry = std::pair<const ColliderCache*, size_t>;
+  static std::mutex& Lock() {
+    static std::mutex m;
+    return m;
+  }
+  static std::list<Entry>& Used() {
+    static std::list<Entry> l;
+    return l;
+  }
+  static size_t& Total() {
+    static size_t t = 0;
+    return t;
+  }
+  static size_t& Budget() {
+    static size_t b = size_t(256) << 20;
+    return b;
+  }
+  // (under Lock) this one to the front of the list
+  void Touch() const {
+    for (auto it = Used().begin(); it != Used().end(); ++it)
+      if (it->first == this) {
+        Used().splice(Used().begin(), Used(), it);
+        return;
+      }
+  }
+  // (under Lock) out of the list, its boxes given back (whoever is using them keeps them until done)
+  void Drop() const {
+    if (!full_) return;
+    for (auto it = Used().begin(); it != Used().end(); ++it)
+      if (it->first == this) {
+        Total() -= it->second;
+        Used().erase(it);
+        break;
+      }
+    full_.reset();
+  }
+  // (under Lock) the oldest give theirs back while over the budget; the newest two always kept
+  static void Trim() {
+    while (Total() > Budget() && Used().size() > 2) Used().back().first->Drop();
+  }
 };
 
 }  // namespace manifold

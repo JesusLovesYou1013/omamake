@@ -410,6 +410,7 @@ public:
     // Memory stop, carried on (memoryspill.cpp): the popup's numbers {ownMb, limitMb, keptMb, keptSolids} (prepare:
     // what's kept for later written to disk first, so keptMb is real); OK moves it to disk; Cancel drops the files.
     Q_INVOKABLE QVariantMap memoryReport(bool prepare);
+    Q_INVOKABLE QVariantMap testMemory() const;   // test only: memory now (MB) and each body's drawn mesh
     Q_INVOKABLE QVariantMap moveKeptToDisk();
     Q_INVOKABLE void dropPrepared();
     void logMemory(const QString &why) const;   // what OmaMake holds, to the log

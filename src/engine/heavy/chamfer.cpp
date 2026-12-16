@@ -43,6 +43,7 @@
 #include <BRep_Tool.hxx>
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <Geom_Surface.hxx>
+#include <Geom2d_Curve.hxx>
 #include <ShapeFix_Solid.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <Standard_Failure.hxx>
@@ -1244,13 +1245,70 @@ bool section(const TopoDS_Shape &body, const Item &item, double out[9], double a
 TopoDS_Shape makeExact(const TopoDS_Shape &body, const std::vector<Item> &items, Corner corner, const Check &sound,
                        const Boolean &boolean, const Log &log, Report &report, bool exactRims, bool *refused);
 
+// True when the edge's two faces meet smoothly (one surface runs on into the other: a round's edge on the face it
+// leaves): their outward normals agree along it, within 0.5 degrees (2 beside a B-spline face, OpenCascade's fit
+// to its rolling-ball surface), and point the same way. Nothing to round or bevel there; OpenCascade's own fillet
+// fails on such an edge, and with it every edge done together, so the rest came out edge by edge, not blended
+// (2026-12-11, the owner's every-face Fillet). Lite's mirror: smoothEdge in litechamfer.cpp.
+bool smoothEdge(const TopoDS_Shape &body, const Item &it) {
+    const TopoDS_Face other = otherFace(body, it.edge, it.ref);
+    if (other.IsNull() || it.ref.IsNull() || other.IsSame(it.ref))
+        return false;
+    const auto freeForm = [](const TopoDS_Face &f) {
+        const GeomAbs_SurfaceType t = BRepAdaptor_Surface(f).GetType();
+        return t == GeomAbs_BSplineSurface || t == GeomAbs_BezierSurface || t == GeomAbs_OffsetSurface || t == GeomAbs_OtherSurface;
+    };
+    const double same = std::cos((freeForm(it.ref) || freeForm(other) ? 2.0 : 0.5) * M_PI / 180);
+    const auto normalOn = [&](const TopoDS_Face &f, double t, gp_Vec &n) {
+        double a = 0, b = 0;
+        const Handle(Geom2d_Curve) pc = BRep_Tool::CurveOnSurface(it.edge, f, a, b);
+        if (pc.IsNull())
+            return false;
+        const gp_Pnt2d uv = pc->Value(t);
+        BRepAdaptor_Surface s(f);
+        gp_Pnt p;
+        gp_Vec du, dv;
+        s.D1(uv.X(), uv.Y(), p, du, dv);
+        n = du.Crossed(dv);
+        if (n.Magnitude() <= 1e-9 * (du.Magnitude() * dv.Magnitude() + 1e-300) || n.Magnitude() < 1e-14)
+            return false;   // a pinched point: says nothing
+        n.Normalize();
+        if (f.Orientation() == TopAbs_REVERSED)
+            n.Reverse();
+        return true;
+    };
+    BRepAdaptor_Curve c(it.edge);
+    const double t0 = c.FirstParameter(), t1 = c.LastParameter();
+    int read = 0;
+    const int kSamples = 9;
+    for (int k = 0; k < kSamples; ++k) {
+        const double t = t0 + (t1 - t0) * (k + 0.5) / kSamples;
+        gp_Vec a, b;
+        if (!normalOn(it.ref, t, a) || !normalOn(other, t, b))
+            continue;
+        if (a.Dot(b) < same)
+            return false;
+        ++read;
+    }
+    return read * 2 >= kSamples;
+}
+
 // A size meant to reach a rim's axis exactly (a 5 in chamfer or round on a 10 in circle) is taken as exactly
 // the rim's radius when it is within the sketch solver's noise of it (GB-054, owner pt156u: the circle's solved
 // radius was 127.000000000251 mm, so 5 in stopped 2.5e-10 mm short of the axis; OpenCascade can't build a cone
 // that small and the chamfer failed, preview and Done alike; a hair past it a round lost the whole body).
 TopoDS_Shape make(const TopoDS_Shape &body, const std::vector<Item> &items, Corner corner, const Check &sound,
                   const Boolean &boolean, const Log &log, Report &report) {
-    std::vector<Item> snapped = items;
+    std::vector<Item> snapped;
+    for (const Item &it : items) {
+        if (smoothEdge(body, it)) {
+            log("chamfer: edge " + std::to_string(it.id) + ": its two faces meet smoothly (one surface runs on into the other), nothing to round or bevel there; left as it is");
+            continue;
+        }
+        snapped.push_back(it);
+    }
+    if (snapped.empty())
+        return {};
     for (Item &it : snapped) {
         BRepAdaptor_Curve curve(it.edge);
         if (curve.GetType() != GeomAbs_Circle || it.kind == Kind::Chord)

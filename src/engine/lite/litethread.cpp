@@ -27,7 +27,12 @@ using manifold::vec3;
 
 constexpr double kThreadShort = 0.25;   // as the Heavy engine: a thread stopping inside the body ends a quarter pitch short
 constexpr int kRound = 96;              // sides a whole circle (as a sketch's circles in Lite)
-constexpr int kTurnSteps = 48;          // groove steps a turn
+// Groove steps a turn: 48, or 24 on a low-power machine (owner, 2026-12-11: "go ahead and do number 1", for the 4 GB
+// N200: half the triangles, about half the memory a threaded part takes). Its triangles' sag on the radius: 0.0021 r
+// at 48, 0.0086 r at 24; the surfaces they're marked with (kStepTol) allow for it. Measured and volume stay on the
+// true surfaces.
+static int turnSteps() { return omamake::liteLowPower() ? 24 : 48; }
+static double stepTol() { return omamake::liteLowPower() ? 1.2e-2 : 3e-3; }
 
 // The window's memory now (MB), for the stage lines (OMAMAKE_THREAD_STAGES).
 double residentMb() {
@@ -272,7 +277,7 @@ Manifold grooves(const ThreadCut &cut, double trimFrom, double trimTo, const vec
         y0 -= shift;
     }
     const double turns = (trimTo - y0 + lead) / lead + 1;
-    const int rings = std::max(2, int(std::ceil(turns * kTurnSteps)) + 1);
+    const int rings = std::max(2, int(std::ceil(turns * turnSteps())) + 1);
     const int n = int(cut.profile.size());
     for (int k = 0; k < std::max(1, cut.starts); ++k) {
         manifold::MeshGL64 m;
@@ -322,7 +327,7 @@ Manifold grooves(const ThreadCut &cut, double trimFrom, double trimTo, const vec
                 continue;
             if (std::abs(side.x) <= 1e-12 * len) {
                 fits.push_back(cylinderFit(p.x));
-                fits.back().tol = 3e-3 * reach + 1e-6;   // 48 steps a turn, not 96
+                fits.back().tol = stepTol() * reach + 1e-6;   // 48 steps a turn, not 96
                 continue;
             }
             curves::Fit f;
@@ -331,7 +336,7 @@ Manifold grooves(const ThreadCut &cut, double trimFrom, double trimTo, const vec
             f.surface.lead = hand * lead;
             f.surface.a = manifold::vec2(p.x, y0 + k * cut.pitch + p.y);
             f.surface.t = side / len;
-            f.tol = 3e-3 * reach + 1e-6;   // 48 steps a turn sag 0.0021 of the radius
+            f.tol = stepTol() * reach + 1e-6;   // 48 steps a turn sag 0.0021 of the radius
             fits.push_back(f);
         }
         out = out + curves::tagFitted(one.TrimByPlane({0, 0, 1}, from).TrimByPlane({0, 0, -1}, -trimTo), fits, false, "Thread groove");
@@ -711,15 +716,15 @@ bool kindShapes(const ThreadSite &s, const ThreadCut &c, const vec3 &anchorHere,
         };
         const double t0 = std::min(u0 + f0, u1), t1 = std::max(u1 - f1, t0);
         if (f0 > 0)
-            span(u0, t0, 4.0 * kTurnSteps);
+            span(u0, t0, 4.0 * turnSteps());
         const std::size_t iT0 = us.empty() ? 0 : us.size() - 1;
         if (t1 > t0 || us.empty())
-            span(us.empty() ? u0 : us.back(), t1, kTurnSteps);
+            span(us.empty() ? u0 : us.back(), t1, turnSteps());
         const std::size_t iT1 = us.size() - 1;
         if (f1 > 0)
-            span(us.back(), u1, 4.0 * kTurnSteps);
+            span(us.back(), u1, 4.0 * turnSteps());
         else if (us.back() < u1)
-            span(us.back(), u1, kTurnSteps);
+            span(us.back(), u1, turnSteps());
         const auto scaleAt = [&](double u) {
             double sc = 1;
             if (f0 > 0)
@@ -805,7 +810,7 @@ bool kindShapes(const ThreadSite &s, const ThreadCut &c, const vec3 &anchorHere,
             f.surface.lead = hand * lead;
             f.surface.a = manifold::vec2(p.x, midRef + p.y - tooth.middle);
             f.surface.t = side / l;
-            f.tol = 3e-3 * (tooth.floor + pastFloor) + 1e-6;
+            f.tol = stepTol() * (tooth.floor + pastFloor) + 1e-6;
             fits.push_back(f);
         }
         Manifold toothShape;
@@ -862,7 +867,7 @@ bool kindShapes(const ThreadSite &s, const ThreadCut &c, const vec3 &anchorHere,
         if (area < 0)
             std::reverse(pts.begin(), pts.end());
         const std::size_t np = pts.size();
-        const int rings = std::max(2, int(std::ceil(std::abs(r.turns) * kTurnSteps * 4)) + 1);
+        const int rings = std::max(2, int(std::ceil(std::abs(r.turns) * turnSteps() * 4)) + 1);
         manifold::MeshGL64 m;
         m.numProp = 3;
         for (int i = 0; i < rings; ++i) {
@@ -1113,7 +1118,7 @@ Manifold helixBand(const FitSolid &f, const vec3 &seam) {
         const double w = f.turns != 0 ? u / f.turns : 0, a = f.r0 + (r0End - f.r0) * w, b = f.r1 + (r1End - f.r1) * w;
         return std::array<manifold::vec2, 4>{manifold::vec2(a, -f.half), manifold::vec2(b, -f.half), manifold::vec2(b, f.half), manifold::vec2(a, f.half)};
     };
-    const int rings = std::max(2, int(std::ceil(std::abs(f.turns) * kTurnSteps)) + 1);
+    const int rings = std::max(2, int(std::ceil(std::abs(f.turns) * turnSteps())) + 1);
     manifold::MeshGL64 m;
     m.numProp = 3;
     const auto angleAt = [&](double u) { return a0 + hand * 2 * M_PI * u; };
@@ -1143,7 +1148,7 @@ Manifold helixBand(const FitSolid &f, const vec3 &seam) {
     if (r1End == f.r1)
         fits.push_back(cylinderFit(f.r1));
     for (auto &c : fits)
-        c.tol = 3e-3 * f.r1 + 1e-6;   // 48 steps a turn, as the grooves
+        c.tol = stepTol() * f.r1 + 1e-6;   // 48 steps a turn, as the grooves
     const double z0 = -hand * f.lead * a0 / (2 * M_PI);   // the band's middle at angle 0
     for (const double side : {-f.half, f.half}) {
         curves::Fit h;
@@ -1152,7 +1157,7 @@ Manifold helixBand(const FitSolid &f, const vec3 &seam) {
         h.surface.lead = hand * f.lead;
         h.surface.a = manifold::vec2(f.r0, z0 + side);
         h.surface.t = manifold::vec2(1, 0);
-        h.tol = 3e-3 * f.r1 + 1e-6;
+        h.tol = stepTol() * f.r1 + 1e-6;
         fits.push_back(h);
     }
     for (const double a : {angleAt(0), angleAt(f.turns)}) {

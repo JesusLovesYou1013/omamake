@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #pragma once
+#include <string>
 #include <cstdint>  // uint32_t, uint64_t
 #include <functional>
 #include <memory>  // needed for shared_ptr
@@ -338,6 +339,13 @@ class Manifold {
   size_t NumVert() const;
   size_t NumEdge() const;
   size_t NumTri() const;
+  // TrueCurve (2026-12-11): the bytes this solid's arrays hold, by part ("points 12 halfedges 34 ..."), for the
+  // memory readout; total in `bytes`.
+  std::string MemoryParts(size_t& bytes) const;
+  // TrueCurve (2026-12-11, low memory): the collision trees' boxes are kept for the solids tools used last, up to
+  // this many bytes in all (the newest two always); the rest make theirs again when a tool needs them.
+  static void SetColliderBudget(size_t bytes);
+  static void DropColliders();
   size_t NumProp() const;
   size_t NumPropVert() const;
   Box BoundingBox() const;

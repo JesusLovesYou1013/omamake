@@ -1,6 +1,7 @@
 #include "engine/lite/litechamfer.h"
 #include "engine/lite/litecurves.h"
 #include "engine/blendcorner.h"
+#include "engine/lite/liteimport.h"
 
 #include "engine/cores.h"
 #include "engine/stop.h"
@@ -10,6 +11,7 @@
 #include <tbb/task_arena.h>
 
 #include <algorithm>
+#include <functional>
 #include <mutex>
 #include <array>
 #include <chrono>
@@ -206,14 +208,19 @@ struct Section {
     double r = 0;
 };
 bool sectionAt(const Frame &f, const ChamferEdge &c, int steps, Section &s) {
-    const double phi = std::acos(std::clamp(la::dot(f.u1, f.u2), -1.0, 1.0));
+    double phi = std::acos(std::clamp(la::dot(f.u1, f.u2), -1.0, 1.0));
     if (rounds(c.kind)) {
-        if (phi < 1e-3 || phi > M_PI - 1e-3)
+        if (phi < 1e-3)
             return false;
+        // Faces running on into each other (tangent along part of an edge whose angle changes: a corner patch's
+        // edge): the ball touches both at the edge, so the round shrinks to almost nothing there (reach about
+        // r x 0.0005), its centre straight in from the edge, as the rolling ball's.
+        const bool flat = phi > M_PI - 1e-3;
+        phi = std::min(phi, M_PI - 1e-3);
         const double r = c.kind == 4 ? c.d1 / (2 * std::cos(phi / 2)) : c.d1;
         const double reach = r / std::tan(phi / 2);
-        const vec3 bis = unit(f.u1 + f.u2);
-        if (la::length(bis) == 0)
+        const vec3 bis = flat || la::length(f.u1 + f.u2) < 1e-9 ? unit(-(f.n1 + f.n2)) : unit(f.u1 + f.u2);
+        if (!(la::length(bis) > 0))
             return false;
         const vec3 centre = f.p + bis * (r / std::sin(phi / 2));
         s.a = f.p + f.u1 * reach;
@@ -379,7 +386,9 @@ std::map<std::uint32_t, vec3> facesAt(const Topo &topo, std::uint64_t v) {
 // Where a bevel past an edge's end stops: each other face at that corner that closes it (as chamfer.cpp's endsAt),
 // as the half-space to keep (normal, offset: dot(normal, x) >= offset), and a stop square across the edge where
 // those faces themselves end.
-std::vector<std::pair<vec3, double>> endStops(const Topo &topo, const Edge &e, bool last, const vec3 &tEnd, const vec3 &inner) {
+// `inside` (if given): whether each stop's face lies past the end (an inside corner: its material is there).
+std::vector<std::pair<vec3, double>> endStops(const Topo &topo, const Edge &e, bool last, const vec3 &tEnd, const vec3 &inner,
+                                              std::vector<char> *inside = nullptr) {
     std::vector<std::pair<vec3, double>> out;
     const std::uint64_t v = last ? e.chain.back() : e.chain.front();
     const vec3 &at = topo.pos[v];
@@ -390,6 +399,8 @@ std::vector<std::pair<vec3, double>> endStops(const Topo &topo, const Edge &e, b
         if (f == e.f1 || f == e.f2 || std::abs(la::dot(n, tEnd)) < 0.05)
             continue;                                   // the edge's own faces, or one running on along the edge
         closing.insert(f);
+        if (inside)
+            inside->push_back(la::dot(n, outward) < -0.05);
         out.emplace_back(la::dot(n, inner - at) >= 0 ? n : -n, 0.0);
         out.back().second = la::dot(out.back().first, at);
         square = square || std::abs(la::dot(n, tEnd)) > 0.9999;
@@ -401,8 +412,11 @@ std::vector<std::pair<vec3, double>> endStops(const Topo &topo, const Edge &e, b
         if (closing.count(topo.face[k]))
             for (int c = 0; c < 3; ++c)
                 reach = std::max(reach, la::dot(topo.pos[topo.tri[k * 3 + std::size_t(c)]] - at, outward));
-    if (!(square && reach < 1e-6))
+    if (!(square && reach < 1e-6)) {
         out.emplace_back(-outward, -la::dot(outward, at + outward * reach));
+        if (inside)
+            inside->push_back(false);
+    }
     return out;
 }
 
@@ -564,24 +578,34 @@ bool arcAxis(const Topo &topo, const Edge &e, vec3 &centre, vec3 &axis, double &
     const std::size_t n = e.chain.size();
     if (e.closed || n < 3)
         return false;
-    const vec3 a = topo.pos[e.chain.front()], b = topo.pos[e.chain[n / 2]], c = topo.pos[e.chain.back()];
-    const vec3 ab = b - a, ac = c - a, w = la::cross(ab, ac);
-    const double w2 = la::dot(w, w);
-    if (!(w2 > 1e-18 * std::pow(std::max(1.0, topo.size), 4)))
-        return false;   // the three in a line: straight
-    centre = a + (la::cross(w, ab) * la::dot(ac, ac) + la::cross(ac, w) * la::dot(ab, ab)) / (2 * w2);
-    axis = w / std::sqrt(w2);
-    radius = la::length(a - centre);
-    double turn = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const vec3 d = topo.pos[e.chain[i]] - centre;
-        if (std::abs(la::length(d) - radius) > 1e-6 * radius + 1e-9 || std::abs(la::dot(d, axis)) > 1e-6 * radius + 1e-9)
-            return false;
-        if (i > 0)
-            turn = std::max(turn, std::acos(std::clamp(la::dot(la::normalize(d), la::normalize(topo.pos[e.chain[i - 1]] - centre)), -1.0, 1.0)));
-    }
-    sides = turn > 0 ? std::max(3, int(std::lround(2 * M_PI / turn))) : 96;
-    return radius > 1e-9;
+    // The circle through three of its points: first, middle and last; or (2026-12-16: an arc whose inner points the
+    // volume fix moved out a little, its ends left on the true arc, as a rounded post's foot after the cuts) its
+    // second, middle and last but one, the ends then on the same centre and plane, a little inside.
+    const auto tryCircle = [&](std::size_t i0, std::size_t i1, std::size_t i2, bool endsIn) {
+        const vec3 a = topo.pos[e.chain[i0]], b = topo.pos[e.chain[i1]], c = topo.pos[e.chain[i2]];
+        const vec3 ab = b - a, ac = c - a, w = la::cross(ab, ac);
+        const double w2 = la::dot(w, w);
+        if (!(w2 > 1e-18 * std::pow(std::max(1.0, topo.size), 4)))
+            return false;   // the three in a line: straight
+        centre = a + (la::cross(w, ab) * la::dot(ac, ac) + la::cross(ac, w) * la::dot(ab, ab)) / (2 * w2);
+        axis = w / std::sqrt(w2);
+        radius = la::length(a - centre);
+        double turn = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const vec3 d = topo.pos[e.chain[i]] - centre;
+            const bool end = i == 0 || i + 1 == n;
+            const double off = la::length(d) - radius;
+            if (std::abs(la::dot(d, axis)) > 1e-6 * radius + 1e-9)
+                return false;
+            if (endsIn && end ? !(off <= 1e-6 * radius + 1e-9 && off > -0.02 * radius) : std::abs(off) > 1e-6 * radius + 1e-9)
+                return false;
+            if (i > 0)
+                turn = std::max(turn, std::acos(std::clamp(la::dot(la::normalize(d), la::normalize(topo.pos[e.chain[i - 1]] - centre)), -1.0, 1.0)));
+        }
+        sides = turn > 0 ? std::max(3, int(std::lround(2 * M_PI / turn))) : 96;
+        return radius > 1e-9;
+    };
+    return tryCircle(0, n / 2, n - 1, false) || (n >= 5 && tryCircle(1, n / 2, n - 2, true));
 }
 
 Fit sphereFit(const vec3 &c, double r) {
@@ -598,6 +622,19 @@ struct Tool {
     Manifold solid;
     bool cut = true;
     Manifold runOn;   // run on past its ends, untrimmed (where another face closed an end): a fill's corners
+    // How it was swept (a swept tool only, not a turned rim): each point's frame and section, the outline's side
+    // (out) and margin, and the round's sides; read again where a round is swallowed (swallowRounds).
+    bool swept = false;
+    std::vector<Frame> frames;
+    std::vector<Section> sections;
+    double out = 1, margin = 0;
+    int steps = 2;
+    // A cut tool's run-on past each end (front, back), untrimmed, marked as the tool: where two meet at an inside
+    // corner, what both take is cut too (insideCorners).
+    std::array<Manifold, 2> on;
+    // A thin slab just past each end (a ten-thousandth of its size), marked as the tool: where two cut tools carry
+    // on into each other end to end, one's lap goes in too (two cuts that only touch leave a film between them).
+    std::array<Manifold, 2> lap;
 };
 
 // A body's marks as its faces read them (a sliver joined to a face taking that face's; liteengine.cpp marksOf); empty
@@ -738,7 +775,7 @@ void trueFrame(const Topo &topo, const Edge &e, std::size_t j, const std::vector
     const double tol = 1e-7 * std::max(1.0, topo.size), onTol = 1e-5 * std::max(1.0, topo.size);
     const auto exact = [](const Surface &m) {
         return m.kind == Surface::Plane || m.kind == Surface::Cylinder || m.kind == Surface::Cone || m.kind == Surface::Sphere
-               || m.kind == Surface::Torus;
+               || m.kind == Surface::Torus || (m.kind == Surface::Spline && m.spline);
     };
     const Surface &m1 = marks[e.t1[near[0]]], &m2 = marks[e.t2[near[0]]];
     if (!exact(m1) || !exact(m2))
@@ -746,17 +783,37 @@ void trueFrame(const Topo &topo, const Edge &e, std::size_t j, const std::vector
     for (const std::size_t s : near)
         if (!marks[e.t1[s]].same(m1, tol) || !marks[e.t2[s]].same(m2, tol))
             return;
+    // A spline patch's point is found by search; at a pinched corner of the patch (one side shrunk to a point, as
+    // OpenCascade's corner patches have) it settles a little off, its normal still the patch's there: within 0.1 %
+    // of the patch's size.
+    const auto reachOf = [&](const Surface &m) {
+        return m.kind == Surface::Spline && m.spline ? std::max(onTol, 1e-3 * m.spline->size) : onTol;
+    };
     vec3 n1, n2;
-    if (m1.off(f.p, &n1) > onTol || m2.off(f.p, &n2) > onTol)
+    if (m1.off(f.p, &n1) > reachOf(m1) || m2.off(f.p, &n2) > reachOf(m2))
         return;
+    if (!(la::length(n1) > 1e-12) || !(la::length(n2) > 1e-12))
+        return;   // a pinched point of a patch: no normal there
     n1 = unit(n1), n2 = unit(n2);
-    if (la::dot(n1, f.n1) < 0)
+    // A spline patch knows its outside (OpenCascade's face orientation, Patch::flip); a plane, cylinder, cone, sphere
+    // or torus mark doesn't, so the facets say which way it faces. A spline's own facets can't: beside a pinched
+    // corner OpenCascade's triangles fold (one faced down on a patch lying flat on the top it meets, 2026-12-11), and
+    // that facet threw the round 0.59 mm out of the body.
+    const bool own1 = m1.kind == Surface::Spline, own2 = m2.kind == Surface::Spline;
+    if (!own1 && la::dot(n1, f.n1) < 0)
         n1 = -n1;
-    if (la::dot(n2, f.n2) < 0)
+    if (!own2 && la::dot(n2, f.n2) < 0)
         n2 = -n2;
-    vec3 t = la::cross(n1, n2);
-    if (la::length(t) < 1e-6 || la::dot(n1, f.n1) < 0.9 || la::dot(n2, f.n2) < 0.9)
+    if ((!own1 && la::dot(n1, f.n1) < 0.9) || (!own2 && la::dot(n2, f.n2) < 0.9))
         return;
+    // Where the two surfaces run on into each other (tangent; a corner patch leaving a face smoothly), they set no
+    // way along: the edge's own, laid square to both normals. The round there shrinks to nothing (sectionAt).
+    vec3 t = la::cross(n1, n2);
+    if (la::length(t) < 1e-6) {
+        t = f.t - n1 * la::dot(f.t, n1);
+        if (la::length(t) < 1e-9)
+            return;
+    }
     t = unit(t);
     if (la::dot(t, f.t) < 0)
         t = -t;
@@ -767,6 +824,11 @@ void trueFrame(const Topo &topo, const Edge &e, std::size_t j, const std::vector
         u2 = -u2;
     f.t = t, f.n1 = n1, f.n2 = n2, f.u1 = u1, f.u2 = u2;
 }
+
+// edgeTool's `why` where the faces run on into each other (their normals within 2 degrees): not a failure, the edge
+// is smooth and is left as it is, as smoothEdge's.
+const char *const kRunsOn = "its two faces meet smoothly";
+const double kRunsOnDot = std::cos(2 * M_PI / 180);
 
 // `square`: that end (front, back) stops square across at its last point, a patch joining it there. `marks`: the
 // body's (marksOf), for an edge along a sketch curve.
@@ -800,7 +862,9 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
     double size = 1e-3;
     for (std::size_t j = 0; j < n; ++j) {
         if (!sectionAt(frames[j], e.spec, steps, sections[j])) {
-            why = "the faces beside the edge are too nearly flat to bevel";
+            // The two faces' normals agree there (one surface runs on into the other; the in-face ways only seem to
+            // fold where a patch's facets fold at its pinched corner): the edge is smooth, nothing to round.
+            why = la::dot(frames[j].n1, frames[j].n2) > kRunsOnDot ? kRunsOn : "the faces beside the edge are too nearly flat to bevel";
             return false;
         }
         size = std::max(size, sections[j].size);
@@ -817,6 +881,12 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
             why = "the turned section couldn't be made";
         return !tool.solid.IsEmpty();
     }
+    tool.swept = true;
+    tool.frames = frames;
+    tool.sections = sections;
+    tool.out = out;
+    tool.margin = margin;
+    tool.steps = steps;
     std::vector<std::vector<vec3>> rings;
     for (std::size_t j = 0; j < n; ++j)
         rings.push_back(outline(frames[j], sections[j], out, margin));
@@ -825,8 +895,22 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
         // Past an end another face closes, the section runs on and is trimmed back by that face.
         const vec3 inner = (topo.pos[e.chain[(n - 1) / 2]] + topo.pos[e.chain[n / 2 == (n - 1) / 2 ? n / 2 + (n > 1 ? 1 : 0) : n / 2]]) / 2.0;
         const double run = 3 * size;
-        const auto front = square[0] ? std::vector<std::pair<vec3, double>>() : endStops(topo, e, false, frames.front().t, inner);
-        const auto back = square[1] ? std::vector<std::pair<vec3, double>>() : endStops(topo, e, true, frames.back().t, inner);
+        std::vector<char> inFront, inBack;
+        auto front = square[0] ? std::vector<std::pair<vec3, double>>() : endStops(topo, e, false, frames.front().t, inner, &inFront);
+        auto back = square[1] ? std::vector<std::pair<vec3, double>>() : endStops(topo, e, true, frames.back().t, inner, &inBack);
+        // At an inside corner wider than square (2026-12-16, owner's speaker mount: a lug's side meeting the hub at
+        // 111 degrees), the other wall's plane would cut into this round's own end: that end is left square,
+        // untrimmed and not run on (what lies past it is cut where the two rounds' run-ons meet, insideCorners).
+        const auto keepSquare = [&](const std::vector<std::pair<vec3, double>> &stops, const std::vector<char> &in, const Frame &f) {
+            for (std::size_t k = 0; k < stops.size() && k < in.size(); ++k)
+                if (in[k] && (la::dot(stops[k].first, f.u1) < -1e-6 || la::dot(stops[k].first, f.u2) < -1e-6))
+                    return true;
+            return false;
+        };
+        if (tool.cut && keepSquare(front, inFront, frames.front()))
+            front.clear();
+        if (tool.cut && keepSquare(back, inBack, frames.back()))
+            back.clear();
         // Along a sketch curve: carried on along the curve (curveRunOn); else straight on.
         std::vector<std::vector<vec3>> frontOn, backOn;
         if (curve && !front.empty())
@@ -875,18 +959,37 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
             const double tol = 1e-6 * std::max(1.0, topo.size);
             // Its two end sections are left out: an end's frame comes from its one facet (half a step turned); every
             // triangle is still checked against the surfaces by itself (tagFitted).
-            arc = n >= 3;
-            const Section &s1 = sections[1];
-            for (std::size_t j = 1; j + 1 < n; ++j) {
+            // An arc the volume fix moved out (its ends left inside, on the true arc): the sections next to its ends
+            // come from those ends' facets too, so they are left out as well.
+            const bool endsIn = std::abs(la::length(topo.pos[e.chain.front()] - c) - r) > 1e-6 * r + 1e-9;
+            const std::size_t skip = endsIn ? 2 : 1;
+            arc = n >= 2 * skip + 1;
+            const Section &s1 = sections[std::min(skip, n - 1)];
+            for (std::size_t j = skip; j + skip < n; ++j) {
                 const Section &x = sections[j];
                 arc = arc && la::length(rz(x.a) - rz(s1.a)) <= tol && la::length(rz(x.b) - rz(s1.b)) <= tol
                       && (!round || la::length(rz(x.centre) - rz(s1.centre)) <= tol);
             }
-            if (curves::checking() && !arc)
+            if (curves::checking() && !arc) {
                 std::fprintf(stderr, "truecurve: its section changes along it: not marked\n");
+            }
             if (arc) {
                 const std::size_t m = n / 2;
-                fits = turnedFits(outline(frames[m], sections[m], out, margin), sections[m], round, c, ax, sides);
+                // Marked by the true section: where the volume fix moved the arc's inner points out, that one moved back
+                // in by as much (square to the axis), as the arc's ends lie.
+                Section xs = sections[m];
+                std::vector<vec3> ol = outline(frames[m], sections[m], out, margin);
+                if (endsIn) {
+                    const vec3 w = frames[m].p - c;
+                    const vec3 u = la::normalize(w - ax * la::dot(w, ax));
+                    const vec3 back = -u * (r - la::length(topo.pos[e.chain.front()] - c));
+                    xs.a += back, xs.b += back, xs.centre += back;
+                    for (vec3 &q : xs.arc)
+                        q += back;
+                    for (vec3 &q : ol)
+                        q += back;
+                }
+                fits = turnedFits(ol, xs, round, c, ax, sides);
                 // Its open ends' caps: each end outline lies square to the edge there (every one of its points set out
                 // from the edge's point along ways square to it), so each cap is that plane exactly.
                 for (const std::size_t j : {std::size_t(0), rings.size() - 1}) {
@@ -988,6 +1091,102 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
         tool.solid = curves::tagFitted(tool.solid, fits, false, what);
     if (!tool.cut && !stops.empty())
         tool.runOn = tool.solid;
+    // Run-ons for an inside corner (2026-12-16): past each end, along the curve (a sketch curve's, or an arc turned
+    // about its axis) or straight on, as far as the trims' run.
+    if (tool.cut && !e.closed) {
+        const double run = 3 * size;
+        vec3 ac, aa;
+        double ar = 0;
+        int asides = 96;
+        const bool onArc = !straight && !curve && arcAxis(topo, e, ac, aa, ar, asides) && ar > 0;
+        for (const bool last : {false, true}) {
+            const Frame &ef = last ? frames.back() : frames.front();
+            const std::vector<vec3> endRing = outline(ef, last ? sections.back() : sections.front(), out, margin);
+            const vec3 outward = last ? ef.t : -ef.t;
+            std::vector<std::vector<vec3>> on;
+            if (curve)
+                on = curveRunOn(onCurve, last, run, e.spec, steps, out, margin);
+            else if (onArc) {
+                const vec3 w = ef.p - ac;
+                const double sign = la::dot(la::cross(aa, w), outward) >= 0 ? 1 : -1;
+                const double turn = std::min(run / ar, M_PI / 2);
+                const int parts = std::clamp(int(std::ceil(turn / (M_PI / 48))), 2, 48);
+                for (int k = 1; k <= parts; ++k) {
+                    const double t = sign * turn * k / parts, ct = std::cos(t), st = std::sin(t);
+                    std::vector<vec3> ring = endRing;
+                    for (vec3 &q : ring) {
+                        const vec3 v = q - ac;
+                        q = ac + v * ct + la::cross(aa, v) * st + aa * (la::dot(aa, v) * (1 - ct));
+                    }
+                    on.push_back(ring);
+                }
+                if (!last)
+                    std::reverse(on.begin(), on.end());
+            } else {
+                std::vector<vec3> ring = endRing;
+                for (vec3 &q : ring)
+                    q += outward * run;
+                on.push_back(ring);
+            }
+            {
+                const double step = 1e-4 * size;
+                std::vector<vec3> ring = endRing;
+                if (onArc) {
+                    const vec3 w = ef.p - ac;
+                    const double t = (la::dot(la::cross(aa, w), outward) >= 0 ? 1 : -1) * step / ar, ct = std::cos(t), st = std::sin(t);
+                    for (vec3 &q : ring) {
+                        const vec3 v = q - ac;
+                        q = ac + v * ct + la::cross(aa, v) * st + aa * (la::dot(aa, v) * (1 - ct));
+                    }
+                } else
+                    for (vec3 &q : ring)
+                        q += outward * step;
+                Manifold slab = last ? sweep({endRing, ring}, false) : sweep({ring, endRing}, false);
+                if (straight || arc)
+                    slab = curves::tagFitted(slab, fits, straight, what);
+                tool.lap[last ? 1 : 0] = slab;
+            }
+            if (on.empty())
+                continue;
+            if (last)
+                on.insert(on.begin(), endRing);
+            else
+                on.push_back(endRing);
+            // Lapping back over the tool's own end a hundredth of its size (where two cuts only touch, Manifold
+            // leaves the body's film between them standing): the lap lies within the tool itself.
+            if (!curve) {
+                const double lap = 0.01 * size;
+                std::vector<vec3> ring = endRing;
+                if (onArc) {
+                    const vec3 w = ef.p - ac;
+                    const double t = -(la::dot(la::cross(aa, w), outward) >= 0 ? 1 : -1) * lap / ar, ct = std::cos(t), st = std::sin(t);
+                    for (vec3 &q : ring) {
+                        const vec3 v = q - ac;
+                        q = ac + v * ct + la::cross(aa, v) * st + aa * (la::dot(aa, v) * (1 - ct));
+                    }
+                } else
+                    for (vec3 &q : ring)
+                        q -= outward * lap;
+                if (last)
+                    on.insert(on.begin(), ring);
+                else
+                    on.push_back(ring);
+            }
+            Manifold piece = sweep(on, false);
+            // Kept to the material side of each flat face at the end (the outline's margin out past a face is
+            // the air beside that face along the edge, not past its end).
+            if (marks && marks->size() == topo.face.size() && !e.t1.empty() && !e.t2.empty())
+                for (int side = 0; side < 2; ++side) {
+                    const Surface &m = (*marks)[side == 0 ? (last ? e.t1.back() : e.t1.front()) : (last ? e.t2.back() : e.t2.front())];
+                    const vec3 nf = side == 0 ? ef.n1 : ef.n2;
+                    if (m.kind == Surface::Plane)
+                        piece = piece.TrimByPlane(-nf, -la::dot(nf, ef.p));
+                }
+            if (straight || arc)
+                piece = curves::tagFitted(piece, fits, straight, what);
+            tool.on[last ? 1 : 0] = piece;
+        }
+    }
     for (const auto &[normal, offset] : stops)
         tool.solid = tool.solid.TrimByPlane(normal, offset);
     if ((straight || arc) && !stops.empty())
@@ -995,6 +1194,990 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
     if (tool.solid.IsEmpty())
         why = "the swept section couldn't be made";
     return !tool.solid.IsEmpty();
+}
+
+// The nearest point of triangle abc to p, how far (Ericson, Real-Time Collision Detection 5.1.5).
+double toTriangle(const vec3 &p, const vec3 &a, const vec3 &b, const vec3 &c) {
+    const vec3 ab = b - a, ac = c - a, ap = p - a;
+    const double d1 = la::dot(ab, ap), d2 = la::dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0)
+        return la::length(p - a);
+    const vec3 bp = p - b;
+    const double d3 = la::dot(ab, bp), d4 = la::dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3)
+        return la::length(p - b);
+    const double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0)
+        return la::length(p - (a + ab * (d1 / (d1 - d3))));
+    const vec3 cp = p - c;
+    const double d5 = la::dot(ab, cp), d6 = la::dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6)
+        return la::length(p - c);
+    const double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0)
+        return la::length(p - (a + ac * (d2 / (d2 - d6))));
+    const double va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0)
+        return la::length(p - (b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))));
+    const double den = 1 / (va + vb + vc);
+    return la::length(p - (a + ab * (vb * den) + ac * (vc * den)));
+}
+
+// The frame a share `s` of the way from f to g (the point and every way in between, made unit again).
+Frame between(const Frame &f, const Frame &g, double s) {
+    Frame m;
+    m.p = f.p + (g.p - f.p) * s;
+    m.t = unit(f.t + (g.t - f.t) * s);
+    m.n1 = unit(f.n1 + (g.n1 - f.n1) * s);
+    m.n2 = unit(f.n2 + (g.n2 - f.n2) * s);
+    m.u1 = unit(f.u1 + (g.u1 - f.u1) * s);
+    m.u2 = unit(f.u2 + (g.u2 - f.u2) * s);
+    m.ok = la::length(m.t) > 0 && la::length(m.n1) > 0 && la::length(m.n2) > 0;
+    return m;
+}
+
+// A round swallowed where it runs on into the next (2026-12-11, owner: "the fillet tool WORKS AND WORKS RELIABLY
+// EVERY TIME AND BLENDS EASILY for tiny fillets OR HUGE ones"): along a chain of rounds that carry straight on into
+// each other (a straight edge, an arc, a straight edge round a rounded corner), each round's ball has to fit beside
+// the chain's other faces too. Where it can't (a 2.54 mm round along a 2 mm arc: its centre would pass the arc's own
+// centre, the sweep folds back on itself and leaves a scrap of inside-out surface), that stretch is swallowed, as the
+// rolling ball swallows it: the rounds either side stop where their balls first touch the other faces (found to
+// 1e-9 of a step), and between them the corner is cut (or filled) down to a ball there, as where three rounds meet.
+// A chain whose balls all fit keeps its tools exactly as they were made.
+void swallowRounds(const Topo &topo, const std::vector<Surface> &marks, const std::vector<Edge> &edges, std::vector<Tool> &tools,
+                   const std::vector<char> &ok, const std::vector<std::array<bool, 2>> &square) {
+    std::vector<std::size_t> list;
+    for (std::size_t i = 0; i < edges.size(); ++i)
+        if (ok[i] && tools[i].swept && rounds(edges[i].spec.kind) && !edges[i].closed && tools[i].sections.size() >= 2)
+            list.push_back(i);
+    if (list.size() < 2)
+        return;
+    // Chains: edges meeting end to end and leaving that point the opposite way (within 5 degrees, as smoothEnds).
+    std::vector<std::size_t> up(edges.size());
+    for (std::size_t i = 0; i < up.size(); ++i)
+        up[i] = i;
+    const std::function<std::size_t(std::size_t)> root = [&](std::size_t i) { return up[i] == i ? i : up[i] = root(up[i]); };
+    const double smooth = std::cos(5 * M_PI / 180);
+    const auto leaving = [&](const Edge &e, bool last) {
+        const std::size_t n = e.chain.size();
+        return last ? unit(topo.pos[e.chain[n - 2]] - topo.pos[e.chain[n - 1]]) : unit(topo.pos[e.chain[1]] - topo.pos[e.chain[0]]);
+    };
+    for (const std::size_t i : list)
+        for (const std::size_t j : list)
+            if (i < j && tools[i].cut == tools[j].cut)
+                for (const bool li : {false, true})
+                    for (const bool lj : {false, true}) {
+                        const Edge &a = edges[i], &b = edges[j];
+                        if ((li ? a.chain.back() : a.chain.front()) == (lj ? b.chain.back() : b.chain.front())
+                            && la::dot(leaving(a, li), leaving(b, lj)) < -smooth)
+                            up[root(i)] = root(j);
+                    }
+    std::map<std::size_t, std::vector<std::size_t>> chains;
+    for (const std::size_t i : list)
+        chains[root(i)].push_back(i);
+    std::map<std::uint32_t, std::vector<std::size_t>> trisOf;
+    const double tol = 1e-6 * std::max(1.0, topo.size);
+    for (const auto &[key, chain] : chains) {
+        if (chain.size() < 2)
+            continue;
+        std::set<std::uint32_t> faces;
+        for (const std::size_t i : chain)
+            faces.insert({edges[i].f1, edges[i].f2});
+        for (const std::uint32_t f : faces)
+            if (!trisOf.count(f))
+                for (std::size_t k = 0; k < topo.face.size(); ++k)
+                    if (topo.face[k] == f)
+                        trisOf[f].push_back(k);
+        // Whether a section's ball fits beside the chain's faces other than its own edge's two.
+        // (Sampling allows the ball a hair's touch, 1e-4 of its radius, so a round carrying on along a face it is
+        // tangent to still fits; where the rounds stop is found with none, so rounds stopping at one ball stop at
+        // the same centre, exactly.)
+        // A curved face's facets lie inside its true surface by up to their sag (2026-12-16, owner's speaker mount:
+        // a 2.54 mm round on a 2.78 mm lug end, its ball tangent to the lug's sides and end, was taken as not fitting
+        // against the end's facets and the lug cut down to a ball): each triangle's sag from its own mark (at its
+        // middle and its sides' middles) is allowed too.
+        std::map<std::size_t, double> sagOf;
+        const auto sag = [&](std::size_t k) {
+            const auto it = sagOf.find(k);
+            if (it != sagOf.end())
+                return it->second;
+            double s = 0;
+            const Surface &m = marks[k];
+            if (m.kind != Surface::Plane && m.kind != Surface::Unknown) {
+                const vec3 a = topo.pos[topo.tri[3 * k]], b = topo.pos[topo.tri[3 * k + 1]], c = topo.pos[topo.tri[3 * k + 2]];
+                for (const vec3 &q : {(a + b + c) / 3.0, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0}) {
+                    const double o = m.off(q);
+                    if (o < 1e300)
+                        s = std::max(s, o);
+                }
+            }
+            return sagOf[k] = s;
+        };
+        const auto fits = [&](const Edge &e, const Section &x, bool exact = false) {
+            for (const std::uint32_t f : faces) {
+                if (f == e.f1 || f == e.f2)
+                    continue;
+                for (const std::size_t k : trisOf[f])
+                    if (toTriangle(x.centre, topo.pos[topo.tri[3 * k]], topo.pos[topo.tri[3 * k + 1]], topo.pos[topo.tri[3 * k + 2]])
+                        < x.r - sag(k) - (exact ? 1e-12 * x.r : std::max(tol, 1e-4 * x.r)))
+                        return false;
+            }
+            return true;
+        };
+        // Each edge sampled densely (a quarter of its radius apart at most; a straight edge has only its two ends):
+        // every point its frame, section, whether its ball fits, and which of the edge's own points it is (or -1).
+        struct Spot {
+            Frame f;
+            Section x;
+            bool fits = true;
+            long own = -1;
+        };
+        std::map<std::size_t, std::vector<Spot>> spots;
+        bool any = false;
+        for (const std::size_t i : chain) {
+            const Tool &tool = tools[i];
+            std::vector<Spot> &list = spots[i];
+            const std::size_t n = tool.sections.size();
+            for (std::size_t j = 0; j < n; ++j) {
+                list.push_back({tool.frames[j], tool.sections[j], fits(edges[i], tool.sections[j]), long(j)});
+                if (j + 1 == n)
+                    break;
+                const double len = la::length(tool.frames[j + 1].p - tool.frames[j].p);
+                const int k = std::clamp(int(std::ceil(len / (0.25 * std::max(tool.sections[j].r, 1e-9)))), 1, 64);
+                for (int q = 1; q < k; ++q) {
+                    Spot sp;
+                    sp.f = between(tool.frames[j], tool.frames[j + 1], double(q) / k);
+                    if (!sp.f.ok || !sectionAt(sp.f, edges[i].spec, tool.steps, sp.x))
+                        continue;
+                    sp.fits = fits(edges[i], sp.x);
+                    list.push_back(sp);
+                }
+            }
+            for (const Spot &sp : list)
+                any = any || !sp.fits;
+        }
+        if (!any)
+            continue;
+        // A round along an arc it can't roll round (2026-12-16, owner: the round round a 2 mm corner "is not the same
+        // shape it should be"): where the edge is an arc and the round's section is the same all the way round it (a
+        // flat square to the arc's axis and a cylinder round it: a rounded post's top), the round keeps that same
+        // section, turned about the arc's axis, as far as the axis (Revolve keeps only what lies on the arc's side).
+        // Every section is then the straight rounds' own, touching both faces as they do; where the ball is bigger
+        // than the arc, its centre lies past the axis and the turned round closes to a point there (a spindle torus,
+        // R < 0: its tube's middle on the far side). The rounds either side stay as they were made.
+        bool turnedAll = true, turnedAny = false;
+        std::vector<std::pair<std::size_t, Manifold>> turned;
+        std::vector<std::size_t> others;   // not turned: fine where they only meet a turned arc's ball (a straight round's end)
+        for (const std::size_t i : chain) {
+            const std::vector<Spot> &sp = spots[i];
+            if (std::all_of(sp.begin(), sp.end(), [](const Spot &q) { return q.fits; }))
+                continue;
+            const Edge &e = edges[i];
+            const Tool &tool = tools[i];
+            const std::size_t n = e.chain.size();
+            // The arc's axis from its faces' true surfaces: a cylinder, and a flat square to its axis.
+            bool good = n >= 3 && !trisOf[e.f1].empty() && !trisOf[e.f2].empty();
+            vec3 O, axis;
+            double rad = 0;
+            if (good) {
+                const Surface &m1 = marks[trisOf[e.f1].front()], &m2 = marks[trisOf[e.f2].front()];
+                const Surface &cyl = m1.kind == Surface::Cylinder ? m1 : m2, &flat = m1.kind == Surface::Cylinder ? m2 : m1;
+                good = cyl.kind == Surface::Cylinder && flat.kind == Surface::Plane && std::abs(la::dot(unit(cyl.d), unit(flat.d))) > 1 - 1e-9;
+                if (good) {
+                    axis = unit(cyl.d);
+                    O = cyl.c + axis * la::dot(topo.pos[e.chain.front()] - cyl.c, axis);
+                    rad = cyl.r;
+                }
+            }
+            // Each section as (out from the axis, along it), signed: past the axis is negative.
+            const auto rz = [&](const vec3 &q, const vec3 &u) { const vec3 w = q - O; return vec2(la::dot(w, u), la::dot(w, axis)); };
+            const auto radial = [&](const vec3 &p) { const vec3 w = p - O; return unit(w - axis * la::dot(w, axis)); };
+            // Its section at both ends (where its points lie on the true arc; between them the volume fix moves
+            // them out): the same.
+            if (good && tool.sections.size() == tool.frames.size() && tool.sections.size() >= 2) {
+                const vec2 c0 = rz(tool.sections.front().centre, radial(tool.frames.front().p));
+                const vec2 c1 = rz(tool.sections.back().centre, radial(tool.frames.back().p));
+                good = la::length(c1 - c0) < 1e-6 * std::max(1.0, topo.size) && std::abs(tool.sections.back().r - tool.sections.front().r) < tol;
+            } else {
+                good = false;
+            }
+            if (!good) {
+                others.push_back(i);
+                continue;
+            }
+            // The outline (the tool's own, as its sweep had it) in the plane at the arc's start.
+            const vec3 u0 = radial(topo.pos[e.chain.front()]), u1 = radial(topo.pos[e.chain.back()]);
+            vec3 Z = axis;
+            if (la::dot(la::cross(u0, radial(topo.pos[e.chain[n / 2]])), Z) < 0)
+                Z = -Z;
+            const auto rzZ = [&](const vec3 &q, const vec3 &u) { const vec3 w = q - O; return vec2(la::dot(w, u), la::dot(w, Z)); };
+            const Frame &f0 = tool.frames.front();
+            const Section &x0 = tool.sections.front();
+            const std::vector<vec3> ring = outline(f0, x0, tool.out, tool.margin);
+            manifold::SimplePolygon poly;
+            for (const vec3 &q : ring)
+                poly.push_back(rzZ(q, radial(f0.p)));
+            double area = 0;
+            for (std::size_t k = 0; k < poly.size(); ++k)
+                area += la::cross(poly[k], poly[(k + 1) % poly.size()]);
+            if (area < 0)
+                std::reverse(poly.begin(), poly.end());
+            const double angle = std::atan2(la::dot(la::cross(u0, u1), Z), la::dot(u0, u1));
+            const double degrees = (angle > 1e-9 ? angle : angle + 2 * M_PI) * 180 / M_PI;
+            // As many steps as the arc's own (its points evenly spread round it), so the cut meets its facets.
+            int steps = int(n - 1);
+            for (std::size_t k = 1; k < n && steps > 0; ++k) {
+                const double a = std::acos(std::clamp(la::dot(radial(topo.pos[e.chain[k - 1]]), radial(topo.pos[e.chain[k]])), -1.0, 1.0));
+                if (std::abs(a - degrees * M_PI / 180 / (n - 1)) > 1e-6)
+                    steps = 0;
+            }
+            if (steps <= 0)
+                steps = std::max(2, roundSteps(degrees * M_PI / 180, rad + x0.r, topo.size));
+            const vec3 Y = la::cross(Z, u0);
+            const manifold::mat3x4 place(u0, Y, Z, O);
+            Manifold piece = Manifold::Revolve({poly}, steps, degrees);
+            // Each step moved out as far as the arc's own point there (Lite's volume fix moves an arc's inner points
+            // out a little; its ends stay on the true arc), so the turned round meets the wall's facets exactly.
+            if (steps == int(n - 1)) {
+                std::vector<double> grow(n, 1.0);
+                for (std::size_t k = 0; k < n; ++k) {
+                    const vec3 w = topo.pos[e.chain[k]] - O;
+                    grow[k] = la::length(w - axis * la::dot(w, axis)) / rad;
+                }
+                const double dPhi = degrees * M_PI / 180 / steps;
+                piece = piece.Warp([&](vec3 &v) {
+                    const double rho = std::hypot(v.x, v.y);
+                    if (rho <= 0)
+                        return;
+                    const long k = std::lround(std::atan2(v.y, v.x) / dPhi);
+                    if (k >= 0 && k < long(n))
+                        v.x *= grow[std::size_t(k)], v.y *= grow[std::size_t(k)];
+                });
+            }
+            piece = piece.Transform(place);
+            // Its ends carried a hundredth of the radius straight on into the rounds either side (so none meet face
+            // to face), the section as Revolve keeps it (the arc's side of the axis).
+            manifold::SimplePolygon kept;
+            for (std::size_t k = 0; k < poly.size(); ++k) {
+                const vec2 a = poly[k], b = poly[(k + 1) % poly.size()];
+                if (a.x >= 0)
+                    kept.push_back(a);
+                if ((a.x < 0) != (b.x < 0))
+                    kept.push_back(vec2(0, a.y + (b.y - a.y) * (0 - a.x) / (b.x - a.x)));
+            }
+            const double lap = 0.01 * x0.r;
+            std::vector<Manifold> parts{piece};
+            std::vector<Fit> fits;
+            {
+                Fit round;
+                std::vector<Fit> tf = turnedFits(ring, x0, true, O, Z, 96);
+                if (!tf.empty()) {
+                    const vec2 m = rzZ(x0.centre, radial(f0.p));
+                    if (std::abs(m.x) > 1e-9 * std::max(1.0, topo.size) && tf[0].surface.kind == Surface::Torus)
+                        tf[0].surface.R = m.x;   // signed: the tube's middle past the axis when negative
+                    fits = tf;
+                }
+            }
+            if (kept.size() >= 3 && lap > 0) {
+                for (const bool end : {false, true}) {
+                    const vec3 u = end ? u1 : u0;
+                    const vec3 t = end ? la::cross(Z, u1) : -la::cross(Z, u0);
+                    const Manifold slab = Manifold::Extrude({kept}, lap).Transform(manifold::mat3x4(u, Z, t, O));
+                    parts.push_back(slab.Volume() < 0 ? Manifold() : slab);
+                    // Its round lies on the straight round's cylinder there.
+                    const vec2 m = rzZ(x0.centre, u0);
+                    Fit cyl;
+                    cyl.surface.kind = Surface::Cylinder;
+                    cyl.surface.c = O + u * m.x + Z * m.y;
+                    cyl.surface.d = t;
+                    cyl.surface.r = x0.r;
+                    cyl.tol = 0.01 * x0.r + 1e-9;
+                    fits.push_back(cyl);
+                }
+            }
+            piece = Manifold::BatchBoolean(parts, manifold::OpType::Add);
+            if (piece.IsEmpty() || !(piece.Volume() > 0)) {
+                turnedAll = false;
+                continue;
+            }
+            turned.push_back({i, curves::tagFitted(piece, fits, true, "Fillet")});
+            turnedAny = true;
+        }
+        for (const std::size_t i : others) {
+            bool beside = false;
+            for (const auto &tp : turned)
+                for (const std::uint32_t v : {edges[tp.first].chain.front(), edges[tp.first].chain.back()})
+                    beside = beside || v == edges[i].chain.front() || v == edges[i].chain.back();
+            turnedAll = turnedAll && beside;
+        }
+        if (turnedAny && turnedAll) {
+            for (auto &[i, piece] : turned) {
+                tools[i].solid = std::move(piece);
+                tools[i].runOn = Manifold();
+                std::fprintf(stderr, "chamfer: Lite: edge %d: a round too big for its arc (radius %.4f): its section turned "
+                                     "round the arc's axis\n", edges[i].id, tools[i].sections.front().r);
+            }
+            continue;
+        }
+        struct Stop {
+            vec3 centre;
+            double r;
+            std::vector<vec3> arc;   // its round's points, a to b (as the swept run's last outline)
+            vec3 in;                 // the way into the run from there, by `lap`
+        };
+        // The corner reaches a little way into the runs (a hundredth of the radius, along each run), its ball piece
+        // with it, so it overlaps them there by just their own shape rather than meeting them face to face (faces
+        // meeting exactly leave a film of surface between them).
+        const double lapShare = 0.01;
+        std::vector<Stop> balls;                               // where a run of fitting balls stops: its last ball
+        std::vector<std::vector<vec3>> wedges;                 // the swallowed stretches, step by step: each hull's points
+        int swallowedEdges = 0;
+        for (const std::size_t i : chain) {
+            const Edge &e = edges[i];
+            Tool &tool = tools[i];
+            const std::vector<Spot> &sp = spots[i];
+            if (std::all_of(sp.begin(), sp.end(), [](const Spot &q) { return q.fits; }))
+                continue;
+            ++swallowedEdges;
+            const std::size_t n = sp.size();
+            const auto ring = [&](const Frame &fr, const Section &x) { return outline(fr, x, tool.out, tool.margin); };
+            // The frame and section where the balls stop fitting, between spot j (fits) and k (doesn't).
+            const auto edgeOf = [&](std::size_t j, std::size_t k, Frame &fr, Section &x) {
+                double lo = 0, hi = 1;
+                fr = sp[j].f;
+                x = sp[j].x;
+                for (int it = 0; it < 40; ++it) {
+                    const double mid = (lo + hi) / 2;
+                    const Frame m = between(sp[j].f, sp[k].f, mid);
+                    Section y;
+                    if (m.ok && sectionAt(m, e.spec, tool.steps, y) && fits(e, y, true)) {
+                        lo = mid;
+                        fr = m;
+                        x = y;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            };
+            std::vector<Manifold> kept;
+            std::size_t a = 0;
+            while (a < n) {
+                std::size_t b = a;
+                while (b + 1 < n && sp[b + 1].fits == sp[a].fits)
+                    ++b;
+                if (sp[a].fits) {
+                    // A run of fitting balls: swept as before (through the edge's own points), stopping square where
+                    // the balls stop fitting.
+                    std::vector<std::vector<vec3>> rings;
+                    std::vector<Section> runSecs;
+                    Frame fr;
+                    Section x;
+                    const auto stopHere = [&](const std::vector<vec3> &rg, const Section &y, const vec3 &in) {
+                        balls.push_back({y.centre, y.r, std::vector<vec3>(rg.begin(), rg.end() - 3), in * (lapShare * y.r)});
+                    };
+                    // Each run also carries on a little past where it stops (a fifth of the radius, straight on: there the
+                    // ball lies a fiftieth of its radius within it, more than its facets stand proud), so it takes nothing
+                    // the ball keeps, only the ball piece's facets where they stand proud of the run's own outline
+                    // (leaving no ledge where they meet).
+                    const double past = 0.2;
+                    const auto carried = [&](std::vector<vec3> rg, const vec3 &by) {
+                        for (vec3 &q : rg)
+                            q += by;
+                        return rg;
+                    };
+                    if (a > 0) {
+                        edgeOf(a, a - 1, fr, x);
+                        rings.push_back(carried(ring(fr, x), -fr.t * (past * x.r)));
+                        rings.push_back(ring(fr, x));
+                        runSecs.push_back(x);
+                        stopHere(rings.back(), x, fr.t);
+                    }
+                    for (std::size_t j = a; j <= b; ++j)
+                        if (sp[j].own >= 0 || (j == a && a == 0) || (j == b && b + 1 == n)) {
+                            rings.push_back(ring(sp[j].f, sp[j].x));
+                            runSecs.push_back(sp[j].x);
+                        }
+                    if (b + 1 < n) {
+                        edgeOf(b, b + 1, fr, x);
+                        rings.push_back(ring(fr, x));
+                        runSecs.push_back(x);
+                        stopHere(rings.back(), x, -fr.t);
+                        rings.push_back(carried(ring(fr, x), fr.t * (past * x.r)));
+                    }
+                    // At the edge's own ends it runs on and is trimmed as before (endStops), unless it stops square.
+                    std::vector<std::pair<vec3, double>> stops;
+                    const vec3 inner = (topo.pos[e.chain[(e.chain.size() - 1) / 2]] + topo.pos[e.chain[e.chain.size() / 2]]) / 2.0;
+                    double size = 1e-3;
+                    for (const Section &y : runSecs)
+                        size = std::max(size, y.size);
+                    if (a == 0 && !square[i][0]) {
+                        const auto st = endStops(topo, e, false, tool.frames.front().t, inner);
+                        if (!st.empty()) {
+                            std::vector<vec3> r0 = rings.front();
+                            for (vec3 &q : r0)
+                                q -= tool.frames.front().t * (3 * size);
+                            rings.insert(rings.begin(), r0);
+                            stops.insert(stops.end(), st.begin(), st.end());
+                        }
+                    }
+                    if (b + 1 == n && !square[i][1]) {
+                        const auto st = endStops(topo, e, true, tool.frames.back().t, inner);
+                        if (!st.empty()) {
+                            std::vector<vec3> r1 = rings.back();
+                            for (vec3 &q : r1)
+                                q += tool.frames.back().t * (3 * size);
+                            rings.push_back(r1);
+                            stops.insert(stops.end(), st.begin(), st.end());
+                        }
+                    }
+                    Manifold run = rings.size() >= 2 ? sweep(rings, false) : Manifold();
+                    for (const auto &[normal, offset] : stops)
+                        run = run.TrimByPlane(normal, offset);
+                    Fit cylinder;
+                    if (!run.IsEmpty() && straightRound(topo, e, runSecs, cylinder))
+                        run = curves::tagFitted(run, {cylinder}, true, "Fillet");
+                    if (!run.IsEmpty())
+                        kept.push_back(run);
+                } else {
+                    // A swallowed stretch: its wedge, step by step (each step the hull of the two outlines' corners,
+                    // never folded however the steps lie), from where the balls stopped to where they start again.
+                    std::vector<std::vector<vec3>> rings;
+                    Frame fr;
+                    Section x;
+                    const auto lapped = [&](std::vector<vec3> rg, const vec3 &by) {
+                        for (vec3 &q : rg)
+                            q += by;
+                        return rg;
+                    };
+                    if (a > 0) {
+                        edgeOf(a - 1, a, fr, x);
+                        rings.push_back(lapped(ring(fr, x), -fr.t * (lapShare * x.r)));
+                        rings.push_back(ring(fr, x));
+                    }
+                    for (std::size_t j = a; j <= b; ++j)
+                        rings.push_back(ring(sp[j].f, sp[j].x));
+                    if (b + 1 < n) {
+                        edgeOf(b + 1, b, fr, x);
+                        rings.push_back(ring(fr, x));
+                        rings.push_back(lapped(ring(fr, x), fr.t * (lapShare * x.r)));
+                    }
+                    const auto corners = [](const std::vector<vec3> &r) {
+                        const std::size_t m = r.size();   // a, the arc, b, out past b, behind the edge, out past a
+                        return std::vector<vec3>{r[0], r[m - 4], r[m - 3], r[m - 2], r[m - 1]};
+                    };
+                    for (std::size_t j = 0; j + 1 < rings.size(); ++j) {
+                        std::vector<vec3> pts = corners(rings[j]);
+                        const std::vector<vec3> next = corners(rings[j + 1]);
+                        pts.insert(pts.end(), next.begin(), next.end());
+                        wedges.push_back(pts);
+                    }
+                }
+                a = b + 1;
+            }
+            tool.solid = kept.empty() ? Manifold() : Manifold::BatchBoolean(kept, manifold::OpType::Add);
+            tool.runOn = Manifold();
+        }
+        // The swallowed corner: its wedges less a ball at each place the rounds stopped.
+        std::vector<Manifold> hulls;
+        for (const std::vector<vec3> &pts : wedges) {
+            const Manifold h = Manifold::Hull(pts);
+            if (!h.IsEmpty() && h.Volume() > 0)
+                hulls.push_back(h);
+        }
+        Manifold corner = hulls.empty() ? Manifold() : Manifold::BatchBoolean(hulls, manifold::OpType::Add);
+        std::vector<Fit> spheres;
+        if (!corner.IsEmpty() && !balls.empty()) {
+            // Rounds stopping at the same ball (two runs swallowed toward each other meet at one centre): the ball's
+            // piece between their last arcs, stepped across from one to the other as ballCorner steps its sides (so
+            // the arcs' own points are its edges and the runs meet it without a step); a lone stop: the whole ball.
+            std::vector<Manifold> round;
+            std::vector<char> used(balls.size(), 0);
+            for (std::size_t k = 0; k < balls.size(); ++k) {
+                if (used[k])
+                    continue;
+                used[k] = 1;
+                const Stop &A = balls[k];
+                // Each stop's lap: its outline's ball side carried straight on into its run (a slab of its own shape).
+                const auto lap = [](const Stop &S) {
+                    std::vector<vec3> slab{S.centre, S.centre + S.in};
+                    for (const vec3 &q : S.arc) {
+                        slab.push_back(q);
+                        slab.push_back(q + S.in);
+                    }
+                    return Manifold::Hull(slab);
+                };
+                std::vector<Manifold> laps{lap(A)};
+                std::vector<vec3> pts{A.centre};
+                pts.insert(pts.end(), A.arc.begin(), A.arc.end());
+                bool paired = false;
+                for (std::size_t q = k + 1; q < balls.size(); ++q) {
+                    const Stop &B = balls[q];
+                    if (used[q] || la::length(B.centre - A.centre) > 1e-3 * A.r || B.arc.size() != A.arc.size())
+                        continue;
+                    used[q] = 1;
+                    paired = true;
+                    laps.push_back(lap(B));
+                    std::vector<vec3> arcB = B.arc;
+                    if (la::length(A.arc.front() - arcB.front()) + la::length(A.arc.back() - arcB.back())
+                        > la::length(A.arc.front() - arcB.back()) + la::length(A.arc.back() - arcB.front()))
+                        std::reverse(arcB.begin(), arcB.end());
+                    for (std::size_t i = 0; i < A.arc.size(); ++i) {
+                        const vec3 da = A.arc[i] - A.centre, db = arcB[i] - A.centre;
+                        const double la_ = la::length(da), lb = la::length(db);
+                        const vec3 ua = da / la_, ub = db / lb;
+                        const double w = std::acos(std::clamp(la::dot(ua, ub), -1.0, 1.0));
+                        const int m = roundSteps(w, A.r, topo.size);
+                        for (int j = 1; j <= m; ++j) {
+                            const double t = double(j) / m;
+                            const vec3 u = w < 1e-9 ? ua : (ua * std::sin((1 - t) * w) + ub * std::sin(t * w)) / std::sin(w);
+                            if (j == m) {
+                                pts.push_back(arcB[i]);   // the other round's own point, exactly
+                                continue;
+                            }
+                            const double len = (i == 0 || i + 1 == A.arc.size()) ? A.r : la_ + (lb - la_) * t;
+                            pts.push_back(A.centre + u * len);
+                        }
+                    }
+                }
+                if (paired) {
+                    laps.push_back(Manifold::Hull(pts));
+                    round.push_back(Manifold::BatchBoolean(laps, manifold::OpType::Add));
+                } else {
+                    round.push_back(fairSphere(A.r, topo.size).Translate(A.centre));
+                }
+                spheres.push_back(sphereFit(A.centre, A.r));
+            }
+            corner = corner - Manifold::BatchBoolean(round, manifold::OpType::Add);
+            corner = curves::tagFitted(corner, spheres, true, "Fillet corner");
+        }
+        if (!corner.IsEmpty()) {
+            Tool &first = tools[chain.front()];
+            first.solid = first.solid.IsEmpty() ? corner : first.solid + corner;
+        }
+        std::fprintf(stderr, "chamfer: Lite: a chain of %zu round(s): %d of them swallowed in part where the ball can't fit beside "
+                             "the chain's other faces; %zu place(s) where the rounds stop, cut down to a ball there\n",
+                     chain.size(), swallowedEdges, balls.size());
+    }
+}
+
+// An added round carried on over a smaller one made before (2026-12-11, owner: "we want this to intelligently apply
+// them so that it blends them all together! Even if done at different times!"): where an added (inside) round ends
+// against an earlier, smaller added round lying in the same corner further on (a foot rounded R2, then the walls
+// beside it R2.54), the new round carries on along that corner over the earlier one, as it would have had both been
+// made at once (one round all along, the bigger filling the smaller). The corner it follows is where the floor and
+// the walls the earlier round joins would meet (worked out from their true surfaces, the earlier round taken away);
+// it runs as far as the earlier round does, into the next new round if one starts there. Each piece the earlier round
+// left (a stretch along a flat wall, round a post) is carried in one sweep. Nothing changes where no smaller earlier
+// round lies at an end.
+std::vector<Manifold> carryOver(const Topo &topo, const std::vector<Surface> &marks, const std::vector<Edge> &edges,
+                                std::vector<Tool> &tools, const std::vector<char> &ok) {
+    std::vector<Manifold> out;
+    if (marks.size() != topo.face.size())
+        return out;
+    const double size = std::max(1.0, topo.size), tol = 1e-9 * size;
+    const auto facet = [&](std::size_t k) {
+        const vec3 a = topo.pos[topo.tri[3 * k]], b = topo.pos[topo.tri[3 * k + 1]], c = topo.pos[topo.tri[3 * k + 2]];
+        return unit(la::cross(b - a, c - a));
+    };
+    std::map<std::uint32_t, std::vector<std::size_t>> trisOf;
+    for (std::size_t k = 0; k < topo.face.size(); ++k)
+        trisOf[topo.face[k]].push_back(k);
+    // Each line between two faces: its faces and whether they meet smoothly (their true normals within 2 degrees
+    // at its middle, each the way its facets face).
+    struct Line {
+        std::vector<std::uint64_t> pts;
+        std::uint32_t fa = 0, fb = 0;
+        bool smooth = false;
+    };
+    std::vector<Line> lines;
+    for (const auto &line : topo.edges) {
+        if (line.size() < 2)
+            continue;
+        const std::size_t m = (line.size() - 1) / 2;
+        const std::vector<std::size_t> tr = topo.trianglesOn(line[m], line[m + 1]);
+        if (tr.size() != 2 || topo.face[tr[0]] == topo.face[tr[1]])
+            continue;
+        Line l;
+        l.pts.assign(line.begin(), line.end());
+        l.fa = topo.face[tr[0]];
+        l.fb = topo.face[tr[1]];
+        const vec3 mid = (topo.pos[line[m]] + topo.pos[line[m + 1]]) / 2.0;
+        vec3 n[2];
+        for (int k = 0; k < 2; ++k) {
+            n[k] = facet(tr[std::size_t(k)]);
+            const Surface &mk = marks[tr[std::size_t(k)]];
+            vec3 tn;
+            if (mk.kind != Surface::Unknown && mk.off(mid, &tn) < 1e-3 * size && la::length(tn) > 1e-12)
+                n[k] = la::dot(tn, n[k]) < 0 ? -unit(tn) : unit(tn);
+        }
+        l.smooth = la::dot(n[0], n[1]) > kRunsOnDot;
+        lines.push_back(std::move(l));
+    }
+    const auto markOf = [&](std::uint32_t f) -> const Surface & { return marks[trisOf[f].front()]; };
+    // The nearest point to p on a polyline, and how far.
+    const auto nearestOn = [&](const std::vector<std::uint64_t> &pl, const vec3 &p, vec3 &at) {
+        double best = 1e300;
+        for (std::size_t k = 0; k + 1 < pl.size(); ++k) {
+            const vec3 a = topo.pos[pl[k]], b = topo.pos[pl[k + 1]], ab = b - a;
+            const double len2 = la::dot(ab, ab);
+            const double s = len2 > 0 ? std::clamp(la::dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+            const vec3 q = a + ab * s;
+            if (la::length(p - q) < best) {
+                best = la::length(p - q);
+                at = q;
+            }
+        }
+        return best;
+    };
+    // A face's outward normal at p: its true surface's, the way its nearest facet faces.
+    const auto normalAt = [&](std::uint32_t f, const vec3 &p) {
+        std::size_t best = trisOf[f].front();
+        double d = 1e300;
+        for (const std::size_t k : trisOf[f]) {
+            const vec3 c = (topo.pos[topo.tri[3 * k]] + topo.pos[topo.tri[3 * k + 1]] + topo.pos[topo.tri[3 * k + 2]]) / 3.0;
+            if (la::length(c - p) < d) {
+                d = la::length(c - p);
+                best = k;
+            }
+        }
+        vec3 n = facet(best), tn;
+        if (marks[best].kind != Surface::Unknown && marks[best].off(p, &tn) < 1e-3 * size && la::length(tn) > 1e-12)
+            n = la::dot(tn, n) < 0 ? -unit(tn) : unit(tn);
+        return n;
+    };
+    std::set<std::uint32_t> used;   // earlier rounds already carried over (from the round at its other end)
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        const Edge &e = edges[i];
+        if (!ok[i] || tools[i].cut || !tools[i].swept || e.closed || !rounds(e.spec.kind) || e.spec.kind == 4)
+            continue;
+        const double R = e.spec.d1;
+        for (const bool last : {false, true}) {
+            const vec3 P = topo.pos[last ? e.chain.back() : e.chain.front()];
+            for (const std::uint32_t F : {e.f1, e.f2}) {
+                const std::uint32_t W = F == e.f1 ? e.f2 : e.f1;
+                const Surface &floorMark = markOf(F);
+                if (floorMark.kind == Surface::Unknown)
+                    continue;
+                const auto isFloor = [&](std::uint32_t f) { return f == F || markOf(f).same(floorMark, tol * 100); };
+                // The earlier round: a curved face meeting the floor smoothly, its line there passing nearest P.
+                std::uint32_t seed = 0;
+                bool found = false;
+                double bestD = 1.5 * R;
+                for (const Line &l : lines) {
+                    if (!l.smooth || isFloor(l.fa) == isFloor(l.fb))
+                        continue;
+                    const std::uint32_t h = isFloor(l.fa) ? l.fb : l.fa;
+                    if (h == W || !markOf(h).curved() || used.count(h))
+                        continue;
+                    vec3 q;
+                    const double d = nearestOn(l.pts, P, q);
+                    if (d < bestD) {
+                        bestD = d;
+                        seed = h;
+                        found = true;
+                    }
+                }
+                if (!found)
+                    continue;
+                // All of it: the curved faces joined to it that also meet the floor smoothly (an earlier corner patch
+                // may meet the round beside it, or the post it wraps, at an angle).
+                const auto touchesFloor = [&](std::uint32_t f) {
+                    for (const Line &l : lines)
+                        if (l.smooth && ((l.fa == f && isFloor(l.fb)) || (l.fb == f && isFloor(l.fa))))
+                            return true;
+                    return false;
+                };
+                std::set<std::uint32_t> H{seed};
+                std::vector<std::uint32_t> todo{seed};
+                while (!todo.empty()) {
+                    const std::uint32_t h = todo.back();
+                    todo.pop_back();
+                    for (const Line &l : lines) {
+                        if (l.fa != h && l.fb != h)
+                            continue;
+                        const std::uint32_t g = l.fa == h ? l.fb : l.fa;
+                        if (H.count(g) || isFloor(g) || g == W || !markOf(g).curved() || !touchesFloor(g))
+                            continue;
+                        H.insert(g);
+                        todo.push_back(g);
+                    }
+                }
+                // An added round only (its centre of curve outside the body: on a cylinder, ball or ring the side its
+                // facets face); a round cut into the body (a post's rounded corner standing on the floor) is a wall.
+                bool added = true;
+                for (const std::uint32_t h : H) {
+                    const Surface &mk = markOf(h);
+                    if (mk.kind != Surface::Cylinder && mk.kind != Surface::Sphere && mk.kind != Surface::Torus)
+                        continue;
+                    const std::size_t k = trisOf[h].front();
+                    const vec3 q = (topo.pos[topo.tri[3 * k]] + topo.pos[topo.tri[3 * k + 1]] + topo.pos[topo.tri[3 * k + 2]]) / 3.0;
+                    const vec3 v = q - mk.c;
+                    vec3 centre = mk.c;
+                    if (mk.kind == Surface::Cylinder) {
+                        centre = mk.c + mk.d * la::dot(v, mk.d);
+                    } else if (mk.kind == Surface::Torus) {
+                        const vec3 radial = v - mk.d * la::dot(v, mk.d);
+                        if (la::length(radial) > 1e-12)
+                            centre = mk.c + unit(radial) * mk.R;
+                    }
+                    added = added && la::dot(centre - q, facet(k)) > 0;
+                }
+                if (!added)
+                    continue;
+                // Its lines on the floor, and on the walls (in order, from P's end): the corner it hides is where the
+                // floor and those walls meet, each wall line's points put on both (Newton steps).
+                std::vector<const Line *> onFloor, onWall;
+                for (const Line &l : lines) {
+                    const bool ha = H.count(l.fa) > 0, hb = H.count(l.fb) > 0;
+                    if (ha == hb)
+                        continue;
+                    const std::uint32_t g = ha ? l.fb : l.fa;
+                    if (isFloor(g)) {
+                        if (l.smooth)
+                            onFloor.push_back(&l);
+                    } else if (g != W) {
+                        onWall.push_back(&l);
+                    }
+                }
+                if (onFloor.empty() || onWall.empty())
+                    continue;
+                std::vector<vec3> pts;                 // the hidden corner, from P on
+                std::vector<std::uint32_t> wallOf;     // each point's wall
+                bool good = true;
+                {
+                    std::vector<char> taken(onWall.size(), 0);
+                    vec3 end = P;
+                    for (std::size_t k0 = 0; k0 < onWall.size() && good; ++k0) {
+                        std::size_t pick = onWall.size();
+                        bool flip = false;
+                        double d = pts.empty() ? 1.5 * R : 1e-3 * R;
+                        for (std::size_t k = 0; k < onWall.size(); ++k) {
+                            if (taken[k])
+                                continue;
+                            const Line &l = *onWall[k];
+                            // From P: the wall line's end on the floor (its corner) is where it starts.
+                            const auto from = [&](const vec3 &q) {
+                                if (!pts.empty())
+                                    return la::length(q - end);
+                                vec3 c = q;
+                                return curves::cornerOf(floorMark, markOf(H.count(l.fa) ? l.fb : l.fa), floorMark, c, tol, 2 * R) ? la::length(c - P)
+                                                                                                                                  : la::length(q - P);
+                            };
+                            const double da = from(topo.pos[l.pts.front()]), db = from(topo.pos[l.pts.back()]);
+                            if (da < d) {
+                                d = da;
+                                pick = k;
+                                flip = false;
+                            }
+                            if (db < d) {
+                                d = db;
+                                pick = k;
+                                flip = true;
+                            }
+                        }
+                        if (pick == onWall.size())
+                            break;
+                        taken[pick] = 1;
+                        const Line &l = *onWall[pick];
+                        const std::uint32_t g = H.count(l.fa) ? l.fb : l.fa;
+                        std::vector<vec3> chain;
+                        for (const std::uint64_t v : l.pts)
+                            chain.push_back(topo.pos[v]);
+                        if (flip)
+                            std::reverse(chain.begin(), chain.end());
+                        end = chain.back();
+                        std::vector<vec3> on = curves::edgeExact(floorMark, markOf(g), chain, 0.25 * R, 1e-7 * size);
+                        // A wall standing square on a flat floor (a post's side or its rounded corner): the wall's own
+                        // points dropped to the floor, as its facets stand (so the round meets them, its points moved
+                        // out as the wall's are by the volume fix, as a round along an edge is made from its points).
+                        {
+                            const Surface &w = markOf(g);
+                            const vec3 nF = unit(floorMark.d);
+                            const bool upright = floorMark.kind == Surface::Plane
+                                                 && ((w.kind == Surface::Plane && std::abs(la::dot(unit(w.d), nF)) < 1e-9)
+                                                     || (w.kind == Surface::Cylinder && std::abs(la::dot(unit(w.d), nF)) > 1 - 1e-9));
+                            if (upright && on.size() >= 2 && chain.size() >= 2) {
+                                std::vector<vec3> dropped;
+                                for (const vec3 &v : chain)
+                                    dropped.push_back(v - nF * la::dot(v - floorMark.c, nF));
+                                if (la::length(dropped.front() - on.front()) < 1e-6 * size && la::length(dropped.back() - on.back()) < 1e-6 * size)
+                                    on = dropped;
+                            }
+                        }
+                        if (on.size() < 2) {
+                            good = false;
+                            break;
+                        }
+                        for (std::size_t k = pts.empty() ? 0 : 1; k < on.size(); ++k) {
+                            pts.push_back(on[k]);
+                            wallOf.push_back(g);
+                        }
+                    }
+                }
+                // Only where it carries straight on (the corner turning no more than 5 degrees at P): where it turns
+                // a corner there, the rounds meet as rounds always meet at a corner, as before.
+                if (good && pts.size() >= 2) {
+                    // The corner's way at P: square to both the floor and the wall there.
+                    vec3 t0 = unit(la::cross(normalAt(F, pts[0]), normalAt(wallOf[0], pts[0])));
+                    if (la::dot(t0, pts[1] - pts[0]) < 0)
+                        t0 = -t0;
+                    const vec3 tEnd = unit(last ? tools[i].frames.back().t : -tools[i].frames.front().t);
+                    if (!(la::dot(t0, tEnd) > std::cos(5 * M_PI / 180)))
+                        continue;
+                }
+                if (!good || pts.size() < 2 || la::length(pts.front() - P) > 1e-3 * R) {
+                    std::fprintf(stderr, "chamfer: Lite: edge %d: the smaller round made before beyond its end couldn't be followed "
+                                         "(where its floor and walls meet isn't found); this round stops there\n", e.id);
+                    continue;
+                }
+                std::vector<std::vector<vec3>> rings;
+                std::vector<Section> secs;
+                std::vector<Frame> frames;
+                double rOld = 0;
+                bool inside = true;
+                // Its way along: at its ends the rounds' own (it leaves this one, and joins the next, smoothly), so the
+                // sections meet theirs square on; between, across the points either side.
+                const vec3 tFrom = last ? tools[i].frames.back().t : -tools[i].frames.front().t;
+                vec3 tTo(0, 0, 0);
+                for (std::size_t j = 0; j < edges.size(); ++j) {
+                    if (j == i || !ok[j] || tools[j].cut || !tools[j].swept || edges[j].closed)
+                        continue;
+                    if (la::length(topo.pos[edges[j].chain.front()] - pts.back()) < 1e-6 * size)
+                        tTo = tools[j].frames.front().t;
+                    else if (la::length(topo.pos[edges[j].chain.back()] - pts.back()) < 1e-6 * size)
+                        tTo = -tools[j].frames.back().t;
+                }
+                for (std::size_t k = 0; k < pts.size() && good; ++k) {
+                    const vec3 p = pts[k];
+                    vec3 t = unit(pts[std::min(k + 1, pts.size() - 1)] - pts[k == 0 ? 0 : k - 1]);
+                    if (k == 0 && la::dot(tFrom, t) > 0.5)
+                        t = unit(tFrom);
+                    if (k + 1 == pts.size() && la::dot(tTo, t) > 0.5)
+                        t = unit(tTo);
+                    const std::uint32_t g = wallOf[k];
+                    Frame f;
+                    f.p = p;
+                    f.t = t;
+                    f.n1 = normalAt(g, p);
+                    f.n2 = normalAt(F, p);
+                    f.u1 = unit(la::cross(t, f.n1));
+                    if (la::dot(f.u1, f.n2) < 0)
+                        f.u1 = -f.u1;
+                    f.u2 = unit(la::cross(t, f.n2));
+                    if (la::dot(f.u2, f.n1) < 0)
+                        f.u2 = -f.u2;
+                    f.ok = la::length(t) > 0;
+                    Section x;
+                    if (!f.ok || !sectionAt(f, e.spec, tools[i].steps, x)) {
+                        good = false;
+                        break;
+                    }
+                    // How big the earlier round is here: its line on the floor, how far out from the corner.
+                    vec3 a = p;
+                    double reach = 1e300;
+                    for (const Line *l : onFloor) {
+                        vec3 q;
+                        const double dd = nearestOn(l->pts, p, q);
+                        if (dd < reach) {
+                            reach = dd;
+                            a = q;
+                        }
+                    }
+                    const double phi = std::acos(std::clamp(la::dot(f.u1, f.u2), -1.0, 1.0));
+                    if (reach < 1e300 && reach * std::tan(phi / 2) > rOld) {
+                        rOld = reach * std::tan(phi / 2);
+                        inside = la::dot(f.n1, a - p) > 0;   // its line on the floor out in front of the wall
+                    }
+                    frames.push_back(f);
+                    secs.push_back(x);
+                    rings.push_back(outline(f, x, -1, tools[i].margin));
+                }
+                if (!good || rings.size() < 2) {
+                    std::fprintf(stderr, "chamfer: Lite: edge %d: the smaller round made before beyond its end couldn't be followed "
+                                         "(no round fits where its floor and walls meet); this round stops there\n", e.id);
+                    continue;
+                }
+                if (!inside || !(rOld < R * (1 - 1e-6)))
+                    continue;   // not an added round, or not smaller: this round stops at it, as before
+                // Overlapping the round it carries on from by a hundredth of the radius (and the next new round, if one
+                // starts at the far end), not meeting it face to face.
+                const double lap = 0.01 * R;
+                {
+                    std::vector<vec3> r0 = rings.front();
+                    for (vec3 &q : r0)
+                        q -= frames.front().t * lap;
+                    rings.insert(rings.begin(), r0);
+                }
+                const vec3 farEnd = frames.back().p;
+                for (std::size_t j = 0; j < edges.size(); ++j)
+                    if (j != i && ok[j] && !tools[j].cut && !edges[j].closed
+                        && (la::length(topo.pos[edges[j].chain.front()] - farEnd) < 1e-6 * size
+                            || la::length(topo.pos[edges[j].chain.back()] - farEnd) < 1e-6 * size)) {
+                        std::vector<vec3> r1 = rings.back();
+                        for (vec3 &q : r1)
+                            q += frames.back().t * lap;
+                        rings.push_back(r1);
+                        break;
+                    }
+                Manifold piece = sweep(rings, false);
+                if (piece.IsEmpty())
+                    continue;
+                // Marked by the walls' true surfaces: along a flat wall a cylinder, round a rounded post a torus about the
+                // post's axis (2026-12-16: fitted through three of its centres, the corner's ends came out as false big
+                // rings, strips of their own on the straight round).
+                std::vector<Fit> fits;
+                {
+                    const vec3 nF = unit(floorMark.d);
+                    std::set<std::uint32_t> walls(wallOf.begin(), wallOf.end());
+                    for (const std::uint32_t g : walls) {
+                        const Surface &w = markOf(g);
+                        std::size_t k = 0;
+                        while (k < wallOf.size() && wallOf[k] != g)
+                            ++k;
+                        if (k == wallOf.size() || floorMark.kind != Surface::Plane)
+                            continue;
+                        const vec3 p = pts[k];
+                        vec3 nw = normalAt(g, p);
+                        Fit fit;
+                        fit.tol = 0.01 * R + 1e-9;
+                        if (w.kind == Surface::Plane && std::abs(la::dot(unit(w.d), nF)) < 1e-9) {
+                            nw = la::dot(nw, unit(w.d)) > 0 ? unit(w.d) : -unit(w.d);
+                            fit.surface.kind = Surface::Cylinder;
+                            fit.surface.c = p + nw * R + nF * R;
+                            fit.surface.d = unit(la::cross(nw, nF));
+                            fit.surface.r = R;
+                        } else if (w.kind == Surface::Cylinder && std::abs(la::dot(unit(w.d), nF)) > 1 - 1e-9) {
+                            const vec3 ax = unit(w.d);
+                            const vec3 foot = w.c + ax * la::dot(p - w.c, ax);
+                            const vec3 out = unit(p - foot);
+                            fit.surface.kind = Surface::Torus;
+                            fit.surface.c = foot + nF * R;
+                            fit.surface.d = ax;
+                            fit.surface.R = w.r + (la::dot(nw, out) > 0 ? R : -R);
+                            fit.surface.r = R;
+                        } else {
+                            continue;
+                        }
+                        fits.push_back(fit);
+                    }
+                }
+                piece = curves::tagFitted(piece, fits, true, "Fillet");
+                out.push_back(piece);
+                // The round it carries on from now stops square there (its run on, straight past the end, would stand
+                // proud where the corner turns, round a post).
+                {
+                    const vec3 away = la::dot(frames.front().t, last ? tools[i].frames.back().t : -tools[i].frames.front().t) > 0
+                                          ? frames.front().t : -frames.front().t;
+                    tools[i].solid = tools[i].solid.TrimByPlane(-away, la::dot(-away, P));
+                }
+                used.insert(H.begin(), H.end());
+                std::fprintf(stderr, "chamfer: Lite: edge %d: carried on over a smaller round made before (radius %.4f under %.4f), "
+                                     "%zu face(s) of it, %zu points along\n", e.id, rOld, R, H.size(), pts.size());
+                break;
+            }
+        }
+    }
+    return out;
 }
 
 // A point's axis: the way out of it making the same angle with every face round it (n . n_i = 1, least squares,
@@ -1196,6 +2379,32 @@ bool hollow(const Topo &t, int id) {
     return f.ok && la::dot(f.u2, f.n1) > 1e-3;
 }
 
+// Each open edge's ends (front, back) where another of `list` carries straight on (leaving that corner the opposite
+// way, within 5 degrees, as tangentChain): the two tools share one section there, so the end stops square across
+// at its last point, not run on and trimmed by the faces beyond (2026-12-11, the owner's every-face Fillet: a round
+// along a step's foot ran on into an OpenCascade corner patch, and trimmed by that curved patch's facet planes it
+// stuck out of the body).
+std::vector<std::array<bool, 2>> smoothEnds(const Topo &topo, const std::vector<Edge> &list) {
+    std::vector<std::array<bool, 2>> out(list.size(), {false, false});
+    const double smooth = std::cos(5 * M_PI / 180);
+    const auto leaving = [&](const Edge &e, bool last) {
+        const std::size_t n = e.chain.size();
+        return last ? unit(topo.pos[e.chain[n - 2]] - topo.pos[e.chain[n - 1]]) : unit(topo.pos[e.chain[1]] - topo.pos[e.chain[0]]);
+    };
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, bool>>> at;
+    for (std::size_t i = 0; i < list.size(); ++i)
+        if (!list[i].closed && list[i].chain.size() >= 2) {
+            at[list[i].chain.front()].push_back({i, false});
+            at[list[i].chain.back()].push_back({i, true});
+        }
+    for (const auto &[v, ends] : at)
+        for (const auto &[i, last] : ends)
+            for (const auto &[j, lastJ] : ends)
+                if (j != i && la::dot(leaving(list[i], last), leaving(list[j], lastJ)) < -smooth)
+                    out[i][last ? 1 : 0] = true;
+    return out;
+}
+
 // Added rounds meeting cut ones (a boss's foot rounded with its upright edges): made on the body the cuts left, along
 // the edge there, which now runs on round each cut corner (OpenCascade's foot round follows the upright's round or
 // bevel). Each added edge found again by its own lines, then followed on along hollow edges between the same face
@@ -1371,14 +2580,15 @@ std::vector<Manifold> footAfterCuts(const Manifold &cutBody, const Topo &before,
         }
     }
     std::vector<Tool> made(again.size());
+    const std::vector<std::array<bool, 2>> smoothAgain = smoothEnds(after, again);
     std::vector<std::string> whys(again.size());
     std::vector<char> good(again.size(), 0);
     tbb::parallel_for(std::size_t(0), again.size(), [&](std::size_t i) {
         if (patch && grown[i])
             return;
-        std::array<bool, 2> square{false, false};
+        std::array<bool, 2> square = smoothAgain[i];
         if (patch && !again[i].closed)
-            square = {grownAt.count(again[i].chain.front()) > 0, grownAt.count(again[i].chain.back()) > 0};
+            square = {square[0] || grownAt.count(again[i].chain.front()) > 0, square[1] || grownAt.count(again[i].chain.back()) > 0};
         good[i] = edgeTool(after, again[i], made[i], whys[i], square, &afterMarks) && !made[i].cut;
         if (good[i])
             made[i].solid.NumTri();
@@ -1717,6 +2927,175 @@ Manifold swapBlendCorners(const Manifold &made, const std::vector<BlendCorner> &
 
 } // namespace
 
+// Where an OpenCascade corner was swapped in (chamfer below), the box's sides leave hair-thin strips where the edges'
+// own rounds and OpenCascade's meet (each drawn with facets of its own): triangles lying on a box side that are no
+// face of the body as it was (unmarked, or a plane the body had none on). Each takes the surface of the triangle
+// beside it, so the round, the plane or the corner patch runs on across the seam as one face (the strip is within
+// the facets' sag of it). Every other mark kept; the body unchanged where nothing lies on a box side.
+Manifold boxSeams(const Manifold &made, const std::vector<std::pair<vec3, double>> &boxes, const std::vector<Surface> &before) {
+    // The marks in the body's own order (by shape), then laid on the one-shape copy's order by each triangle's corners
+    // (the same points; a copy lists its triangles in an order of its own).
+    const std::vector<Surface> byShape = curves::surfacesOf(made);
+    const manifold::MeshGL64 was = made.GetMeshGL64();
+    const Manifold own = made.AsOriginal();
+    const manifold::MeshGL64 gl = own.GetMeshGL64();
+    const std::size_t nt = gl.NumTri();
+    const auto triKey = [](const manifold::MeshGL64 &g, std::size_t t) {
+        std::array<std::array<double, 3>, 3> p;
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k)
+                p[std::size_t(j)][std::size_t(k)] = g.vertProperties[g.triVerts[3 * t + std::size_t(j)] * g.numProp + std::size_t(k)];
+        const int first = int(std::min_element(p.begin(), p.end()) - p.begin());
+        std::string key;
+        for (int j = 0; j < 3; ++j)
+            key.append(reinterpret_cast<const char *>(p[std::size_t((first + j) % 3)].data()), 3 * sizeof(double));
+        return key;
+    };
+    std::unordered_map<std::string, std::uint32_t> wasAt;
+    wasAt.reserve(was.NumTri());
+    for (std::size_t t = 0; t < was.NumTri(); ++t)
+        wasAt.emplace(triKey(was, t), std::uint32_t(t));
+    std::vector<Surface> marks(nt);
+    std::size_t lost = 0;
+    for (std::size_t t = 0; t < nt; ++t) {
+        const auto it = wasAt.find(triKey(gl, t));
+        if (it != wasAt.end() && it->second < byShape.size())
+            marks[t] = byShape[it->second];
+        else
+            ++lost;
+    }
+    if (byShape.size() != was.NumTri() || lost) {
+        std::fprintf(stderr, "lite: fillet: corner seams left as they are (%zu of %zu triangles not found again)\n", lost, nt);
+        return made;
+    }
+    std::vector<Surface> planes;   // the body's own planes, as it was
+    for (const Surface &m : before)
+        if (m.kind == Surface::Plane && std::none_of(planes.begin(), planes.end(), [&](const Surface &q) { return q.same(m, 1e-7); }))
+            planes.push_back(m);
+    const auto pos = [&](std::uint64_t v) {
+        return vec3(gl.vertProperties[v * gl.numProp], gl.vertProperties[v * gl.numProp + 1], gl.vertProperties[v * gl.numProp + 2]);
+    };
+    constexpr std::uint32_t kNone = 0x7fffffffu;
+    curves::Table table;
+    std::vector<std::uint32_t> rowOf(nt, kNone);
+    std::vector<char> seam(nt, 0);
+    std::unordered_map<std::string, std::uint32_t> rowByKey;
+    std::size_t seams = 0;
+    for (std::size_t t = 0; t < nt; ++t) {
+        const Surface &m = marks[t];
+        if (m.kind != Surface::Unknown) {
+            // Rows by their exact bytes first (a face's triangles carry the same copy), the table's own match after.
+            std::string k(1, char(m.kind));
+            for (const double x : {m.c.x, m.c.y, m.c.z, m.d.x, m.d.y, m.d.z, m.r, m.R, m.half, m.e.x, m.e.y, m.e.z, m.lead, m.a.x, m.a.y, m.t.x, m.t.y})
+                k.append(reinterpret_cast<const char *>(&x), sizeof x);
+            for (const void *q : {static_cast<const void *>(m.curve.get()), static_cast<const void *>(m.blend.get()), static_cast<const void *>(m.spline.get())})
+                k.append(reinterpret_cast<const char *>(&q), sizeof q);
+            const auto [it, added] = rowByKey.emplace(std::move(k), 0u);
+            if (added)
+                it->second = table.add(m);
+            rowOf[t] = it->second;
+        }
+        const bool foreign = m.kind == Surface::Unknown
+                          || (m.kind == Surface::Plane && std::none_of(planes.begin(), planes.end(), [&](const Surface &q) { return q.same(m, 1e-7); }));
+        if (!foreign)
+            continue;
+        const vec3 p[3] = {pos(gl.triVerts[3 * t]), pos(gl.triVerts[3 * t + 1]), pos(gl.triVerts[3 * t + 2])};
+        for (const auto &[c, half] : boxes) {
+            for (int axis = 0; axis < 3 && !seam[t]; ++axis)
+                for (const double side : {c[axis] - half, c[axis] + half}) {
+                    const double eps = 1e-6 * (1 + std::abs(side));
+                    if (std::abs(p[0][axis] - side) < eps && std::abs(p[1][axis] - side) < eps && std::abs(p[2][axis] - side) < eps)
+                        seam[t] = 1;
+                }
+            if (seam[t])
+                break;
+        }
+        seams += seam[t];
+    }
+    if (!seams)
+        return made;
+    // Neighbours across each shared line (the mesh is closed: two triangles a line).
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> byLine;
+    const auto key = [](std::uint64_t a, std::uint64_t b) { return a < b ? (a << 32) | b : (b << 32) | a; };
+    for (std::size_t t = 0; t < nt; ++t)
+        for (int j = 0; j < 3; ++j)
+            byLine[key(gl.triVerts[3 * t + std::size_t(j)], gl.triVerts[3 * t + std::size_t((j + 1) % 3)])].push_back(std::uint32_t(t));
+    std::size_t taken = 0;
+    for (bool again = true; again;) {
+        again = false;
+        for (std::size_t t = 0; t < nt; ++t) {
+            if (!seam[t])
+                continue;
+            for (int j = 0; j < 3 && seam[t]; ++j)
+                for (const std::uint32_t o : byLine[key(gl.triVerts[3 * t + std::size_t(j)], gl.triVerts[3 * t + std::size_t((j + 1) % 3)])])
+                    if (o != t && !seam[o] && rowOf[o] != kNone) {
+                        rowOf[t] = rowOf[o], seam[t] = 0, again = true, ++taken;
+                        break;
+                    }
+        }
+    }
+    std::fprintf(stderr, "lite: fillet: %zu triangle(s) on the corner boxes' sides, %zu joined to the face beside\n", seams, taken);
+    return curves::tagged(own, std::move(table), rowOf, "Fillet corner seams");
+}
+
+// An edge whose two faces meet smoothly: along it their true surfaces share the tangent plane (within 0.5 degree) and
+// the faces lie the same way out. Nothing to round or bevel there: OpenCascade leaves such an edge as it is, and the
+// facets beside it (a few degrees apart where a curved face is drawn in steps) would aim a tool's section anywhere
+// (2026-12-11, the owner's every-face Fillet on a stepped box: rounds jutting out sideways at the seams of the
+// corner patches the first Fillet made). Faces without a true surface (Unknown) are judged by their edges as before.
+// A patch's foot this unevenly spread (shorter slope a tenth of the longer) is at a pinched point (Patch::spread).
+constexpr double kPinched = 0.1;
+
+bool smoothEdge(const Topo &topo, const std::vector<Surface> &marks, const Edge &e) {
+    const std::size_t n = e.chain.size(), segs = e.closed ? n : n - 1;
+    if (segs == 0)
+        return false;
+    const double same = std::cos(0.5 * M_PI / 180), onTol = 1e-5 * std::max(1.0, topo.size);
+    std::size_t read = 0;
+    for (std::size_t s = 0; s < segs; ++s) {
+        if (e.t1[s] >= marks.size() || e.t2[s] >= marks.size())
+            return false;
+        const Surface &a = marks[e.t1[s]], &b = marks[e.t2[s]];
+        if (a.kind == Surface::Unknown || b.kind == Surface::Unknown)
+            return false;
+        const vec3 p = (topo.pos[e.chain[s]] + topo.pos[e.chain[(s + 1) % n]]) * 0.5;
+        vec3 na, nb;
+        // A spline patch's foot is found by search; beside a pinched corner it may settle off the patch: that point
+        // says nothing (as trueFrame's reach), the others decide.
+        const auto reach = [&](const Surface &m) { return m.kind == Surface::Spline && m.spline ? std::max(onTol, 1e-3 * m.spline->size) : onTol; };
+        if (a.off(p, &na) > reach(a) || b.off(p, &nb) > reach(b) || !(la::length(na) > 1e-12) || !(la::length(nb) > 1e-12))
+            continue;
+        // A spline patch is OpenCascade's fit to its rolling-ball surface, true to its edge within the fit's
+        // tolerance: 2 degrees off the face it leaves where it spreads evenly, more toward a pinched point (one side
+        // shrunk to a point, as corner patches have), where the fit's normal is held by ever less of the patch: 2
+        // degrees over the spread (Patch::spread), at most 10. Pinched harder than kPinched, the normal there is
+        // noise and the point is passed over.
+        double spread = 1;
+        if (a.kind == Surface::Spline && a.spline)
+            spread = std::min(spread, a.spline->spread({p.x, p.y, p.z}));
+        if (b.kind == Surface::Spline && b.spline)
+            spread = std::min(spread, b.spline->spread({p.x, p.y, p.z}));
+        if (spread < kPinched)
+            continue;
+        const bool fit = a.kind == Surface::Spline || b.kind == Surface::Spline;
+        const double allowed = fit ? std::cos(std::min(10.0, 2.0 / spread) * M_PI / 180) : same;
+        if (std::abs(la::dot(unit(na), unit(nb))) < allowed)
+            return false;
+        // The same way out: a spline patch knows its own outside; otherwise the facets say (a knife edge is not smooth).
+        const vec3 oa = a.kind == Surface::Spline ? unit(na) : topo.normal[e.t1[s]], ob = b.kind == Surface::Spline ? unit(nb) : topo.normal[e.t2[s]];
+        if (a.kind == Surface::Spline || b.kind == Surface::Spline) {
+            const vec3 ta = a.kind == Surface::Spline ? oa : (la::dot(unit(na), oa) < 0 ? -unit(na) : unit(na));
+            const vec3 tb = b.kind == Surface::Spline ? ob : (la::dot(unit(nb), ob) < 0 ? -unit(nb) : unit(nb));
+            if (la::dot(ta, tb) <= 0)
+                return false;
+        } else if (la::dot(oa, ob) <= 0) {
+            return false;
+        }
+        ++read;
+    }
+    return read * 2 >= segs;   // most of the edge read, all of it smooth
+}
+
 Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<ChamferEdge> &all, ChamferCorner corner,
                  ChamferReport &report, std::string &why) {
     const auto began = std::chrono::steady_clock::now();
@@ -1724,6 +3103,8 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
     std::vector<Edge> edges;
     std::vector<ChamferEdge> points;
     const bool round = !all.empty() && rounds(all.front().kind);
+    // The body's true surfaces, a row per triangle (smooth edges below, the seams of OpenCascade's corners).
+    const std::vector<Surface> bodyMarks = marksOf(body, topo);
     for (const ChamferEdge &c : all) {
         if (c.point >= 0) {
             if (!(c.d1 > 0)) {
@@ -1742,6 +3123,11 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
         e.spec = c;
         if (!readEdge(topo, c.edge, e)) {
             report.skipped.push_back(c.edge);
+            continue;
+        }
+        if (smoothEdge(topo, bodyMarks, e)) {
+            std::fprintf(stderr, "chamfer: Lite: edge %d: its two faces meet smoothly (one surface runs on into the other), nothing to %s there; "
+                                 "left as it is, as OpenCascade does\n", c.edge, round ? "fillet" : "chamfer");
             continue;
         }
         edges.push_back(std::move(e));
@@ -1782,7 +3168,7 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
         last = now;
     };
     stage("checked");
-    const std::vector<Surface> bodyMarks = marksOf(body, topo);
+    const std::vector<std::array<bool, 2>> smoothAt = smoothEnds(topo, edges);
     tbb::task_arena(cores).execute([&] {
         std::vector<Manifold> cuts, fills;
         std::map<int, const Edge *> byId;
@@ -1794,14 +3180,28 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
         tbb::parallel_for(std::size_t(0), edges.size(), [&](std::size_t i) {
             if (stopAsked())
                 return;
-            ok[i] = edgeTool(topo, edges[i], tools[i], whys[i], {false, false}, &bodyMarks);
+            ok[i] = edgeTool(topo, edges[i], tools[i], whys[i], smoothAt[i], &bodyMarks);
             if (ok[i])
                 tools[i].solid.NumTri();   // made here, beside the others, not later one after another
         });
         if (stopAsked())
             return;
+        if (round)
+            swallowRounds(topo, bodyMarks, edges, tools, ok, smoothAt);
+        std::vector<Manifold> carried = round ? carryOver(topo, bodyMarks, edges, tools, ok) : std::vector<Manifold>{};
         for (std::size_t i = 0; i < edges.size(); ++i) {
             const Edge &e = edges[i];
+            if (ok[i] && tools[i].solid.IsEmpty()) {
+                done.push_back(e.id);   // swallowed whole: the chain's corner stands in for it
+                byId[e.id] = &e;
+                cutById[e.id] = tools[i].cut;
+                continue;
+            }
+            if (!ok[i] && whys[i] == kRunsOn) {
+                std::fprintf(stderr, "chamfer: Lite: edge %d: its two faces meet smoothly (one surface runs on into the other), nothing to %s "
+                                     "there; left as it is, as OpenCascade does\n", e.id, round ? "fillet" : "chamfer");
+                continue;
+            }
             if (!ok[i]) {
                 report.skipped.push_back(e.id);
                 std::fprintf(stderr, "chamfer: Lite: edge %d left sharp: %s\n", e.id, whys[i].c_str());
@@ -1811,6 +3211,64 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
             byId[e.id] = &e;
             cutById[e.id] = tools[i].cut;
             done.push_back(e.id);
+        }
+        // Inside corners (2026-12-16, owner's speaker mount: the top's rounds stopped flat at each inside corner and
+        // left the corner standing at full height between them): where two cut tools end at a point, not running on
+        // into each other, and the corner is an inside one on a face they share (past one's end lies that face's
+        // own material, beside the other), each runs on past the corner and what both run-ons take is cut too.
+        // Each is then carried on until it meets the other (the higher of the two surfaces kept), the crease where
+        // they meet running out from the corner: OpenCascade's (Fusion's) corner where two rounds meet at an inside
+        // edge left sharp.
+        {
+            std::map<std::uint64_t, std::vector<std::pair<std::size_t, bool>>> endsAt;
+            for (std::size_t i = 0; i < edges.size(); ++i)
+                if (ok[i] && tools[i].cut && tools[i].swept && !edges[i].closed && tools[i].frames.size() == edges[i].chain.size())
+                    for (const bool last : {false, true})
+                        if (!tools[i].on[last ? 1 : 0].IsEmpty())
+                            endsAt[last ? edges[i].chain.back() : edges[i].chain.front()].push_back({i, last});
+            int made = 0, lapped = 0;
+            for (const auto &[v, ends] : endsAt) {
+                if (ends.size() != 2)
+                    continue;
+                {
+                    const auto [i, li] = ends[0];
+                    const auto [j, lj] = ends[1];
+                    const Frame &fa = li ? tools[i].frames.back() : tools[i].frames.front();
+                    const Frame &fb = lj ? tools[j].frames.back() : tools[j].frames.front();
+                    if (la::dot(li ? fa.t : -fa.t, lj ? fb.t : -fb.t) < -std::cos(5 * M_PI / 180) && !tools[i].lap[li ? 1 : 0].IsEmpty()) {
+                        cuts.push_back(tools[i].lap[li ? 1 : 0]);
+                        ++lapped;
+                        continue;
+                    }
+                }
+                const auto [i, li] = ends[0];
+                const auto [j, lj] = ends[1];
+                const Edge &a = edges[i], &b = edges[j];
+                std::uint32_t shared = 0;
+                bool share = false;
+                for (const std::uint32_t f : {a.f1, a.f2})
+                    if (f == b.f1 || f == b.f2)
+                        shared = f, share = true;
+                if (!share)
+                    continue;
+                const Frame &fa = li ? tools[i].frames.back() : tools[i].frames.front();
+                const Frame &fb = lj ? tools[j].frames.back() : tools[j].frames.front();
+                const vec3 outA = li ? fa.t : -fa.t, outB = lj ? fb.t : -fb.t;
+                if (la::dot(outA, outB) < -std::cos(5 * M_PI / 180))
+                    continue;   // running on into each other: a chain (swallowRounds)
+                const vec3 inA = a.f1 == shared ? fa.u1 : fa.u2, inB = b.f1 == shared ? fb.u1 : fb.u2;
+                if (!(la::dot(outA, inB) > 1e-6 && la::dot(outB, inA) > 1e-6))
+                    continue;   // an outside corner: past each end lies air (cornerTool)
+                Manifold both = tools[i].on[li ? 1 : 0] ^ tools[j].on[lj ? 1 : 0];
+                if (both.IsEmpty())
+                    continue;
+                cuts.push_back(std::move(both));
+                ++made;
+            }
+            if (made)
+                std::fprintf(stderr, "chamfer: Lite: %d inside corner(s): the two rounds there run on until they meet\n", made);
+            if (lapped)
+                std::fprintf(stderr, "chamfer: Lite: %d place(s) where rounds carry on into each other: lapped\n", lapped);
         }
         stage("edges");
         // Corners where every edge is done, all outside edges: Chamfer (and Blend) a flat patch across the bevels'
@@ -2004,10 +3462,77 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
         for (auto &[v, ids] : atPoint)
             if (ids.size() >= 3 && (round || corner != ChamferCorner::Miter))
                 corners.emplace_back(v, std::move(ids));
+        // Fillet corners OpenCascade makes (2026-12-11, owner chose it for parity): rounds of different sizes meeting
+        // at a corner, or an added (inside) round meeting a cut (outside) one, get OpenCascade's own corner patch, as
+        // the Heavy engine's Fillet makes it (filletCornerTriangles: a piece round the corner, rounded there, swapped
+        // in below). Rounds of one size, all outside, keep the ball corner above.
+        std::vector<char> byOcc(corners.size(), 0);
+        if (round)
+            for (std::size_t k = 0; k < corners.size(); ++k) {
+                int rounded = 0, cutN = 0;
+                double rLo = 1e300, rHi = 0;
+                for (const int id : corners[k].second)
+                    if (const auto it = byId.find(id); it != byId.end()) {
+                        ++rounded;
+                        cutN += cutById[id] ? 1 : 0;
+                        rLo = std::min(rLo, it->second->spec.d1), rHi = std::max(rHi, it->second->spec.d1);
+                    }
+                if (rounded >= 2 && (rHi - rLo > 1e-9 * std::max(1.0, rHi) || (cutN > 0 && cutN < rounded)))
+                    byOcc[k] = 1;
+            }
+        // What rules a corner out for OpenCascade, known from the edges alone (said where it's refused below): a round
+        // there along a curved edge, or another round within reach of the box it is kept to (it would be left sharp
+        // in OpenCascade's piece). Such a corner takes Lite's own corner tool, as before.
+        std::vector<std::string> occWhy(corners.size());
+        const auto occRadius = [&](std::size_t k) {
+            double rMax = 0;
+            for (const int id : corners[k].second)
+                if (const auto it = byId.find(id); it != byId.end())
+                    rMax = std::max(rMax, it->second->spec.d1);
+            return rMax;
+        };
+        for (std::size_t k = 0; k < corners.size(); ++k) {
+            if (!byOcc[k])
+                continue;
+            const std::uint64_t v = corners[k].first;
+            const vec3 c = topo.pos[v];
+            const double rMax = occRadius(k), keepHalf = 2.5 * rMax;
+            std::set<int> here;
+            for (const int id : corners[k].second) {
+                const auto it = byId.find(id);
+                if (it == byId.end())
+                    continue;
+                here.insert(id);
+                const Edge &e = *it->second;
+                const std::size_t n = e.chain.size();
+                const bool front = e.chain.front() == v;
+                const vec3 a = topo.pos[front ? e.chain[0] : e.chain[n - 1]], b = topo.pos[front ? e.chain[1] : e.chain[n - 2]];
+                for (const std::uint64_t q : e.chain)
+                    if (la::length(la::cross(topo.pos[q] - a, la::normalize(b - a))) > 1e-6 * std::max(1.0, topo.size))
+                        occWhy[k] = "a round there runs along a curved edge";
+            }
+            for (const auto &[id, ep] : byId) {
+                if (!occWhy[k].empty() || here.count(id))
+                    continue;
+                const Edge &e = *ep;
+                for (std::size_t i = 0; i + 1 < e.chain.size() || (e.closed && i < e.chain.size()); ++i) {
+                    const vec3 a = topo.pos[e.chain[i]], b = topo.pos[e.chain[(i + 1) % e.chain.size()]];
+                    const vec3 ab = b - a;
+                    const double t = la::dot(ab, ab) > 0 ? std::clamp(la::dot(c - a, ab) / la::dot(ab, ab), 0.0, 1.0) : 0;
+                    const vec3 d = la::abs(a + ab * t - c);
+                    if (std::max({d.x, d.y, d.z}) < keepHalf + e.spec.d1 + rMax) {
+                        occWhy[k] = "another round passes too near it";
+                        break;
+                    }
+                }
+            }
+            if (!occWhy[k].empty())
+                byOcc[k] = 0;
+        }
         std::vector<Manifold> cornerCuts(corners.size());
         tbb::parallel_for(std::size_t(0), corners.size(), [&](std::size_t which) {
-            if (stopAsked())
-                return;
+            if (stopAsked() || byOcc[which])
+                return;   // OpenCascade's (below)
             cornerCuts[which] = cornerTool(corners[which].first, corners[which].second);
             cornerCuts[which].NumTri();
         });
@@ -2037,6 +3562,8 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
             fills = footAfterCuts(made, topo, edges, tools, ok, corner, lost);
             report.skipped.insert(report.skipped.end(), lost.begin(), lost.end());
         }
+        for (Manifold &m : carried)
+            fills.push_back(std::move(m));
         if (!fills.empty())
             made = made + together(fills);
         if (!blendCorners.empty()) {
@@ -2048,6 +3575,89 @@ Manifold chamfer(const Manifold &body, const Topo &topo, const std::vector<Chamf
         if (!blendNotes.empty())
             report.note += (report.note.empty() ? "" : " ") + std::to_string(blendNotes.size()) +
                            " corner(s) couldn't be blended and stay plain Chamfer corners (" + blendNotes.front() + ").";
+        std::vector<std::pair<vec3, double>> occBoxes;   // each OpenCascade corner's box (centre, half its side)
+        std::vector<std::string> occRefused;   // why each corner OpenCascade couldn't shape was refused
+        for (std::size_t k = 0; k < corners.size(); ++k)
+            if (!occWhy[k].empty()) {
+                const vec3 c = topo.pos[corners[k].first];
+                std::fprintf(stderr, "lite: fillet: the corner at (%.4f %.4f %.4f) is shaped by Lite instead: %s\n", c.x, c.y, c.z, occWhy[k].c_str());
+                occRefused.push_back(occWhy[k]);
+            }
+        // OpenCascade's corners: the piece of the body as it was round each (every face there flat, no other round
+        // near), rounded by OpenCascade, put in place of what the edges' tools left within the box it is kept to.
+        for (std::size_t k = 0; k < corners.size(); ++k) {
+            if (!byOcc[k] || stopAsked())
+                continue;
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::uint64_t v = corners[k].first;
+            const vec3 c = topo.pos[v];
+            std::vector<CornerRound> rounds;
+            const double rMax = occRadius(k);
+            std::string whyNot;
+            for (const int id : corners[k].second) {
+                const auto it = byId.find(id);
+                if (it == byId.end())
+                    continue;
+                const Edge &e = *it->second;
+                const std::size_t n = e.chain.size();
+                const bool front = e.chain.front() == v;
+                const vec3 a = topo.pos[front ? e.chain[0] : e.chain[n - 1]], b = topo.pos[front ? e.chain[1] : e.chain[n - 2]];
+                rounds.push_back({{a.x, a.y, a.z}, {b.x, b.y, b.z}, e.spec.d1});
+            }
+            const double half = 4 * rMax, keepHalf = 2.5 * rMax;
+            Manifold piece;
+            if (whyNot.empty()) {
+                const Manifold local = body ^ around(c, half);
+                const manifold::MeshGL64 g = local.GetMeshGL64();
+                const std::vector<Surface> marks = curves::surfacesOf(local);
+                std::vector<double> pts(g.vertProperties.size() / g.numProp * 3);
+                for (std::size_t i = 0; i < pts.size() / 3; ++i)
+                    for (int j = 0; j < 3; ++j)
+                        pts[3 * i + j] = g.vertProperties[i * g.numProp + j];
+                std::vector<std::uint64_t> tris(g.triVerts.begin(), g.triVerts.end());
+                for (std::size_t t = 0; t < g.NumTri() && whyNot.empty(); ++t) {
+                    bool boxSide = false;   // the box's own sides
+                    for (int axis = 0; axis < 3; ++axis) {
+                        bool all = true;
+                        for (int j = 0; j < 3; ++j)
+                            all = all && std::abs(std::abs(pts[3 * tris[3 * t + j] + axis] - c[axis]) - half) < 1e-7 * std::max(1.0, half);
+                        boxSide = boxSide || all;
+                    }
+                    if (!boxSide && t < marks.size() && marks[t].kind != Surface::Plane)
+                        whyNot = std::string("a face near it isn't flat (") + marks[t].name() + ")";
+                }
+                if (whyNot.empty()) {
+                    const std::array<double, 6> keep = {c.x - keepHalf, c.y - keepHalf, c.z - keepHalf, c.x + keepHalf, c.y + keepHalf, c.z + keepHalf};
+                    FacedTriangles out;
+                    std::string log;
+                    const double sag = std::clamp(topo.size / 50000, 0.01, 0.5);   // as roundStep's
+                    if (filletCornerTriangles(pts, tris, rounds, keep, sag, out, whyNot, log)) {
+                        std::fprintf(stderr, "lite: %s", log.c_str());
+                        piece = facedBody(std::move(out), whyNot);
+                    }
+                }
+            }
+            if (piece.IsEmpty()) {
+                const std::string w = whyNot.empty() ? "OpenCascade's corner came back empty" : whyNot;
+                std::fprintf(stderr, "lite: fillet: the corner at (%.4f %.4f %.4f) is shaped by Lite instead: %s\n", c.x, c.y, c.z, w.c_str());
+                occRefused.push_back(w);
+                const Manifold own = cornerTool(corners[k].first, corners[k].second);
+                if (!own.IsEmpty())
+                    made = made - own;
+                continue;
+            }
+            made = (made - around(c, keepHalf)) + piece;
+            occBoxes.emplace_back(c, keepHalf);
+            std::fprintf(stderr, "lite: fillet: the corner at (%.4f %.4f %.4f) made by OpenCascade in %.1f ms\n", c.x, c.y, c.z,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        if (!occBoxes.empty())
+            made = boxSeams(made, occBoxes, bodyMarks);
+        // Said once, however many (the tool's note is one line): how many, and the first reason.
+        if (!occRefused.empty())
+            report.note += (report.note.empty() ? "" : " ") + std::to_string(occRefused.size()) +
+                           (occRefused.size() == 1 ? " corner where rounds meet is" : " corners where rounds meet are") +
+                           " shaped by TrueCurve (Lite), not as the Heavy engine shapes them (" + occRefused.front() + ").";
         // Points: each one's cut worked out on the body as it was, taken from what the edges left (GB-055).
         std::vector<Manifold> pointCuts;
         for (const ChamferEdge &c : points) {

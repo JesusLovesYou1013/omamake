@@ -696,6 +696,7 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
     const double hair = std::clamp(length(minus(hi, lo)) / 50000, 0.01, 0.5) * 0.1;
     Soup soup;
     std::vector<ExactSurface> surfaces;
+    std::vector<std::string> splines;   // Fillet's corner patches (FacedTriangles::splines)
     {
         manifold::MeshGL64 m;
         m.numProp = 3;
@@ -715,6 +716,7 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
             soup.tris[k] = {std::uint32_t(to[m.triVerts[3 * k]]), std::uint32_t(to[m.triVerts[3 * k + 1]]), std::uint32_t(to[m.triVerts[3 * k + 2]])};
         soup.face = std::move(t.face);
         surfaces = std::move(t.surfaces);
+        splines = std::move(t.splines);
         t = {};
     }
     // The cleaning Import Mesh does (the Heavy engine's meshsolid::read, as readMeshFile redoes it): triangles
@@ -845,6 +847,12 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
         std::size_t known = 0;
         for (std::size_t f = 0; f < surfaces.size(); ++f) {
             rows[f] = curves::fromExact(surfaces[f]);
+            omamake::spline::Patch patch;
+            if (f < splines.size() && !splines[f].empty() && omamake::spline::Patch::fromBytes(splines[f], patch)) {
+                rows[f] = curves::Surface{};
+                rows[f].kind = curves::Surface::Spline;
+                rows[f].spline = std::make_shared<const omamake::spline::Patch>(std::move(patch));
+            }
             known += rows[f].kind != curves::Surface::Unknown;
         }
         curves::keepTable(shape, std::move(rows));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/blendcorner.h"
+#include "engine/splinepatch.h"
 // TrueCurve stage 1 (2026-11-27): which of a Lite body's triangles stand for a true curved surface (a cylinder,
 // cone, sphere or torus) and which are meant to be flat, kept where the engine already carries a mark through every
 // Boolean, move, pattern and mirror: each triangle's face ID (Manifold's TriRef.faceID). Each shape Lite makes gets a
@@ -72,7 +73,9 @@ struct Surface {
     // `a` along `t`. The curve carried on past a spline's ends (Curve2::nearest runOn), as Heavy's round runs on.
     // Blend (2026-12-10): Chamfer's Blend corner, the shared surface (engine/blendcorner) both engines use: `blend`.
     // Numbered after Unknown so every kind before keeps its number (saved files); saved since TCMARKS4.
-    enum Kind : std::uint8_t { Plane, Cylinder, Cone, Sphere, Torus, Helix, Extrusion, Revolution, Swept, Unknown, Blend };
+    // Spline (2026-12-11): a face's own NURBS surface (engine/splinepatch), Fillet's corner patch as OpenCascade makes
+    // it: `spline`. Saved since TCMARKS5.
+    enum Kind : std::uint8_t { Plane, Cylinder, Cone, Sphere, Torus, Helix, Extrusion, Revolution, Swept, Unknown, Blend, Spline };
     Kind kind = Unknown;
     manifold::vec3 c{0, 0, 0};   // plane: a point on it; cylinder, cone, torus: a point on the axis; sphere: centre
     manifold::vec3 d{0, 0, 1};   // plane: its normal; cylinder, cone, torus: the axis (unit)
@@ -90,6 +93,7 @@ struct Surface {
     manifold::vec2 a{0, 0}, t{1, 0};
     std::shared_ptr<const Curve2> curve;   // Extrusion, Revolution, Swept
     std::shared_ptr<const omamake::blend::Patch> blend;   // Blend (c its plane's origin, d its normal)
+    std::shared_ptr<const omamake::spline::Patch> spline; // Spline
 
     // Extrusion, Swept: p in the curve's plane (x, y), and how far along d from c.
     manifold::vec2 flat(manifold::vec3 p, double *z = nullptr) const;

@@ -375,7 +375,7 @@ std::shared_ptr<const Curve2> Curve2::movedBy(vec2 o, vec2 X, vec2 Y) const {
 }
 
 const char *Surface::name() const {
-    static const char *names[] = {"plane", "cylinder", "cone", "sphere", "torus", "helix", "extrusion", "revolution", "swept", "unknown", "blend"};
+    static const char *names[] = {"plane", "cylinder", "cone", "sphere", "torus", "helix", "extrusion", "revolution", "swept", "unknown", "blend", "spline"};
     return names[kind];
 }
 
@@ -443,6 +443,14 @@ Surface Surface::moved(const mat3x4 &m) const {
         }
         s.blend = std::make_shared<const omamake::blend::Patch>(std::move(b));
     }
+    if (kind == Spline && spline) {
+        // A NURBS surface moves with its poles.
+        const vec3 o = m * vec4(0, 0, 0, 1), ex = m * vec4(1, 0, 0, 0), ey = m * vec4(0, 1, 0, 0), ez = m * vec4(0, 0, 1, 0);
+        const double rows[12] = {ex.x, ey.x, ez.x, o.x, ex.y, ey.y, ez.y, o.y, ex.z, ey.z, ez.z, o.z};
+        const bool still = ex == vec3(1, 0, 0) && ey == vec3(0, 1, 0) && ez == vec3(0, 0, 1) && o == vec3(0, 0, 0);
+        if (!still)
+            s.spline = std::make_shared<const omamake::spline::Patch>(spline->moved(rows));
+    }
     if (kind == Helix) {
         const vec3 ee = m * vec4(e, 0);
         s.e = la::length(ee) > 0 ? la::normalize(ee) : e;
@@ -456,6 +464,18 @@ Surface Surface::moved(const mat3x4 &m) const {
 
 double Surface::off(vec3 p, vec3 *normal) const {
     const vec3 v = p - c;
+    if (kind == Spline) {
+        if (!spline) {
+            if (normal)
+                *normal = d;
+            return 1e300;
+        }
+        omamake::spline::P3 m;
+        const double away = spline->off({p.x, p.y, p.z}, normal ? &m : nullptr);
+        if (normal)
+            *normal = vec3(m[0], m[1], m[2]);
+        return away;
+    }
     if (kind == Blend) {
         if (!blend) {
             if (normal)
@@ -593,6 +613,7 @@ bool Surface::same(const Surface &o, double tol) const {
     switch (kind) {
     case Unknown: return false;   // never one row for two unknowns: each stays apart
     case Blend: return blend && o.blend && (blend == o.blend || blend->same(*o.blend, tol));
+    case Spline: return spline && o.spline && (spline == o.spline || spline->same(*o.spline, tol));
     case Extrusion: {
         // The same curve in the same plane frame (d either way, the frame's y with it), lying the same way across.
         if (!curve || !o.curve || std::abs(std::abs(la::dot(d, o.d)) - 1) > 1e-12 || la::dot(e, o.e) < 1 - 1e-12)
@@ -1428,6 +1449,9 @@ namespace {
 // TCMARKS2 (2026-12-01, the Helix kind): each row also holds e, lead, a, t. TCMARKS1 (files before) is still read.
 // TCMARKS4 (2026-12-10, the Blend kind): TCMARKS3's rows, each then followed by its Blend patch's length (4 bytes)
 // and the patch (blend::Patch::bytes; length 0: none); written only when some row is a Blend, else as before.
+// TCMARKS5 (2026-12-11, the Spline kind): TCMARKS4's rows, each then followed by its spline's length (4 bytes) and the
+// surface (spline::Patch::bytes; length 0: none); written only when some row is a Spline, else as before.
+constexpr char kMarks5[8] = {'T', 'C', 'M', 'A', 'R', 'K', 'S', '5'};
 constexpr char kMarks4[8] = {'T', 'C', 'M', 'A', 'R', 'K', 'S', '4'};
 constexpr char kMarks3[8] = {'T', 'C', 'M', 'A', 'R', 'K', 'S', '3'};
 constexpr char kMarks[8] = {'T', 'C', 'M', 'A', 'R', 'K', 'S', '2'};
@@ -1443,16 +1467,18 @@ std::string writeMarks(const manifold::Manifold &body) {
     std::vector<std::string> rows;
     std::unordered_map<std::string, std::uint32_t> rowOf;
     std::vector<std::uint32_t> index(each.size(), UINT32_MAX);
-    bool withCurves = false, withBlends = false;
+    bool withCurves = false, withBlends = false, withSplines = false;
     for (const Surface &s : each) {
         withCurves = withCurves || (s.kind != Surface::Unknown && s.curve);
         withBlends = withBlends || (s.kind == Surface::Blend && s.blend);
+        withSplines = withSplines || (s.kind == Surface::Spline && s.spline);
     }
+    withBlends = withBlends || withSplines;  // TCMARKS5 holds TCMARKS4's patch lengths too
     withCurves = withCurves || withBlends;   // TCMARKS4 holds TCMARKS3's curve lengths too
     for (std::size_t k = 0; k < each.size(); ++k) {
         const Surface &s = each[k];
         if (s.kind == Surface::Unknown || ((s.kind == Surface::Extrusion || s.kind == Surface::Revolution || s.kind == Surface::Swept) && !s.curve)
-            || (s.kind == Surface::Blend && !s.blend))
+            || (s.kind == Surface::Blend && !s.blend) || (s.kind == Surface::Spline && !s.spline))
             continue;
         std::string row(1, char(s.kind));
         for (const double x : {s.c.x, s.c.y, s.c.z, s.d.x, s.d.y, s.d.z, s.r, s.R, s.half, s.e.x, s.e.y, s.e.z, s.lead, s.a.x, s.a.y,
@@ -1468,6 +1494,11 @@ std::string writeMarks(const manifold::Manifold &body) {
             put(row, std::uint32_t(patchBytes.size()));
             row += patchBytes;
         }
+        if (withSplines) {
+            const std::string splineBytes = s.spline ? s.spline->bytes() : std::string();
+            put(row, std::uint32_t(splineBytes.size()));
+            row += splineBytes;
+        }
         const auto [it, added] = rowOf.emplace(row, std::uint32_t(rows.size()));
         if (added)
             rows.push_back(row);
@@ -1475,7 +1506,7 @@ std::string writeMarks(const manifold::Manifold &body) {
     }
     if (rows.empty())
         return {};
-    std::string out(withBlends ? kMarks4 : withCurves ? kMarks3 : kMarks, 8);
+    std::string out(withSplines ? kMarks5 : withBlends ? kMarks4 : withCurves ? kMarks3 : kMarks, 8);
     put(out, std::uint64_t(rows.size()));
     for (const std::string &r : rows)
         out += r;
@@ -1487,7 +1518,8 @@ bool readMarks(std::string_view bytes, std::size_t triangles, std::vector<Surfac
                std::size_t &used) {
     if (bytes.size() < 16)
         return false;
-    const bool four = bytes.compare(0, 8, std::string_view(kMarks4, 8)) == 0;
+    const bool five = bytes.compare(0, 8, std::string_view(kMarks5, 8)) == 0;
+    const bool four = five || bytes.compare(0, 8, std::string_view(kMarks4, 8)) == 0;
     const bool three = four || bytes.compare(0, 8, std::string_view(kMarks3, 8)) == 0;
     const bool two = three || bytes.compare(0, 8, std::string_view(kMarks, 8)) == 0;
     if (!two && bytes.compare(0, 8, std::string_view(kMarks1, 8)) != 0)
@@ -1504,7 +1536,8 @@ bool readMarks(std::string_view bytes, std::size_t triangles, std::vector<Surfac
             return false;
         next += rowBytes;
         const unsigned char kindByte = (unsigned char)at[0];
-        if (kindByte >= (three ? Surface::Unknown : two ? Surface::Extrusion : Surface::Helix) && !(four && kindByte == Surface::Blend))
+        if (kindByte >= (three ? Surface::Unknown : two ? Surface::Extrusion : Surface::Helix) && !(four && kindByte == Surface::Blend)
+            && !(five && kindByte == Surface::Spline))
             return false;
         if (three) {
             if (next + 4 > bytes.size())
@@ -1536,7 +1569,24 @@ bool readMarks(std::string_view bytes, std::size_t triangles, std::vector<Surfac
             }
             next += len;
         }
+        if (five) {
+            if (next + 4 > bytes.size())
+                return false;
+            const std::uint32_t len = take<std::uint32_t>(bytes.data() + next);
+            next += 4;
+            if (len > bytes.size() - next)
+                return false;
+            if (len) {
+                omamake::spline::Patch patch;
+                if (!omamake::spline::Patch::fromBytes(std::string(bytes.substr(next, len)), patch))
+                    return false;
+                rows[i].spline = std::make_shared<const omamake::spline::Patch>(std::move(patch));
+            }
+            next += len;
+        }
         if (kindByte == Surface::Blend && !rows[i].blend)
+            return false;
+        if (kindByte == Surface::Spline && !rows[i].spline)
             return false;
         if ((kindByte == Surface::Extrusion || kindByte == Surface::Revolution || kindByte == Surface::Swept) && !rows[i].curve)
             return false;
@@ -1612,6 +1662,21 @@ ExactSurface exact(const Surface &s) {
                                                ExactSurface::Other, ExactSurface::Other};
     static_assert(sizeof kinds / sizeof kinds[0] == Surface::Unknown + 1, "one for each kind");
     out.kind = s.kind == Surface::Blend ? ExactSurface::Other : kinds[s.kind];   // Blend: a spline, as Heavy's
+    if (s.kind == Surface::Spline) {
+        // As the Heavy engine names its own spline faces: Spline, with points on it and their normals.
+        out.kind = s.spline ? ExactSurface::Spline : ExactSurface::Other;
+        if (s.spline) {
+            const omamake::spline::Patch &p = *s.spline;
+            constexpr int kSide = 20;
+            for (int i = 0; i <= kSide; ++i)
+                for (int j = 0; j <= kSide; ++j) {
+                    const double u = p.u0 + (p.u1 - p.u0) * i / kSide, v = p.v0 + (p.v1 - p.v0) * j / kSide;
+                    const omamake::spline::P3 q = p.point(u, v), n = p.normal(u, v);
+                    out.pts.push_back({q[0], q[1], q[2], n[0], n[1], n[2]});
+                }
+        }
+        return out;
+    }
     for (int k = 0; k < 3; ++k)
         out.c[k] = s.c[k], out.d[k] = s.d[k];
     out.r = s.r, out.R = s.R, out.half = s.half;
@@ -1722,7 +1787,7 @@ ExactCurve curveBetween(const Surface &s1, const Surface &s2, const std::vector<
     // So does a sketch curve's swept, turned or rounded surface (2026-12-02), as a rule.
     const auto notCurve = [](const Surface &s) {
         return s.kind == Surface::Unknown || s.kind == Surface::Helix || s.kind == Surface::Extrusion || s.kind == Surface::Revolution
-            || s.kind == Surface::Swept;
+            || s.kind == Surface::Swept || s.kind == Surface::Spline;
     };
     if (pts.size() >= 2 && (s1.kind == Surface::Blend || s2.kind == Surface::Blend)) {
         // A Blend corner meets the faces beside it along its straight edges (Heavy's are those lines); anything
@@ -1978,6 +2043,8 @@ double sagAt(const Surface &s, vec3 p) {
         r = s.curve->extent;
     if (s.kind == Surface::Swept)
         r = s.r > 0 ? s.r : (s.curve ? s.curve->extent : 0);
+    if (s.kind == Surface::Spline)
+        r = s.spline ? s.spline->size / 2 : 0;
     if (s.kind == Surface::Cone || s.kind == Surface::Helix) {
         const vec3 v = p - s.c;
         r = la::length(v - s.d * la::dot(v, s.d));

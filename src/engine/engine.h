@@ -773,12 +773,15 @@ public:
     // for it. writeBody: the file's size in bytes (0: can't). parkOnDisk: let go of, once written (false: can't).
     virtual std::size_t writeBody(BodyId body, const std::string &path) const { (void)body; (void)path; return 0; }
     virtual bool parkOnDisk(BodyId body, const std::string &path) { (void)body; (void)path; return false; }
+    virtual std::string memoryDetail() const { return {}; }    // test only: what the engine holds, by part (MB)
     virtual std::size_t bodiesHeld() const { return 0; }        // in memory (the memory report)
     virtual bool bodyOnDisk(BodyId body) const { (void)body; return false; }
     virtual std::size_t bodiesOnDisk() const { return 0; }
 };
 
 std::unique_ptr<GeometryEngine> makeLiteEngine();
+// The memory OmaMake may use (MB): TrueCurve (Lite) sizes what it keeps to it (2026-12-11, low memory).
+void liteMemoryLimit(long mb);
 // How Lite groups triangles into faces, for the whole program (owner, 2026-11-27: the open design's own): 1 the
 // 20 degree rule (designs saved before face splitting keep it, so their face and edge references stay right), 2 where
 // the curve marks change (one face per exact surface, as the Heavy engine's: new designs). The Heavy engine has its
