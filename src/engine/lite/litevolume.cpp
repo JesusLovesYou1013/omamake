@@ -78,6 +78,12 @@ struct Param {
                 return false;
             }
             return true;
+        case Surface::Spline:   // the NURBS surface's own (u, v)
+            if (!m.spline) {
+                why = "a spline face without its surface";
+                return false;
+            }
+            return true;
         default:
             why = "a face with no known surface";
             return false;
@@ -91,6 +97,10 @@ struct Param {
         const vec3 v = p - m.c;
         switch (m.kind) {
         case Surface::Plane: return vec2(la::dot(v, e1), la::dot(v, e2));
+        case Surface::Spline: {
+            const auto w = m.spline->param({p.x, p.y, p.z});
+            return vec2(w[0], w[1]);
+        }
         case Surface::Blend: {
             const omamake::blend::P2 w = m.blend->param({p.x, p.y, p.z});
             singular = m.blend->triangle() && std::abs(w[0]) < 1e-9;   // a triangle's folded corner: t means nothing
@@ -140,6 +150,12 @@ struct Param {
         case Surface::Plane:
             pu = e1, pv = e2;
             return m.c + e1 * w.x + e2 * w.y;
+        case Surface::Spline: {
+            omamake::spline::P3 px, py;
+            const omamake::spline::P3 q = m.spline->point(w.x, w.y, &px, &py);
+            pu = vec3(px[0], px[1], px[2]), pv = vec3(py[0], py[1], py[2]);
+            return vec3(q[0], q[1], q[2]);
+        }
         case Surface::Blend: {
             omamake::blend::P3 px, py;
             const omamake::blend::P3 q = m.blend->point(w.x, w.y, px, py);
@@ -379,6 +395,15 @@ bool surfaceVolume(const Topo &topo, const std::vector<Surface> &marks, double &
     // Where two surfaces touch along the edge (a round running smoothly into its side), the gap between them grows as
     // the square of the distance across from it, and never changes side: the point on s1 whose gap to s2 is least,
     // found along the line across the edge (`along` its direction) by a parabola through three gaps, by turns.
+    // How near both an edge's point must lie: a hair, or a spline patch's own gap (OpenCascade's tolerance on its
+    // edges: Fillet's corner patch meets the rounds beside it within its approximation).
+    const auto meet = [&](const Surface &a, const Surface &b) {
+        double m = tol;
+        for (const Surface *s : {&a, &b})
+            if (s->kind == Surface::Spline && s->spline)
+                m = std::max(m, 2 * s->spline->gap);
+        return m;
+    };
     const auto touching = [&](const Surface &first, const Surface &second, vec3 p, vec3 along, bool &ok) {
         // Slid along the quicker of the two to put a point on (a plane, before a round along a sketch curve).
         const bool swap = second.kind == Surface::Plane && first.kind != Surface::Plane;
@@ -404,7 +429,7 @@ bool surfaceVolume(const Topo &topo, const std::vector<Surface> &marks, double &
                 break;
             h = std::max(std::abs(x), 1e-3 * h);
         }
-        ok = s1.off(p) <= tol && s2.off(p) <= tol;
+        ok = s1.off(p) <= meet(s1, s2) && s2.off(p) <= meet(s1, s2);
         return p;
     };
     const auto onBoth = [&](const Surface &s1, const Surface &s2, vec3 p, bool &ok) {
@@ -425,7 +450,7 @@ bool surfaceVolume(const Topo &topo, const std::vector<Surface> &marks, double &
                 p = p + toward(s2, p, m);
             }
         }
-        ok = s1.off(p) <= tol && s2.off(p) <= tol;
+        ok = s1.off(p) <= meet(s1, s2) && s2.off(p) <= meet(s1, s2);
         return p;
     };
     const auto edgeOf = [&](std::uint32_t a, std::uint32_t b, std::size_t ka, std::size_t kb, std::array<vec3, kEdgeNodes> &out) {
@@ -466,6 +491,16 @@ bool surfaceVolume(const Topo &topo, const std::vector<Surface> &marks, double &
                 if (rim) {
                     fine = true;
                     return p;
+                }
+                if (s1.kind == Surface::Spline || s2.kind == Surface::Spline) {
+                    // A spline patch's edge (Fillet's corner, OpenCascade's): the point put on the patch, which meets
+                    // the face beside within its own approximation (OpenCascade's tolerance on its edges) or, where
+                    // the two touch (the patch runs smoothly into a round or a face), within the facets' own reach
+                    // of it (0.2 % of the patch: off the true edge by d, the two lie only about d squared apart).
+                    const Surface &sp = s1.kind == Surface::Spline ? s1 : s2, &other = s1.kind == Surface::Spline ? s2 : s1;
+                    const vec3 q = onto(sp, p);
+                    fine = sp.spline && other.off(q) <= std::max(meet(s1, s2), 2e-3 * sp.spline->size);
+                    return q;
                 }
                 return touch ? touching(s1, s2, p, dir, fine) : onBoth(s1, s2, p, fine);
             };

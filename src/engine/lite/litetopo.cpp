@@ -383,6 +383,7 @@ Topo topology(const manifold::Manifold &body) {
             case curves::Surface::Revolution: r = s.curve ? s.curve->extent : 0; break;
             case curves::Surface::Swept: r = s.r > 0 ? s.r : (s.curve ? s.curve->extent : 0); break;
             case curves::Surface::Blend: r = s.blend ? s.blend->size : 0; break;
+            case curves::Surface::Spline: r = s.spline ? s.spline->size / 2 : 0; break;
             default: {
                 const vec3 w = p - s.c, d = la::normalize(s.d);
                 r = la::length(w - d * la::dot(w, d));

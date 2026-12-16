@@ -248,6 +248,28 @@ size_t Manifold::NumEdge() const {
  * The number of triangles in the Manifold.
  */
 size_t Manifold::NumTri() const { return GetCsgLeafNode().GetImpl()->NumTri(); }
+void Manifold::SetColliderBudget(size_t bytes) { ColliderCache::SetBudget(bytes); }
+void Manifold::DropColliders() { ColliderCache::DropAll(); }
+std::string Manifold::MemoryParts(size_t& bytes) const {
+  const auto& m = *GetCsgLeafNode().GetImpl();
+  const std::pair<const char*, size_t> parts[] = {
+      {"points", m.vertPos_.capacity() * sizeof(vec3)},
+      {"halfedges", m.halfedge_.capacity() * sizeof(Halfedge)},
+      {"properties", m.properties_.capacity() * sizeof(double)},
+      {"pointNormals", m.vertNormal_.capacity() * sizeof(vec3)},
+      {"faceNormals", m.faceNormal_.capacity() * sizeof(vec3)},
+      {"tangents", m.halfedgeTangent_.capacity() * sizeof(vec4)},
+      {"triRefs", m.meshRelation_.triRef.capacity() * sizeof(TriRef)},
+      {"treeShape", m.collider_ ? m.collider_->Bytes() : 0},
+      {"treeBoxes", m.colliderCache_.Bytes()}};
+  std::string out;
+  bytes = 0;
+  for (const auto& [name, b] : parts) {
+    bytes += b;
+    out += std::string(out.empty() ? "" : " ") + name + " " + std::to_string(b / 1048576.0).substr(0, 5);
+  }
+  return out;
+}
 /**
  * The number of properties per vertex in the Manifold.
  */

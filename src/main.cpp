@@ -85,6 +85,8 @@ int main(int argc, char *argv[]) {
     const QString engineAsked = qEnvironmentVariable("OMAMAKE_ENGINE");
     const bool lite = engineAsked == QLatin1String("lite") || (engineAsked != QLatin1String("heavy") && machine.lowPower());
     omamake::liteLowPower() = lite && machine.lowPower();   // lighter drawing while viewing and editing (cores.h)
+    if (lite)   // TrueCurve's collision boxes kept for the solids tools used last, sized to this machine (2026-12-11)
+        omamake::liteMemoryLimit(Recovery::limitKb() / 1024);
     Document document(lite ? omamake::makeLiteEngine() : omamake::makeHeavyEngine());
     std::fprintf(stderr, "machine: running the %s engine\n", lite ? "Lite (Manifold)" : "Heavy (OpenCascade)");
     // A new design starts empty: sketches start on the origin planes (owner, 2026-10-29).

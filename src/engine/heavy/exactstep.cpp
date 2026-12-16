@@ -269,7 +269,9 @@ bool solidOf(const ExactStepBody &b, std::size_t index, TopoDS_Shape &out, std::
         case ExactSurface::Cylinder: surface = new Geom_CylindricalSurface(gp_Cylinder(gp_Ax3(pnt(x.c), d), x.r)); break;
         case ExactSurface::Cone: surface = new Geom_ConicalSurface(gp_Cone(gp_Ax3(pnt(x.c), d), x.half, 0.0)); break;
         case ExactSurface::Sphere: surface = new Geom_SphericalSurface(gp_Sphere(gp_Ax3(pnt(x.c), gp::DZ()), x.r)); break;
-        case ExactSurface::Torus: surface = new Geom_ToroidalSurface(gp_Torus(gp_Ax3(pnt(x.c), d), x.R, x.r)); break;
+        // R < 0 (2026-12-16, Lite's round turned past its arc's axis: the tube's middle on the far side): the same
+        // spindle torus, whose inner part that face is.
+        case ExactSurface::Torus: surface = new Geom_ToroidalSurface(gp_Torus(gp_Ax3(pnt(x.c), d), std::abs(x.R), x.r)); break;
         default: {
             static const char *names[] = {"plane", "cylinder", "cone", "sphere", "torus", "other", "extrusion", "revolution", "helical", "spline"};
             return fail(what + " is a " + std::string(x.kind >= 0 && x.kind <= ExactSurface::Spline ? names[x.kind] : "?") +

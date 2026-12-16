@@ -189,7 +189,7 @@ namespace manifold {
  */
 void Manifold::Impl::SortGeometry() {
   if (halfedge_.size() == 0) {
-    collider_ = {};
+    SetCollider({});
     return;
   }
 
@@ -200,10 +200,10 @@ void Manifold::Impl::SortGeometry() {
   GetFaceBoxMorton(faceBox, faceMorton);
   SortFaces(faceBox, faceMorton);
   if (halfedge_.size() == 0) {
-    collider_ = {};
+    SetCollider({});
     return;
   }
-  collider_ = Collider(faceBox, faceMorton);
+  SetCollider(Collider(faceBox, faceMorton));
   CompactProps();
 
   DEBUG_ASSERT(halfedge_.size() % 6 == 0, topologyErr,

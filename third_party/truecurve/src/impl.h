@@ -52,7 +52,25 @@ struct Manifold::Impl {
   Vec<vec3> faceNormal_;
   Vec<vec4> halfedgeTangent_;
   MeshRelationD meshRelation_;
-  Collider collider_;
+  // TrueCurve (2026-12-11, low memory): the collision tree's shape (no boxes) kept always, its boxes in
+  // colliderCache_ while a tool is using this solid (GetCollider).
+  std::shared_ptr<const Collider> collider_;
+  ColliderCache colliderCache_;
+  std::shared_ptr<const Collider> GetCollider() const {
+    return colliderCache_.Get(collider_, [this](Vec<Box>& faceBox) {
+      Vec<uint32_t> faceMorton;
+      GetFaceBoxMorton(faceBox, faceMorton);
+    });
+  }
+  void SetCollider(Collider full) {
+    if (full.NumLeaves() == 0) {
+      collider_.reset();
+      colliderCache_.Reset();
+      return;
+    }
+    collider_ = std::make_shared<const Collider>(full.WithoutBoxes());
+    colliderCache_.Seed(std::make_shared<const Collider>(std::move(full)));
+  }
 
   static std::atomic<uint32_t> meshIDCounter_;
   static uint32_t ReserveIDs(uint32_t);

@@ -61,6 +61,7 @@ HEADERS += \
     src/engine/lite/litevolume.h \
     src/engine/exactflat.h \
     src/engine/blendcorner.h \
+    src/engine/splinepatch.h \
     src/engine/exactcurve.h \
     src/document/document.h \
     src/document/expression.h \
@@ -124,6 +125,7 @@ SOURCES += \
     src/engine/lite/litevolume.cpp \
     src/engine/exactflat.cpp \
     src/engine/blendcorner.cpp \
+    src/engine/splinepatch.cpp \
     src/engine/exactcurve.cpp \
     src/engine/lite/liteimport.cpp \
     src/engine/heavy/heavyengine.cpp \
