@@ -1,0 +1,44 @@
+#!/bin/bash
+# run.sh <design.omamake> <out dir> <lite|heavy> : make the design again from its steps in one engine, headless,
+# and export STEP as File > Export STEP does. Writes <out>/log.txt (the app's log), <out>/parity.txt (the
+# "PARITY" lines), <out>/model.step. Test only; never touches the owner's settings (own XDG folders under <out>).
+set -u
+HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); DOC=$(realpath "$1"); OUT=$(realpath -m "$2"); ENG=$3
+BIN=${PARITY_BIN:-$PROJ/build/omamake}
+rm -rf "$OUT"; mkdir -p "$OUT"/{xdg/config,xdg/data,xdg/state,xdg/cache,run}; chmod 700 "$OUT/run"
+cp -r "$PROJ/qml" "$OUT/qml"
+# The design without its saved solids: opening it makes every body again from its steps in this engine.
+python3 -I - "$DOC" "$OUT/design.omamake" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["solids"] = []
+json.dump(d, open(sys.argv[2], "w"))
+PY
+python3 -I - "$HERE/probe.qml" "$OUT" <<'PY'
+import sys
+probe, out = sys.argv[1:]
+t = open(probe).read().replace("PARITY_DOC", out + "/design.omamake").replace("PARITY_OUT", out)
+m = open(out + "/qml/Main.qml").read(); i = m.rstrip().rfind('}')
+open(out + "/qml/Main.qml", "w").write(m[:i] + t + "\n}\n")
+PY
+cd "$OUT"
+start=$(date +%s.%N)
+QT_QPA_PLATFORM=${PARITY_QPA:-offscreen} QT_FORCE_STDERR_LOGGING=1 OMAMAKE_MACHINE=full OMAMAKE_ENGINE=$ENG OMAMAKE_TEST_INPUT=1 OMAMAKE_QML_DIR="$OUT/qml" \
+XDG_CONFIG_HOME="$OUT/xdg/config" XDG_DATA_HOME="$OUT/xdg/data" XDG_STATE_HOME="$OUT/xdg/state" XDG_CACHE_HOME="$OUT/xdg/cache" \
+XDG_RUNTIME_DIR="$OUT/run" HOME="$OUT" \
+    timeout "${PARITY_TIMEOUT:-900}" "$BIN" > "$OUT/log.txt" 2>&1 &
+PID=$!
+peak=0
+while kill -0 $PID 2>/dev/null; do
+    APP=$(pgrep -P $PID | head -1); rss=$(awk '/VmHWM/ {print $2}' /proc/${APP:-$PID}/status 2>/dev/null); [ -n "$rss" ] && peak=$rss
+    # Done: the probe finished, and the export (if one was asked for) wrote its file or failed.
+    if grep -q "PARITY done" "$OUT/log.txt" 2>/dev/null; then
+        if ! grep -q "PARITY export asked" "$OUT/log.txt" || grep -q -E "^export: (wrote|FAILED)|PARITY export asked FAILED" "$OUT/log.txt"; then
+            sleep 0.3; kill $APP $PID 2>/dev/null; break
+        fi
+    fi
+    sleep 0.2
+done
+wait $PID 2>/dev/null
+{ grep -oE "PARITY .*" "$OUT/log.txt"; grep -E "^export:|export: " "$OUT/log.txt" | cut -c1-400 | sed 's/^/LOG /'
+  echo "PARITY wall $(awk -v a=$start -v b=$(date +%s.%N) 'BEGIN {printf "%.1f", b - a}') s | peak memory $((peak / 1024)) MB"; } > "$OUT/parity.txt"
