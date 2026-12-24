@@ -1,6 +1,5 @@
 #include "engine/heavy/chamfer.h"
 #include "engine/blendcorner.h"
-#include "engine/heavy/filletorder.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
@@ -1452,37 +1451,6 @@ TopoDS_Shape makeExact(const TopoDS_Shape &body, const std::vector<Item> &items,
             }
             if (good(done, all))
                 break;
-        }
-    }
-    // Sound, but where two of the edges meet in an inside corner the two rounds are trimmed against each other in
-    // the order given, and one order leaves a lump the other round should cut (still sound: 11.07 mm3 cut where
-    // 11.84 is right). Then two more orders, and the one cutting the most (adding the most, for inside edges) kept.
-    if (good(done, all) && all.size() > 2) {
-        std::vector<TopoDS_Edge> picked;
-        for (const Item *it : all)
-            picked.push_back(it->edge);
-        if (filletorder::insideCorner(body, picked)) {
-            const double first = std::abs(before - volumeOf(done));
-            double best = first;
-            for (const int way : {0, 1}) {
-                std::vector<const Item *> order(all);
-                if (way == 0)
-                    std::reverse(order.begin(), order.end());
-                else
-                    std::rotate(order.begin(), order.begin() + std::ptrdiff_t(order.size() / 2), order.end());
-                std::unique_ptr<BRepFilletAPI_LocalOperation> tried;
-                const TopoDS_Shape s = native(body, order, &tried);
-                if (!good(s, all))
-                    continue;
-                const double moved = std::abs(before - volumeOf(s));
-                if (moved > best * (1 + 1e-6) + 1e-9) {
-                    best = moved;
-                    done = s;
-                    mk = std::move(tried);
-                }
-            }
-            if (best > first)
-                log("chamfer: an inside corner came out short in OpenCascade's first order; " + std::to_string(best - first) + " mm3 more cut in another");
         }
     }
     if (offFaces.empty() && good(done, all)) {
