@@ -3554,11 +3554,72 @@ bool Document::runPlan(Document &r, const std::vector<BuildStep> &plan, bool lit
                 fail(QStringLiteral("a body left out of an extrude that can't be followed"));
                 continue;
             }
+            QJsonObject keptSpec;
+            // Each face it starts from found again by where it was (the two engines number a body's faces differently);
+            // one kept by number only is right only in the engine that numbered it.
+            {
+                const bool sameEngine = numberedBy.isEmpty() || (numberedBy == QLatin1String("Lite")) == lite;
+                bool unplaced = false, otherEngine = false;
+                QVariantList areas = spec.value(QStringLiteral("areas")).toList();
+                // An older file's faces by number only, made again by the engine that numbered them: their places
+                // kept now, so the step is right in either engine from the next save on.
+                QJsonObject kept = a.value(QStringLiteral("spec")).toObject();
+                QJsonArray keptAreas = kept.value(QStringLiteral("areas")).toArray();
+                bool added = false;
+                for (int k = 0; k < areas.size(); ++k) {
+                    QVariant &v = areas[k];
+                    QVariantMap area = v.toMap();
+                    if (area.value(QStringLiteral("kind")).toString() != QLatin1String("face"))
+                        continue;
+                    const QVariantMap where = area.value(QStringLiteral("where")).toMap();
+                    if (where.isEmpty()) {
+                        otherEngine = otherEngine || !sameEngine;
+                        if (sameEngine && k < keptAreas.size()) {
+                            const int face = area.value(QStringLiteral("face"), -1).toInt();
+                            const int body = r.bodyOfPart(QStringLiteral("face"), face), base = body ? r.partBase(QStringLiteral("face"), body) : -1;
+                            const QJsonObject w = base < 0 ? QJsonObject() : r.faceWhere(body, face - base);
+                            if (!w.isEmpty()) {
+                                QJsonObject keptArea = keptAreas[k].toObject();
+                                keptArea.insert(QStringLiteral("where"), w);
+                                keptAreas[k] = keptArea;
+                                added = true;
+                            }
+                        }
+                        continue;
+                    }
+                    const int face = area.value(QStringLiteral("face"), -1).toInt();
+                    const int body = r.bodyOfPart(QStringLiteral("face"), face), base = body ? r.partBase(QStringLiteral("face"), body) : -1;
+                    const int g = base < 0 ? -1 : r.faceByWhere(body, face - base, where);
+                    if (g < 0) {
+                        unplaced = true;
+                        continue;
+                    }
+                    area.insert(QStringLiteral("face"), base + g);
+                    area.remove(QStringLiteral("held"));
+                    v = area;
+                }
+                if (otherEngine) {
+                    fail(QStringLiteral("it was made with the %1 engine before extrudes kept where their faces are, so this engine can't tell "
+                                        "which face it starts from. Open and save the file once with the %1 engine, then this one can make it").arg(numberedBy));
+                    continue;
+                }
+                if (unplaced) {
+                    fail(QStringLiteral("a face an extrude starts from can't be found on the model now"));
+                    continue;
+                }
+                spec.insert(QStringLiteral("areas"), areas);
+                if (added) {
+                    kept.insert(QStringLiteral("areas"), keptAreas);
+                    keptSpec = kept;
+                }
+            }
             const QVariantMap done = r.extrude(spec);
             if (!done.value(QStringLiteral("ok")).toBool()) {
                 fail(QStringLiteral("an extrude couldn't be made again: ") + done.value(QStringLiteral("why")).toString());
                 continue;
             }
+            if (!keptSpec.isEmpty())             // only once its numbers made it: then they were this engine's own
+                out->placed.push_back({s.count - 1, at, keptSpec});
             const QVariantList made = done.value(QStringLiteral("created")).toList();
             const QJsonArray was = a.value(QStringLiteral("created")).toArray();
             if (made.size() != was.size()) {
@@ -14212,9 +14273,10 @@ QVariantMap Document::applyExtrude(ExtrudeResult &&r, const QVariantMap &spec) {
     return {{QStringLiteral("ok"), true}, {QStringLiteral("created"), createdList}, {QStringLiteral("note"), r.notes.join(QLatin1Char(' '))}};
 }
 
-QVariantMap Document::extrude(const QVariantMap &spec) {
+QVariantMap Document::extrude(const QVariantMap &given) {
     if (m_working)
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), QStringLiteral("Still working on the last one.")}};
+    const QVariantMap spec = facesPlaced(given);   // its faces by where they are too: the other engine numbers them otherwise
     ExtrudeJob job;
     QString why;
     if (!readExtrude(spec, job, why))
@@ -14226,9 +14288,10 @@ QVariantMap Document::extrude(const QVariantMap &spec) {
 // The same, with the solid work off the main thread: the window keeps drawing and turning while a cut
 // through a thread takes its seconds. Undo, save, open and another extrude wait (`working`); the
 // answer comes back as extrudeFinished.
-QVariantMap Document::extrudeInBackground(const QVariantMap &spec) {
+QVariantMap Document::extrudeInBackground(const QVariantMap &given) {
     if (m_working || m_importing)
         return {{QStringLiteral("ok"), false}, {QStringLiteral("why"), QStringLiteral("Still working on the last one.")}};
+    const QVariantMap spec = facesPlaced(given);   // its faces by where they are too: the other engine numbers them otherwise
     ExtrudeJob job;
     QString why;
     if (!readExtrude(spec, job, why)) {

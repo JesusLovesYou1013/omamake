@@ -1643,6 +1643,31 @@ QJsonObject Document::faceWhere(int body, int face) const {
 // The face on `body` that is the one `where` describes: `face` when it is (the usual case), else the nearest one
 // alike (flat or not the same, facing the same way when flat, area within a fifth: the two engines cut curves into
 // different triangles), its middle within 1% of the body's size; -1 when none is.
+QVariantMap Document::facesPlaced(const QVariantMap &spec) const {
+    QVariantList areas = spec.value(QStringLiteral("areas")).toList();
+    bool any = false;
+    for (QVariant &v : areas) {
+        QVariantMap area = v.toMap();
+        if (area.value(QStringLiteral("kind")).toString() != QLatin1String("face") || area.contains(QStringLiteral("where")))
+            continue;
+        const int face = area.value(QStringLiteral("face"), -1).toInt();
+        const int body = bodyOfPart(QStringLiteral("face"), face), base = body ? partBase(QStringLiteral("face"), body) : -1;
+        if (base < 0)
+            continue;
+        const QJsonObject where = faceWhere(body, face - base);
+        if (where.isEmpty())
+            continue;
+        area.insert(QStringLiteral("where"), where.toVariantMap());
+        v = area;
+        any = true;
+    }
+    if (!any)
+        return spec;
+    QVariantMap out = spec;
+    out.insert(QStringLiteral("areas"), areas);
+    return out;
+}
+
 int Document::faceByWhere(int body, int face, const QVariantMap &where) const {
     const omamake::Mesh *m = meshIfAlive(body);
     const QVariantList c = where.value(QStringLiteral("c")).toList(), n = where.value(QStringLiteral("n")).toList();

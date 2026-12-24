@@ -1434,6 +1434,9 @@ private:
     // again whatever number its own count gives it (faceByWhere; -1: none like it). 2026-11-26.
     QJsonObject faceWhere(int body, int face) const;
     int faceByWhere(int body, int face, const QVariantMap &where) const;
+    // An extrude's spec with each face it starts from (areas of kind "face") kept by where it is too (faceWhere), so
+    // either engine finds that face again when the design is rebuilt; the faces as they are before it runs.
+    QVariantMap facesPlaced(const QVariantMap &spec) const;
     // How Lite groups faces for this design (setFaceRule, engine.h): 2 for a new one, a file's own "faces" (1 when it
     // has none: saved before face splitting, 2026-11-27). Only the design window's Document sets it for the program.
     int m_faceRule = 2;
