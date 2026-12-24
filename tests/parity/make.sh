@@ -1,6 +1,6 @@
 #!/bin/bash
 # make.sh <design name> <out.omamake> [step file] [delete points json] : build one parity test design (designs.qml) in
-# the Heavy engine, headless, and save it. The sweep then makes it again in both engines. Test only.
+# the Heavy engine (MAKE_ENGINE=lite: Lite), headless, and save it. The sweep then makes it again in both engines. Test only.
 set -u
 HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); NAME=$1; OUTF=$(realpath -m "$2"); STEP=${3:-}; PTS=${4:-[]}
 W=$(mktemp -d); mkdir -p "$W"/{xdg/config,xdg/data,xdg/state,xdg/cache,run}; chmod 700 "$W/run"; cp -r "$PROJ/qml" "$W/qml"
@@ -11,7 +11,7 @@ t = open(src).read().replace("MAKE_DESIGN", name).replace("MAKE_OUT", out).repla
 m = open(w + "/qml/Main.qml").read(); i = m.rstrip().rfind('}'); open(w + "/qml/Main.qml", "w").write(m[:i] + t + "\n}\n")
 PY
 cd "$W"
-QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 OMAMAKE_MACHINE=full OMAMAKE_ENGINE=heavy OMAMAKE_TEST_INPUT=1 OMAMAKE_QML_DIR="$W/qml" \
+QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 OMAMAKE_MACHINE=full OMAMAKE_ENGINE=${MAKE_ENGINE:-heavy} OMAMAKE_TEST_INPUT=1 OMAMAKE_QML_DIR="$W/qml" \
 XDG_CONFIG_HOME="$W/xdg/config" XDG_DATA_HOME="$W/xdg/data" XDG_STATE_HOME="$W/xdg/state" XDG_CACHE_HOME="$W/xdg/cache" XDG_RUNTIME_DIR="$W/run" HOME="$W" \
     timeout 600 "${PARITY_BIN:-$PROJ/build/omamake}" > "$W/log.txt" 2>&1 &
 PID=$!

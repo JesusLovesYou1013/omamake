@@ -1,7 +1,7 @@
 #!/bin/bash
 # run.sh <design.omamake> <out dir> <lite|heavy> : make the design again from its steps in one engine, headless,
 # and export STEP as File > Export STEP does. Writes <out>/log.txt (the app's log), <out>/parity.txt (the
-# "PARITY" lines), <out>/model.step. Test only; never touches the owner's settings (own XDG folders under <out>).
+# "PARITY" lines), <out>/model.step. PARITY_SAVE_TO=<path>: the rebuilt design saved there too. Test only; never touches the owner's settings (own XDG folders under <out>).
 set -u
 HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); DOC=$(realpath "$1"); OUT=$(realpath -m "$2"); ENG=$3
 BIN=${PARITY_BIN:-$PROJ/build/omamake}
@@ -14,10 +14,10 @@ d = json.load(open(sys.argv[1]))
 d["solids"] = []
 json.dump(d, open(sys.argv[2], "w"))
 PY
-python3 -I - "$HERE/probe.qml" "$OUT" <<'PY'
+python3 -I - "$HERE/probe.qml" "$OUT" "${PARITY_SAVE_TO:-}" <<'PY'
 import sys
-probe, out = sys.argv[1:]
-t = open(probe).read().replace("PARITY_DOC", out + "/design.omamake").replace("PARITY_OUT", out)
+probe, out, save = sys.argv[1:]
+t = open(probe).read().replace("PARITY_DOC", out + "/design.omamake").replace("PARITY_OUT", out).replace("PARITY_SAVE", save)
 m = open(out + "/qml/Main.qml").read(); i = m.rstrip().rfind('}')
 open(out + "/qml/Main.qml", "w").write(m[:i] + t + "\n}\n")
 PY

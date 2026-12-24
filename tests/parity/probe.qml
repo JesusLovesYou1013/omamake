@@ -32,6 +32,7 @@
                     root.parSay("built in " + (Date.now() - root.parStart - 2000) + " ms | bodies " + b.length + " | faces " + doc.faceTotal() + " | built to step " + doc.modelBuiltTo + " | build done " + doc.modelBuildDone)
                     for (const x of b) root.parSay("body " + x + " | volume " + doc.volumeOf(x).toFixed(6) + " | area " + doc.surfaceAreaOf(x).toFixed(6))
                     root.parSay("issue steps " + JSON.stringify(doc.issueSteps()) + " | build why " + JSON.stringify(doc.buildWhy()))
+                    if ("PARITY_SAVE" !== "") { const sw = doc.saveTo("PARITY_SAVE"); root.parSay("saved " + (sw ? "FAILED " + sw : "ok")) }
                     if (!b.length) { root.parSay("export skipped: no bodies"); root.parPlan = [() => {}, () => root.parSay("done")]; return }
                     // The export runs in the background; run.sh waits for its "export: wrote" or "export: FAILED" line.
                     const w = doc.exportInBackground("PARITY_OUT/model.step")
