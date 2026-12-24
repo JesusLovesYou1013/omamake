@@ -83,7 +83,6 @@ HEADERS += \
     src/engine/heavy/refine.h \
     src/engine/heavy/pushface.h \
     src/engine/heavy/deleteedge.h \
-    src/engine/heavy/filletorder.h \
     src/engine/heavy/chamfer.h \
     src/engine/heavy/projectexact.h \
     src/engine/heavy/taper.h \
