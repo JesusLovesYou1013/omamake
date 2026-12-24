@@ -1430,7 +1430,109 @@ static TopoDS_Shape healPicked(const TopoDS_Shape &given, const std::vector<std:
 // would leave the tapered flat cutting a sliver ridge into the straight round corner beside it. The chain: at each end
 // of a line, a line going on in the same direction (within 1 degree) between two faces that meet at 30 degrees or under (as a crisp corner counts from)
 // (a split, not a real corner), and so on.
+static TopoDS_Shape healInner(const TopoDS_Shape &given, const std::vector<std::array<double, 3>> &picks, std::string &why, std::string &log);
+
 TopoDS_Shape heal(const TopoDS_Shape &given, const std::vector<std::array<double, 3>> &picks, std::string &why, std::string &log) {
+    const TopoDS_Shape out = healInner(given, picks, why, log);
+    if (out.IsNull() || std::getenv("OMAMAKE_TEST_NO_ALIGN"))   // test only: the result as it was before the turns fix
+        return out;
+    int moved = 0;
+    const TopoDS_Shape aligned = alignTurns(out, &moved);
+    if (moved) {
+        char line[160];
+        std::snprintf(line, sizeof line, "%d face(s) written a whole turn off their circles set back in line (for the fillet)\n", moved);
+        if (!log.empty() && log.back() != '\n')
+            log += '\n';
+        log += line;
+    }
+    return aligned;
+}
+
+// The shift (in whole periods) a face's circles ask of its curves, or 0. Every circle on the face whose angle runs with
+// the face's own (same frame: its parameter minus the face's u a whole number of periods) must agree, or none is taken.
+static int turnsOff(const TopoDS_Face &f, double period) {
+    int want = 0;
+    bool have = false;
+    for (TopExp_Explorer e(f, TopAbs_EDGE); e.More(); e.Next()) {
+        const TopoDS_Edge &ed = TopoDS::Edge(e.Current());
+        if (BRep_Tool::Degenerated(ed) || BRepAdaptor_Curve(ed).GetType() != GeomAbs_Circle)
+            continue;
+        double c0, c1, p0, p1;
+        const Handle(Geom_Curve) c3 = BRep_Tool::Curve(ed, c0, c1);
+        const Handle(Geom2d_Curve) c2 = BRep_Tool::CurveOnSurface(ed, f, p0, p1);
+        if (c3.IsNull() || c2.IsNull() || std::abs((c0 - p0)) > 1e-9 || std::abs(c1 - p1) > 1e-9)
+            continue;   // its curve on the face must run on the same parameter as the circle
+        const double t = (c0 + c1) / 2, u = c2->Value(t).X(), k = std::round((t - u) / period);
+        if (std::abs((t - u) - k * period) > 1e-6)
+            continue;   // another frame: says nothing
+        if (have && int(k) != want)
+            return 0;
+        want = int(k);
+        have = true;
+    }
+    return have ? want : 0;
+}
+
+TopoDS_Shape alignTurns(const TopoDS_Shape &body, int *moved) {
+    if (moved)
+        *moved = 0;
+    if (body.IsNull())
+        return body;
+    try {
+        const auto periodOf = [](const TopoDS_Face &f) { const BRepAdaptor_Surface a(f, false); return a.IsUPeriodic() ? a.UPeriod() : 0.0; };
+        bool any = false;
+        for (TopExp_Explorer x(body, TopAbs_FACE); x.More() && !any; x.Next()) {
+            const TopoDS_Face &f = TopoDS::Face(x.Current());
+            const double P = periodOf(f);
+            any = P > 0 && turnsOff(f, P) != 0;
+        }
+        if (!any)
+            return body;   // the usual case: nothing copied
+        BRepBuilderAPI_Copy copy(body);
+        const TopoDS_Shape out = copy.Shape();
+        BRep_Builder bb;
+        int n = 0;
+        for (TopExp_Explorer x(out, TopAbs_FACE); x.More(); x.Next()) {
+            const TopoDS_Face &f = TopoDS::Face(x.Current());
+            const double P = periodOf(f);
+            const int k = P > 0 ? turnsOff(f, P) : 0;
+            if (!k)
+                continue;
+            const gp_Vec2d by(k * P, 0);
+            TopTools_MapOfShape seen;
+            for (TopExp_Explorer e(f, TopAbs_EDGE); e.More(); e.Next()) {
+                const TopoDS_Edge &ed = TopoDS::Edge(e.Current());
+                if (!seen.Add(ed))
+                    continue;   // a seam comes twice
+                double p0, p1;
+                const double tol = BRep_Tool::Tolerance(ed);
+                if (BRep_Tool::IsClosed(ed, f)) {
+                    const TopoDS_Edge fw = TopoDS::Edge(ed.Oriented(TopAbs_FORWARD)), rv = TopoDS::Edge(ed.Oriented(TopAbs_REVERSED));
+                    Handle(Geom2d_Curve) a = Handle(Geom2d_Curve)::DownCast(BRep_Tool::CurveOnSurface(fw, f, p0, p1)->Copy());
+                    Handle(Geom2d_Curve) b = Handle(Geom2d_Curve)::DownCast(BRep_Tool::CurveOnSurface(rv, f, p0, p1)->Copy());
+                    a->Translate(by);
+                    b->Translate(by);
+                    bb.UpdateEdge(fw, a, b, f, tol);
+                } else {
+                    Handle(Geom2d_Curve) c = Handle(Geom2d_Curve)::DownCast(BRep_Tool::CurveOnSurface(ed, f, p0, p1)->Copy());
+                    c->Translate(by);
+                    bb.UpdateEdge(ed, c, f, tol);
+                }
+                bb.Range(ed, f, p0, p1);
+            }
+            ++n;
+        }
+        if (!BRepCheck_Analyzer(out).IsValid())
+            return body;   // never hand back worse than given
+        if (moved)
+            *moved = n;
+        return out;
+    } catch (const Standard_Failure &) {
+        return body;
+    }
+}
+
+static TopoDS_Shape healInner(const TopoDS_Shape &given, const std::vector<std::array<double, 3>> &picks, std::string &why, std::string &log) {
     std::string firstLog;
     const TopoDS_Shape done = healPicked(given, picks, why, firstLog, false);
     if (!done.IsNull()) {

@@ -1,5 +1,6 @@
 #include "engine/heavy/chamfer.h"
 #include "engine/blendcorner.h"
+#include "engine/heavy/filletorder.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
@@ -1426,6 +1427,64 @@ TopoDS_Shape makeExact(const TopoDS_Shape &body, const std::vector<Item> &items,
         all.erase(std::remove_if(all.begin(), all.end(), [&](const Item *it) { return std::find(offFaces.begin(), offFaces.end(), it) != offFaces.end(); }), all.end());
     std::unique_ptr<BRepFilletAPI_LocalOperation> mk;
     TopoDS_Shape done = all.empty() ? TopoDS_Shape() : native(body, all, &mk);
+    // OpenCascade's result hangs on the order the edges are given in: on one part, the same edges gave a sound
+    // round from 2 starting points of 9 and an unsound one from the rest (fillet campaign, 2026-12-24: 480 made
+    // parts; the owner's speaker mount after Delete Edge, 3 of 9). Before running edges through one by one
+    // (slow, and the rounds come out cut short), the same edges in a few other orders. Only when the first fails.
+    if (!good(done, all) && all.size() > 2) {
+        const std::size_t n = all.size();
+        for (const std::size_t start : {std::size_t(0), n / 4, n / 2, 3 * n / 4}) {
+            for (const bool back : {false, true}) {
+                if (start == 0 && !back)
+                    continue;                // the order just tried
+                std::vector<const Item *> order(all);
+                std::rotate(order.begin(), order.begin() + std::ptrdiff_t(start), order.end());
+                if (back)
+                    std::reverse(order.begin(), order.end());
+                std::unique_ptr<BRepFilletAPI_LocalOperation> tried;
+                const TopoDS_Shape s = native(body, order, &tried);
+                if (good(s, all)) {
+                    log("chamfer: OpenCascade's own took the edges from another starting point");
+                    done = s;
+                    mk = std::move(tried);
+                    break;
+                }
+            }
+            if (good(done, all))
+                break;
+        }
+    }
+    // Sound, but where two of the edges meet in an inside corner the two rounds are trimmed against each other in
+    // the order given, and one order leaves a lump the other round should cut (still sound: 11.07 mm3 cut where
+    // 11.84 is right). Then two more orders, and the one cutting the most (adding the most, for inside edges) kept.
+    if (good(done, all) && all.size() > 2) {
+        std::vector<TopoDS_Edge> picked;
+        for (const Item *it : all)
+            picked.push_back(it->edge);
+        if (filletorder::insideCorner(body, picked)) {
+            const double first = std::abs(before - volumeOf(done));
+            double best = first;
+            for (const int way : {0, 1}) {
+                std::vector<const Item *> order(all);
+                if (way == 0)
+                    std::reverse(order.begin(), order.end());
+                else
+                    std::rotate(order.begin(), order.begin() + std::ptrdiff_t(order.size() / 2), order.end());
+                std::unique_ptr<BRepFilletAPI_LocalOperation> tried;
+                const TopoDS_Shape s = native(body, order, &tried);
+                if (!good(s, all))
+                    continue;
+                const double moved = std::abs(before - volumeOf(s));
+                if (moved > best * (1 + 1e-6) + 1e-9) {
+                    best = moved;
+                    done = s;
+                    mk = std::move(tried);
+                }
+            }
+            if (best > first)
+                log("chamfer: an inside corner came out short in OpenCascade's first order; " + std::to_string(best - first) + " mm3 more cut in another");
+        }
+    }
     if (offFaces.empty() && good(done, all)) {
         log("chamfer: all " + std::to_string(items.size()) + " edge(s) in one go");
         return corner == Corner::Blend ? blendCorners(body, done, *mk, all, sound, report, log) : done;

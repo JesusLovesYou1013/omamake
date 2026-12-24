@@ -20,4 +20,11 @@ namespace deleteedge {
 // valid solid). `log`: what was done, a line a group.
 TopoDS_Shape heal(const TopoDS_Shape &body, const std::vector<std::array<double, 3>> &at, std::string &why, std::string &log);
 
+// Faces on a surface that turns (cone, cylinder, torus, ...) whose outline sits whole turns away from the angles of the
+// circles on them: `body` with those outlines moved back by the whole turns (a copy; `body` itself is never changed),
+// and how many faces moved. OpenCascade's fillet places its corner rounds at a circle's own angle, so a face a turn
+// off gave an invalid round (owner's speaker mount v3, 2026-12-22: Delete Edge on the band under the top left four hub
+// faces 2 pi off and the top's fillet came out chopped). The shape is the same; only how its faces are written changes.
+TopoDS_Shape alignTurns(const TopoDS_Shape &body, int *moved = nullptr);
+
 } // namespace deleteedge
