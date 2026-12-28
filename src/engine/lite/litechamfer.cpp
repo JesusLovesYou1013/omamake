@@ -206,7 +206,25 @@ struct Section {
     double size = 0;
     vec3 centre{0, 0, 0};    // a round's centre and radius (the true round its points stand for)
     double r = 0;
+    // Where a leg runs off its face into the body's material (a bevel bigger than the face it is on, running past the
+    // face's far edge into the body below): the tool's side there stays on that face's own plane, not out past it,
+    // or its margin would cut that material too (outline()).
+    bool pinA = false, pinB = false;
 };
+
+// Whether `q` lies in the body's material: its triangles' winding number round q (each triangle's solid angle seen
+// from q, summed), about 1 inside and 0 outside.
+bool inMaterial(const Topo &topo, const vec3 &q) {
+    double sum = 0;
+    for (std::size_t k = 0; k + 2 < topo.tri.size(); k += 3) {
+        const vec3 a = topo.pos[topo.tri[k]] - q, b = topo.pos[topo.tri[k + 1]] - q, c = topo.pos[topo.tri[k + 2]] - q;
+        const double la_ = la::length(a), lb = la::length(b), lc = la::length(c);
+        const double num = la::dot(a, la::cross(b, c));
+        const double den = la_ * lb * lc + la::dot(a, b) * lc + la::dot(b, c) * la_ + la::dot(c, a) * lb;
+        sum += 2 * std::atan2(num, den);
+    }
+    return std::abs(sum) / (4 * M_PI) > 0.5;
+}
 bool sectionAt(const Frame &f, const ChamferEdge &c, int steps, Section &s) {
     double phi = std::acos(std::clamp(la::dot(f.u1, f.u2), -1.0, 1.0));
     if (rounds(c.kind)) {
@@ -268,9 +286,27 @@ std::vector<vec3> outline(const Frame &f, const Section &s, double out, double m
     std::vector<vec3> pts{s.a};
     pts.insert(pts.end(), s.arc.begin(), s.arc.end());
     pts.push_back(s.b);
-    pts.push_back(s.b + f.n2 * (margin * out));
-    pts.push_back(f.p + unit(f.n1 + f.n2) * (margin * out * 1.5));
-    pts.push_back(s.a + f.n1 * (margin * out));
+    if (!s.pinA && !s.pinB) {
+        pts.push_back(s.b + f.n2 * (margin * out));
+        pts.push_back(f.p + unit(f.n1 + f.n2) * (margin * out * 1.5));
+        pts.push_back(s.a + f.n1 * (margin * out));
+        return pts;
+    }
+    // A pinned side runs along its own face's plane, from its leg's end back past the edge (Section::pinA/B).
+    const vec3 backB = f.p - f.u2 * (margin * 1.5), backA = f.p - f.u1 * (margin * 1.5);
+    if (s.pinA && s.pinB) {
+        pts.push_back(backB);
+        pts.push_back(f.p - (f.u1 + f.u2) * (margin * 1.5));
+        pts.push_back(backA);
+    } else if (s.pinB) {
+        pts.push_back(backB);
+        pts.push_back(backB + f.n1 * (margin * out));
+        pts.push_back(s.a + f.n1 * (margin * out));
+    } else {
+        pts.push_back(s.b + f.n2 * (margin * out));
+        pts.push_back(backA + f.n2 * (margin * out));
+        pts.push_back(backA);
+    }
     return pts;
 }
 
@@ -870,6 +906,23 @@ bool edgeTool(const Topo &topo, const Edge &e, Tool &tool, std::string &why, std
         size = std::max(size, sections[j].size);
     }
     const double out = tool.cut ? 1 : -1, margin = std::clamp(size * 0.05, 1e-3, 1.0);
+    // A cut whose leg runs off its face into material (2026-12-24: a 38.1 mm chamfer on a 30 mm boss standing on a
+    // block ran down past the boss into the block; the margin out past the boss's face cut a 1 mm shelf into the
+    // block, where the Heavy engine's stops on the face's plane): that side pinned to the plane. Looked at once, in
+    // the middle of the edge; a leg ending in the air (every bevel or round no bigger than its faces) is as before.
+    if (tool.cut) {
+        const Section &mid = sections[n / 2];
+        const Frame &mf = frames[n / 2];
+        const bool pinA = inMaterial(topo, mid.a + mf.n1 * (margin * 0.5)), pinB = inMaterial(topo, mid.b + mf.n2 * (margin * 0.5));
+        if (pinA || pinB) {
+            for (Section &s : sections) {
+                s.pinA = pinA;
+                s.pinB = pinB;
+            }
+            std::fprintf(stderr, "chamfer: Lite: edge %d: the %s past %s face into the body's material: the tool kept to that face's plane there\n",
+                         e.id, rounds(e.spec.kind) ? "round runs" : "bevel runs", pinA && pinB ? "both its faces" : "one");
+        }
+    }
     vec3 centre, axis;
     double radius = 0;
     if (rimAxis(topo, e, centre, axis, radius)) {

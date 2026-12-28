@@ -1,13 +1,13 @@
 #!/bin/bash
-# make.sh <design name> <out.omamake> [step file] [delete points json] : build one parity test design (designs.qml) in
+# make.sh <design name> <out.omamake> [step file] [delete points json] (MAKE_R=<mm>: a fillet radius) : build one parity test design (designs.qml) in
 # the Heavy engine (MAKE_ENGINE=lite: Lite), headless, and save it. The sweep then makes it again in both engines. Test only.
 set -u
-HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); NAME=$1; OUTF=$(realpath -m "$2"); STEP=${3:-}; PTS=${4:-[]}
+HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); NAME=$1; OUTF=$(realpath -m "$2"); STEP=${3:-}; PTS=${4:-[]}; RAD=${MAKE_R:-1}
 W=$(mktemp -d); mkdir -p "$W"/{xdg/config,xdg/data,xdg/state,xdg/cache,run}; chmod 700 "$W/run"; cp -r "$PROJ/qml" "$W/qml"
-python3 -I - "$HERE/designs.qml" "$W" "$NAME" "$OUTF" "$STEP" "$PTS" <<'PY'
+python3 -I - "$HERE/designs.qml" "$W" "$NAME" "$OUTF" "$STEP" "$PTS" "$RAD" <<'PY'
 import sys
-src, w, name, out, step, pts = sys.argv[1:]
-t = open(src).read().replace("MAKE_DESIGN", name).replace("MAKE_OUT", out).replace("MAKE_STEP", step).replace("MAKE_DELPTS", pts)
+src, w, name, out, step, pts, rad = sys.argv[1:]
+t = open(src).read().replace("MAKE_DESIGN", name).replace("MAKE_OUT", out).replace("MAKE_STEP", step).replace("MAKE_DELPTS", pts).replace("MAKE_R", rad)
 m = open(w + "/qml/Main.qml").read(); i = m.rstrip().rfind('}'); open(w + "/qml/Main.qml", "w").write(m[:i] + t + "\n}\n")
 PY
 cd "$W"

@@ -116,6 +116,9 @@
                         if (best >= 0 && bd < 0.05 && doc.deleteEdges([doc.edgeRef(best)]).ok) ++n }
                     root.mkSay("deleted " + n + " of " + MAKE_DELPTS.length + " edges") },
             () => root.mkRound("fillet", "radius", 2.54, 2.54, [], root.mkFlatFaces(0, 0, 1, true))]
+        // Fillet the top of an imported part (MAKE_STEP) at MAKE_R mm: every flat face looking up at the top height.
+        designs["import-fillet-top"] = [() => doc.importFile("MAKE_STEP"), root.mkWaitBodies,
+            () => root.mkRound("fillet", "radius", MAKE_R, MAKE_R, [], root.mkFlatFaces(0, 0, 1, true))]
         return designs[name]
     }
     Timer {

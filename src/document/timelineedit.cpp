@@ -1658,6 +1658,8 @@ QVariantMap Document::facesPlaced(const QVariantMap &spec) const {
         if (where.isEmpty())
             continue;
         area.insert(QStringLiteral("where"), where.toVariantMap());
+        if (!area.contains(QStringLiteral("held")))   // the body it is on, as the rebuild follows bodies
+            area.insert(QStringLiteral("held"), QVariantMap{{QStringLiteral("body"), body}, {QStringLiteral("face"), face - base}});
         v = area;
         any = true;
     }

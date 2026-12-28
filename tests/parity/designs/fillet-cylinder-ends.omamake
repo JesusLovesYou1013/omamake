@@ -1,0 +1,375 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 3,
+            "key": "b3",
+            "mesh": {
+                "bounds_max_mm": [
+                    10,
+                    10,
+                    25
+                ],
+                "bounds_min_mm": [
+                    -10,
+                    -10,
+                    0
+                ],
+                "edges": 4,
+                "faces": 5,
+                "points": 0,
+                "triangles": 6752
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                3
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "fillet-cylinder-ends",
+            "next_sketch": 2,
+            "parent": -1,
+            "sketches": [
+                1
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Heavy (OpenCascade)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-24T21:36:02.110Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "arcs": [
+                1
+            ],
+            "at": "2026-12-24T21:36:02.120Z",
+            "before": {
+                "drop": {
+                    "arcs": [
+                        1
+                    ],
+                    "points": [
+                        1,
+                        2
+                    ]
+                },
+                "next": {
+                    "arc": 1,
+                    "constraint": 1,
+                    "curve": 1,
+                    "line": 1,
+                    "point": 1
+                }
+            },
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "in_sketch": 1,
+            "lines": [
+            ],
+            "new_points": [
+                1,
+                2
+            ],
+            "sketch": 1,
+            "snapshot": 1,
+            "summary": "Drew a Center Diameter Circle",
+            "tool": "circlec",
+            "type": "shape"
+        },
+        {
+            "at": "2026-12-24T21:36:02.122Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T21:36:02.132Z",
+            "body": 2,
+            "components": [
+            ],
+            "created": [
+                2
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "d1": 25,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "new",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        },
+        {
+            "at": "2026-12-24T21:36:02.421Z",
+            "body": 3,
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "corner": "blend",
+                "feature": "fillet",
+                "sets": [
+                    {
+                        "angle": 45,
+                        "chain": false,
+                        "d1": 2,
+                        "d2": 2,
+                        "edges": [
+                        ],
+                        "faces": [
+                            {
+                                "body": 2,
+                                "face": 1,
+                                "where": {
+                                    "area": 313.95259840350377,
+                                    "c": [
+                                        1.212500617940744e-16,
+                                        -3.901064921065093e-16,
+                                        25.000000000000004
+                                    ],
+                                    "flat": true,
+                                    "n": [
+                                        0,
+                                        0,
+                                        1
+                                    ]
+                                }
+                            },
+                            {
+                                "body": 2,
+                                "face": 2,
+                                "where": {
+                                    "area": 313.95259840350377,
+                                    "c": [
+                                        -2.922704449338526e-16,
+                                        -9.123591962922696e-17,
+                                        0
+                                    ],
+                                    "flat": true,
+                                    "n": [
+                                        0,
+                                        0,
+                                        -1
+                                    ]
+                                }
+                            }
+                        ],
+                        "features": [
+                        ],
+                        "flip": false,
+                        "points": [
+                        ],
+                        "type": "radius"
+                    }
+                ]
+            },
+            "summary": "Fillet: 2 edges, 0.07874 in, Blend corners",
+            "swaps": [
+                [
+                    2,
+                    3
+                ]
+            ],
+            "token": 2,
+            "type": "fillet"
+        }
+    ],
+    "name": "fillet-cylinder-ends",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 2
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-24T21:36:02.698Z",
+    "sketch_changed_at": {
+        "1": "2026-12-24T21:36:02.698Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+                {
+                    "a": 2,
+                    "b": 2,
+                    "centre": 1,
+                    "circle": true,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "radius_mm": 10
+                }
+            ],
+            "component": 0,
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 2,
+                "constraint": 1,
+                "curve": 1,
+                "line": 1,
+                "point": 3
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 0,
+                    "v": 0,
+                    "xyz_mm": [
+                        0,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": true,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 10,
+                    "v": 0,
+                    "xyz_mm": [
+                        10,
+                        0,
+                        0
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "KLUv/WQXDc0aAOaZYkYQjTgdWQ5KAQCSiosAECjNgpwUWFcHBLuiJ+Qe5t7nX4T0R/v+CxB1259LCq4u7JtCAdCQgw0NmvCwn2L/Z8QW+KQ32TIFVgBSAE8AXorF81Is+GTJ6lg9gCybLO+lAIpRKAGn68YCO4J4QAwpFajVarXm/dwr39Vjx1AMufCRxAgVBPlI42cPkAxYBBoTrIhJPIkocWQfhDpAog6QDUHURw0plahmnFSm8AtJjcKPmmFDDELRJHISJVxrQmJ8P7cjca3971ccrv0tkBh3t5Px7zNr3k5nRzKbaBtWIyFO13JoWJV45fOHDigMCgpScGTYNLPsFKPz0yPj/g3nXtcnpVmXTWRQyBKjhet3v//rYGTEiZKMAqFSNTx2BFFfBdGo/h7OJx4IiGhwgmUQ29adxRe7nUxSwiQlktXBs27YESR9pecmNzlLRQO4uMopl/mFYl4vjmlNs8AVbUMr/muXl5J9LC7NM9f0tmHYf0w9tj37f7moxwNQri8w+heAbd5NK/R/hi/O1QGBBqiBWUlSUpAUpjXxBcgYpqzMAxJAUTggjTkjMA4po0gwIyMSJihMSaqVNaZgwUtjDAyT8feDNCi+OEkBOmThY0JWiUmK+2cYzPnjrRI878X1pkBxkB75ZqW2mit92LLYEc6sGvYbBKOiajaAIfrXX3ca3yuQ3dyK1EeqycZ6d/Dx70Al2KTEAwFFyCIp/qimC9KomjwxnWD+dyLumY63jD/PBrpCLMy9mf8N7bS+gHm8GoEw31z0IYDPNhLbGwGKgEqPgtO9ViiFI2vHhTgCpyka/p1UqdcjgHyUoLeAQht/RTU6tTYu38L11JpZkWL1VTSwrTx+60X0NOlMYmc8o6CJOPhhBqTyapzohKkklaRVlaxpeArlI3gIycRzaIT1C2Yc31/q7ZiBPiGYGUUtuO23jdb/Up+uKqZLektUwTigqVQ+LKkDmrxfl83QHBNYosVpSdDqcIQcbVQN0vb+3w6uwMJ+HOSFE9t7fSoXY7O5JC2OirBhiSpgQv1ddddsHjAD6XoiZ66nbZbYJqjZt4EceoB+RkJA+UTV00id2YTmJTnArM3lKX8Q44RJJnxzkGBiqhBYb7aRyH1R+XEv09R6cN5JqagH2FgFJV6SVg==",
+            "id": 3
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

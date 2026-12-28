@@ -3587,11 +3587,61 @@ bool Document::runPlan(Document &r, const std::vector<BuildStep> &plan, bool lit
                         }
                         continue;
                     }
+                    // The body it was on, by the step's own record (held), as the rebuild numbers it; a whole-model face
+                    // number is the other engine's numbering too, so it only says which body when nothing else does.
                     const int face = area.value(QStringLiteral("face"), -1).toInt();
-                    const int body = r.bodyOfPart(QStringLiteral("face"), face), base = body ? r.partBase(QStringLiteral("face"), body) : -1;
-                    const int g = base < 0 ? -1 : r.faceByWhere(body, face - base, where);
+                    const QVariantMap held = area.value(QStringLiteral("held")).toMap();
+                    int body = 0, hint = -1;
+                    if (!held.isEmpty()) {
+                        const int was = held.value(QStringLiteral("body")).toInt();
+                        const auto mapped = toR.find(was);
+                        body = mapped != toR.end() ? mapped->second : was;
+                        hint = held.value(QStringLiteral("face"), -1).toInt();
+                    }
+                    if (!body || !r.m_bodies.count(body)) {
+                        body = r.bodyOfPart(QStringLiteral("face"), face);
+                        hint = -1;
+                    }
+                    int base = body ? r.partBase(QStringLiteral("face"), body) : -1;
+                    if (hint < 0 && base >= 0)
+                        hint = face - base;
+                    int g = base < 0 ? -1 : r.faceByWhere(body, hint, where);
+                    if (g < 0)                       // not on that body (an older step with no record of its body): any body
+                        for (const auto &entry : r.m_bodies) {
+                            const int b = entry.first, bb = r.partBase(QStringLiteral("face"), b);
+                            const int found = bb < 0 ? -1 : r.faceByWhere(b, -1, where);
+                            if (found >= 0) {
+                                body = b;
+                                base = bb;
+                                g = found;
+                                break;
+                            }
+                        }
                     if (g < 0) {
                         unplaced = true;
+                        // For the log: what it looked for, and the faces nearest it that face the same way.
+                        if (const omamake::Mesh *m = body ? r.meshIfAlive(body) : nullptr) {
+                            const QVariantList c = where.value(QStringLiteral("c")).toList(), nn = where.value(QStringLiteral("n")).toList();
+                            std::vector<std::pair<double, QString>> near;
+                            for (std::size_t i = 0; i < m->faceCount; ++i) {
+                                const QJsonObject q = r.faceWhere(body, int(i));
+                                const QJsonArray qc = q.value(QStringLiteral("c")).toArray(), qn = q.value(QStringLiteral("n")).toArray();
+                                if (qc.size() != 3 || qn.size() != 3 || c.size() != 3 || nn.size() != 3)
+                                    continue;
+                                if (qn[0].toDouble() * nn[0].toDouble() + qn[1].toDouble() * nn[1].toDouble() + qn[2].toDouble() * nn[2].toDouble() < 0.99)
+                                    continue;
+                                const double d = std::hypot(qc[0].toDouble() - c[0].toDouble(), qc[1].toDouble() - c[1].toDouble(), qc[2].toDouble() - c[2].toDouble());
+                                near.push_back({d, QStringLiteral("face %1 at (%2 %3 %4) area %5").arg(i).arg(qc[0].toDouble(), 0, 'f', 3).arg(qc[1].toDouble(), 0, 'f', 3)
+                                                       .arg(qc[2].toDouble(), 0, 'f', 3).arg(q.value(QStringLiteral("area")).toDouble(), 0, 'f', 4)});
+                            }
+                            std::sort(near.begin(), near.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+                            QStringList said;
+                            for (std::size_t i = 0; i < near.size() && i < 3; ++i)
+                                said << near[i].second;
+                            qInfo().noquote() << "timeline: an extrude's face not found by where it was: wanted"
+                                              << QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(where)).toJson(QJsonDocument::Compact))
+                                              << "| nearest facing the same way:" << (said.isEmpty() ? QStringLiteral("none") : said.join(QStringLiteral("; ")));
+                        }
                         continue;
                     }
                     area.insert(QStringLiteral("face"), base + g);

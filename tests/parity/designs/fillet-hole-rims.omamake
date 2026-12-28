@@ -1,0 +1,728 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 5,
+            "key": "b5",
+            "mesh": {
+                "bounds_max_mm": [
+                    40,
+                    30,
+                    10
+                ],
+                "bounds_min_mm": [
+                    0,
+                    -2.220446049250313e-16,
+                    0
+                ],
+                "edges": 26,
+                "faces": 14,
+                "points": 12,
+                "triangles": 6152
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                5
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "fillet-hole-rims",
+            "next_sketch": 3,
+            "parent": -1,
+            "sketches": [
+                1,
+                2
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Heavy (OpenCascade)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-24T21:36:02.221Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "at": "2026-12-24T21:36:02.232Z",
+            "constraints": [
+                1,
+                2,
+                3
+            ],
+            "corners": [
+                1,
+                3,
+                2,
+                4
+            ],
+            "in_sketch": 1,
+            "lines": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "sketch": 1,
+            "summary": "Drew a 2-Point Rectangle (Line1 to Line4)",
+            "type": "rectangle"
+        },
+        {
+            "at": "2026-12-24T21:36:02.234Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T21:36:02.240Z",
+            "body": 1,
+            "components": [
+            ],
+            "created": [
+                1
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "d1": 10,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "new",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        },
+        {
+            "active_component": 0,
+            "at": "2026-12-24T21:36:02.513Z",
+            "component": 0,
+            "id": 2,
+            "name": "Sketch2",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                10
+            ],
+            "summary": "Created Sketch2 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "arcs": [
+                1
+            ],
+            "at": "2026-12-24T21:36:02.526Z",
+            "before": {
+                "drop": {
+                    "arcs": [
+                        1
+                    ],
+                    "points": [
+                        1,
+                        2
+                    ]
+                },
+                "next": {
+                    "arc": 1,
+                    "constraint": 1,
+                    "curve": 1,
+                    "line": 1,
+                    "point": 1
+                }
+            },
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "in_sketch": 2,
+            "lines": [
+            ],
+            "new_points": [
+                1,
+                2
+            ],
+            "sketch": 2,
+            "snapshot": 1,
+            "summary": "Drew a Center Diameter Circle",
+            "tool": "circlec",
+            "type": "shape"
+        },
+        {
+            "arcs": [
+                2
+            ],
+            "at": "2026-12-24T21:36:02.527Z",
+            "before": {
+                "drop": {
+                    "arcs": [
+                        2
+                    ],
+                    "points": [
+                        3,
+                        4
+                    ]
+                },
+                "next": {
+                    "arc": 2,
+                    "constraint": 1,
+                    "curve": 1,
+                    "line": 1,
+                    "point": 3
+                }
+            },
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "in_sketch": 2,
+            "lines": [
+            ],
+            "new_points": [
+                3,
+                4
+            ],
+            "sketch": 2,
+            "snapshot": 2,
+            "summary": "Drew a Center Diameter Circle",
+            "tool": "circlec",
+            "type": "shape"
+        },
+        {
+            "at": "2026-12-24T21:36:02.530Z",
+            "name": "Sketch2",
+            "sketch": 2,
+            "summary": "Finished Sketch2",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T21:36:02.593Z",
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 2
+                    },
+                    {
+                        "kind": "sketch",
+                        "profile": 1,
+                        "sketch": 2
+                    }
+                ],
+                "d1": -1,
+                "d2": 0,
+                "extent1": "all",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "cut",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: cut Body1",
+            "swaps": [
+                [
+                    1,
+                    4
+                ]
+            ],
+            "token": 2,
+            "type": "extrude"
+        },
+        {
+            "at": "2026-12-24T21:36:02.921Z",
+            "body": 5,
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "corner": "blend",
+                "feature": "fillet",
+                "sets": [
+                    {
+                        "angle": 45,
+                        "chain": false,
+                        "d1": 1.5,
+                        "d2": 1.5,
+                        "edges": [
+                        ],
+                        "faces": [
+                            {
+                                "body": 4,
+                                "face": 1,
+                                "where": {
+                                    "area": 1071.3804606418096,
+                                    "c": [
+                                        20.21098124219923,
+                                        15.000000004988923,
+                                        9.999999999999998
+                                    ],
+                                    "flat": true,
+                                    "n": [
+                                        0,
+                                        0,
+                                        1
+                                    ]
+                                }
+                            }
+                        ],
+                        "features": [
+                        ],
+                        "flip": false,
+                        "points": [
+                        ],
+                        "type": "radius"
+                    }
+                ]
+            },
+            "summary": "Fillet: 6 edges, 0.05906 in, Blend corners",
+            "swaps": [
+                [
+                    4,
+                    5
+                ]
+            ],
+            "token": 3,
+            "type": "fillet"
+        }
+    ],
+    "name": "fillet-hole-rims",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 3
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-24T21:36:03.115Z",
+    "sketch_changed_at": {
+        "1": "2026-12-24T21:36:03.115Z",
+        "2": "2026-12-24T21:36:03.115Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+            ],
+            "component": 0,
+            "constraints": [
+                {
+                    "first": 1,
+                    "id": 1,
+                    "second": 2,
+                    "type": "perpendicular"
+                },
+                {
+                    "first": 1,
+                    "id": 2,
+                    "second": 3,
+                    "type": "parallel"
+                },
+                {
+                    "first": 2,
+                    "id": 3,
+                    "second": 4,
+                    "type": "parallel"
+                }
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 3,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 40
+                },
+                {
+                    "a": 3,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 30
+                },
+                {
+                    "a": 2,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "length_mm": 40
+                },
+                {
+                    "a": 4,
+                    "b": 1,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "length_mm": 30
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 1,
+                "constraint": 4,
+                "curve": 1,
+                "line": 5,
+                "point": 5
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 0,
+                    "v": 0,
+                    "xyz_mm": [
+                        0,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 40,
+                    "v": 30,
+                    "xyz_mm": [
+                        40,
+                        30,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 40,
+                    "v": 0,
+                    "xyz_mm": [
+                        40,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 0,
+                    "v": 30,
+                    "xyz_mm": [
+                        0,
+                        30,
+                        0
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        },
+        {
+            "arcs": [
+                {
+                    "a": 2,
+                    "b": 2,
+                    "centre": 1,
+                    "circle": true,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "radius_mm": 5
+                },
+                {
+                    "a": 4,
+                    "b": 4,
+                    "centre": 3,
+                    "circle": true,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "radius_mm": 4
+                }
+            ],
+            "component": 0,
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "id": 2,
+            "key": "s2",
+            "lines": [
+            ],
+            "links": [
+            ],
+            "name": "Sketch2",
+            "next": {
+                "arc": 3,
+                "constraint": 1,
+                "curve": 1,
+                "line": 1,
+                "point": 5
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    10
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 12,
+                    "v": 15,
+                    "xyz_mm": [
+                        12,
+                        15,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": true,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 17,
+                    "v": 15,
+                    "xyz_mm": [
+                        17,
+                        15,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 28,
+                    "v": 15,
+                    "xyz_mm": [
+                        28,
+                        15,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": true,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 32,
+                    "v": 15,
+                    "xyz_mm": [
+                        32,
+                        15,
+                        10
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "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",
+            "id": 5
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

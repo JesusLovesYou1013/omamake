@@ -1,7 +1,9 @@
 """summary.py <out dir> : results.tsv and a verdict count from a sweep.sh run (test only).
 
 Verdicts, per design:
-  MATCH        both engines made and exported it; their surfaces lie within TOL mm of each other everywhere sampled
+  MATCH        both engines made and exported it; their surfaces lie within TOL mm of each other everywhere sampled,
+               or the two STEP files are the same entity for entity, every number within SAME (the sampled distance
+               misreads a solid OpenCascade calls invalid, even measured against an exact copy of itself)
   DIFFERS      both made it, but some point of one lies more than TOL mm from the other (the shape differs)
   LITE-FAILS   Heavy made it, Lite stopped (or made no body, or didn't export)
   HEAVY-FAILS  the other way round
@@ -10,7 +12,23 @@ Verdicts, per design:
 import collections, os, re, sys
 
 TOL = 0.01   # mm: Lite's own STEP writer holds its edges within 0.00002 mm of the true surfaces
+SAME = 1e-9  # mm (or unit vector part): float rounding only
 out = sys.argv[1]
+NUM = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
+
+
+def same_step(a, b):
+    """Whether two STEP files hold the same entities, their numbers differing by float rounding only."""
+    try:
+        ta, tb = (re.sub(r"\s+", "", open(x, errors="replace").read().split("DATA;", 1)[1]) for x in (a, b))
+    except (OSError, IndexError):
+        return False
+    # Entity numbers (#123) are text, not values: keep them in the skeleton.
+    sa, sb = (NUM.sub("N", re.sub(r"#(\d+)", r"#I\1", x)) for x in (ta, tb))
+    if sa != sb:
+        return False
+    na, nb = (NUM.findall(re.sub(r"#\d+", "#", x)) for x in (ta, tb))
+    return len(na) == len(nb) and all(abs(float(x) - float(y)) <= SAME for x, y in zip(na, nb))
 
 
 def read(path):
@@ -60,13 +78,17 @@ for name in sorted(os.listdir(out)):
         v = "NO-COMPARE"
     else:
         v = "MATCH" if dev <= TOL else "DIFFERS"
+        if v == "DIFFERS" and same_step(os.path.join(d, "heavy", "model.step"), os.path.join(d, "lite", "model.step")):
+            v, where = "MATCH", "same STEP to 1e-9"
+            dev = 0.0
     count[v] += 1
     rows.append([name, v, f"{dev:.5f}" if dev is not None else "", where, vo.group(1) if vo else "",
                  f"{h['build_ms'] / 1000:.1f}", f"{l['build_ms'] / 1000:.1f}", str(h["mb"]), str(l["mb"]), l["route"],
-                 h["why"][:160], l["why"][:160], src])
+                 h["why"][:160], l["why"][:160], f"{h['volume']:.6f}", f"{l['volume']:.6f}", str(h["bodies"]), str(l["bodies"]), src])
 with open(os.path.join(out, "results.tsv"), "w") as f:
     f.write("\t".join(["design", "verdict", "most apart mm", "where (heavy file coords)", "volume off %", "heavy build s", "lite build s",
-                       "heavy peak MB", "lite peak MB", "lite export", "heavy stopped", "lite stopped", "source"]) + "\n")
+                       "heavy peak MB", "lite peak MB", "lite export", "heavy stopped", "lite stopped",
+                       "heavy volume", "lite volume", "heavy bodies", "lite bodies", "source"]) + "\n")
     for r in rows:
         f.write("\t".join(r) + "\n")
 print(f"{len(rows)} designs: " + ", ".join(f"{k} {v}" for k, v in count.most_common()))

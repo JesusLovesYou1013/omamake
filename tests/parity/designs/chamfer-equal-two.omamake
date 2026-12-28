@@ -1,0 +1,477 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 3,
+            "key": "b3",
+            "mesh": {
+                "bounds_max_mm": [
+                    40,
+                    30,
+                    20
+                ],
+                "bounds_min_mm": [
+                    -4.440892098500626e-16,
+                    -4.440892098500626e-16,
+                    -5.551115123125783e-16
+                ],
+                "edges": 28,
+                "faces": 14,
+                "points": 16,
+                "triangles": 28
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                3
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "chamfer-equal-two",
+            "next_sketch": 2,
+            "parent": -1,
+            "sketches": [
+                1
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Heavy (OpenCascade)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-24T21:36:02.191Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "at": "2026-12-24T21:36:02.201Z",
+            "constraints": [
+                1,
+                2,
+                3
+            ],
+            "corners": [
+                1,
+                3,
+                2,
+                4
+            ],
+            "in_sketch": 1,
+            "lines": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "sketch": 1,
+            "summary": "Drew a 2-Point Rectangle (Line1 to Line4)",
+            "type": "rectangle"
+        },
+        {
+            "at": "2026-12-24T21:36:02.202Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T21:36:02.208Z",
+            "body": 1,
+            "components": [
+            ],
+            "created": [
+                1
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "d1": 20,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "new",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        },
+        {
+            "at": "2026-12-24T21:36:02.504Z",
+            "body": 2,
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "corner": "chamfer",
+                "feature": "chamfer",
+                "sets": [
+                    {
+                        "angle": 45,
+                        "chain": false,
+                        "d1": 2,
+                        "d2": 2,
+                        "edges": [
+                        ],
+                        "faces": [
+                            {
+                                "body": 1,
+                                "face": 5,
+                                "where": {
+                                    "area": 1200,
+                                    "c": [
+                                        20,
+                                        15,
+                                        20
+                                    ],
+                                    "flat": true,
+                                    "n": [
+                                        0,
+                                        0,
+                                        1
+                                    ]
+                                }
+                            }
+                        ],
+                        "features": [
+                        ],
+                        "flip": false,
+                        "points": [
+                        ],
+                        "type": "equal"
+                    }
+                ]
+            },
+            "summary": "Chamfer: 4 edges, 0.07874 in",
+            "swaps": [
+                [
+                    1,
+                    2
+                ]
+            ],
+            "token": 2,
+            "type": "chamfer"
+        },
+        {
+            "at": "2026-12-24T21:36:02.829Z",
+            "body": 3,
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "corner": "chamfer",
+                "feature": "chamfer",
+                "sets": [
+                    {
+                        "angle": 45,
+                        "chain": false,
+                        "d1": 3,
+                        "d2": 1.5,
+                        "edges": [
+                        ],
+                        "faces": [
+                            {
+                                "body": 2,
+                                "face": 3,
+                                "where": {
+                                    "area": 1200,
+                                    "c": [
+                                        20,
+                                        15,
+                                        0
+                                    ],
+                                    "flat": true,
+                                    "n": [
+                                        0,
+                                        0,
+                                        -1
+                                    ]
+                                }
+                            }
+                        ],
+                        "features": [
+                        ],
+                        "flip": false,
+                        "points": [
+                        ],
+                        "type": "two"
+                    }
+                ]
+            },
+            "summary": "Chamfer: 4 edges, 0.1181 in × 0.05906 in",
+            "swaps": [
+                [
+                    2,
+                    3
+                ]
+            ],
+            "token": 3,
+            "type": "chamfer"
+        }
+    ],
+    "name": "chamfer-equal-two",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 2
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-24T21:36:03.078Z",
+    "sketch_changed_at": {
+        "1": "2026-12-24T21:36:03.078Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+            ],
+            "component": 0,
+            "constraints": [
+                {
+                    "first": 1,
+                    "id": 1,
+                    "second": 2,
+                    "type": "perpendicular"
+                },
+                {
+                    "first": 1,
+                    "id": 2,
+                    "second": 3,
+                    "type": "parallel"
+                },
+                {
+                    "first": 2,
+                    "id": 3,
+                    "second": 4,
+                    "type": "parallel"
+                }
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 3,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 40
+                },
+                {
+                    "a": 3,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 30
+                },
+                {
+                    "a": 2,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "length_mm": 40
+                },
+                {
+                    "a": 4,
+                    "b": 1,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "length_mm": 30
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 1,
+                "constraint": 4,
+                "curve": 1,
+                "line": 5,
+                "point": 5
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 0,
+                    "v": 0,
+                    "xyz_mm": [
+                        0,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 40,
+                    "v": 30,
+                    "xyz_mm": [
+                        40,
+                        30,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 40,
+                    "v": 0,
+                    "xyz_mm": [
+                        40,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 0,
+                    "v": 30,
+                    "xyz_mm": [
+                        0,
+                        30,
+                        0
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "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",
+            "id": 3
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

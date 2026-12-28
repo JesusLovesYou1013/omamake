@@ -1,0 +1,357 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 1,
+            "key": "b1",
+            "mesh": {
+                "bounds_max_mm": [
+                    15,
+                    14.995026588439941,
+                    20
+                ],
+                "bounds_min_mm": [
+                    -15,
+                    -14.995026588439941,
+                    0
+                ],
+                "edges": 4,
+                "faces": 4,
+                "points": 0,
+                "triangles": 772
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                1
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "revolve-full",
+            "next_sketch": 2,
+            "parent": -1,
+            "sketches": [
+                1
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Heavy (OpenCascade)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-24T21:35:54.093Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                -1,
+                0
+            ],
+            "on": "front",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on front",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                0,
+                1
+            ]
+        },
+        {
+            "at": "2026-12-24T21:35:54.099Z",
+            "constraints": [
+                1,
+                2,
+                3
+            ],
+            "corners": [
+                1,
+                3,
+                2,
+                4
+            ],
+            "in_sketch": 1,
+            "lines": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "sketch": 1,
+            "summary": "Drew a 2-Point Rectangle (Line1 to Line4)",
+            "type": "rectangle"
+        },
+        {
+            "at": "2026-12-24T21:35:54.100Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T21:35:54.108Z",
+            "body": 1,
+            "components": [
+            ],
+            "created": [
+                1
+            ],
+            "spec": {
+                "amount": "angle",
+                "angle": 360,
+                "arc": 0,
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "axis": {
+                    "kind": "origin",
+                    "name": "Z",
+                    "part": "axis"
+                },
+                "kind": "revolve",
+                "mode": "one",
+                "op1": "new",
+                "skip1": [
+                ],
+                "start": 0,
+                "startAmount": "angle",
+                "startArc": 0
+            },
+            "summary": "Revolve: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        }
+    ],
+    "name": "revolve-full",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 2
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-24T21:35:54.379Z",
+    "sketch_changed_at": {
+        "1": "2026-12-24T21:35:54.379Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+            ],
+            "component": 0,
+            "constraints": [
+                {
+                    "first": 1,
+                    "id": 1,
+                    "second": 2,
+                    "type": "perpendicular"
+                },
+                {
+                    "first": 1,
+                    "id": 2,
+                    "second": 3,
+                    "type": "parallel"
+                },
+                {
+                    "first": 2,
+                    "id": 3,
+                    "second": 4,
+                    "type": "parallel"
+                }
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 3,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 10
+                },
+                {
+                    "a": 3,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 20
+                },
+                {
+                    "a": 2,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "length_mm": 10
+                },
+                {
+                    "a": 4,
+                    "b": 1,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "length_mm": 20
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 1,
+                "constraint": 4,
+                "curve": 1,
+                "line": 5,
+                "point": 5
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "front",
+                "normal": [
+                    0,
+                    -1,
+                    0
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    0,
+                    1
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 5,
+                    "v": 0,
+                    "xyz_mm": [
+                        5,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 15,
+                    "v": 20,
+                    "xyz_mm": [
+                        15,
+                        0,
+                        20
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 15,
+                    "v": 0,
+                    "xyz_mm": [
+                        15,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 5,
+                    "v": 20,
+                    "xyz_mm": [
+                        5,
+                        0,
+                        20
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "KLUv/WQBCs0RAKZRQzhQi9MBkKmo6qqqlSQRFZuZwYeM2ZrArDMiKU2mTosSe8T8dWo7bC6DwuIkPfoFyF81LtFI23vLFDcANgAyAPbb+NN4WbOFG36yD4NU2tTMDcEcuui8LFG/T+eF3UXwDm6CRnFNoCzKo8zdB45m49FsLviNOjUVpJJHVAKBXYjEgZ2auRwGMINMojxxsnYbMdZYw7AVG25oxW0btxEXGHxwHAUCcWtM/sfaGwcW4rTSFsv8T6fELj91NaZly+rqd78dMjo8NDg2IiA1y274jToLD1cbY6IUxVPVbvh5XZe8puQCk0qKukQwViWpIK800pZVpUXZCcB8wKQr1f/If8jEGu13RaHQ/5Wk5sADgKOoUWVHkoKCJDWWAwCDERlRNxIgYTgYTlIMYpijyAiIEUyKRiKZtDBFyQGHpCYv05Osiokq3WAA3PbamJjRtaoqolJ1BYHl6geOiTXhOx/jK7/gKp4eUNioqSo9YaVHjFlhacahTfu3oNz8EBbcm+qS8FGp1eB4KmRZzp4tZ1QS6Dqk2/LBLFOXeJx8FEZm/S4cOdr7isrFqNzMgJo1bLxG8ferfoGQ+Qn2wUem9VbCW1sNpPCQtjue/ab2ph0WtK5qnQl0Z8mRDjpl86KRMAh1CCoP1tQuH4ZE0wcYQ9LwNSQd7KKaoFY0mxIxCLvOmykiqfYu5NsSZkcFGHxj9y3SHyEIVbPnjS7qT8QWCfTbod+5cl5su1eaHKIVyccnFv/zAb46dKsaNwfwCA==",
+            "id": 1
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

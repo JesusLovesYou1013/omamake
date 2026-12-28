@@ -1,0 +1,491 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 7,
+            "key": "b7",
+            "mesh": {
+                "bounds_max_mm": [
+                    36,
+                    20,
+                    7
+                ],
+                "bounds_min_mm": [
+                    0,
+                    0,
+                    0
+                ],
+                "edges": 12,
+                "faces": 6,
+                "points": 8,
+                "triangles": 20
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                7
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "face-push-lite",
+            "next_sketch": 2,
+            "parent": -1,
+            "sketches": [
+                1
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Lite (Manifold3D)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-24T22:15:26.206Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "at": "2026-12-24T22:15:26.213Z",
+            "constraints": [
+                1,
+                2,
+                3
+            ],
+            "corners": [
+                1,
+                3,
+                2,
+                4
+            ],
+            "in_sketch": 1,
+            "lines": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "sketch": 1,
+            "summary": "Drew a 2-Point Rectangle (Line1 to Line4)",
+            "type": "rectangle"
+        },
+        {
+            "at": "2026-12-24T22:15:26.215Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-24T22:15:26.217Z",
+            "body": 1,
+            "components": [
+            ],
+            "created": [
+                1
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "d1": 10,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "new",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        },
+        {
+            "at": "2026-12-24T22:15:26.505Z",
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "face": 5,
+                        "held": {
+                            "body": 1,
+                            "face": 5
+                        },
+                        "kind": "face",
+                        "where": {
+                            "area": 200,
+                            "c": [
+                                30,
+                                10,
+                                5
+                            ],
+                            "flat": true,
+                            "n": [
+                                1,
+                                0,
+                                0
+                            ]
+                        }
+                    }
+                ],
+                "d1": 6,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "join",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: join Body1",
+            "swaps": [
+                [
+                    1,
+                    4
+                ]
+            ],
+            "token": 2,
+            "type": "extrude"
+        },
+        {
+            "at": "2026-12-24T22:15:26.800Z",
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "face": 3,
+                        "held": {
+                            "body": 4,
+                            "face": 3
+                        },
+                        "kind": "face",
+                        "where": {
+                            "area": 720,
+                            "c": [
+                                18,
+                                10,
+                                10
+                            ],
+                            "flat": true,
+                            "n": [
+                                0,
+                                0,
+                                1
+                            ]
+                        }
+                    }
+                ],
+                "d1": -3,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "cut",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: cut Body1",
+            "swaps": [
+                [
+                    4,
+                    7
+                ]
+            ],
+            "token": 3,
+            "type": "extrude"
+        }
+    ],
+    "name": "face-push-lite",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 2
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-24T22:15:27.042Z",
+    "sketch_changed_at": {
+        "1": "2026-12-24T22:15:27.042Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+            ],
+            "component": 0,
+            "constraints": [
+                {
+                    "first": 1,
+                    "id": 1,
+                    "second": 2,
+                    "type": "perpendicular"
+                },
+                {
+                    "first": 1,
+                    "id": 2,
+                    "second": 3,
+                    "type": "parallel"
+                },
+                {
+                    "first": 2,
+                    "id": 3,
+                    "second": 4,
+                    "type": "parallel"
+                }
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 3,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 30
+                },
+                {
+                    "a": 3,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 20
+                },
+                {
+                    "a": 2,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "length_mm": 30
+                },
+                {
+                    "a": 4,
+                    "b": 1,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "length_mm": 20
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 1,
+                "constraint": 4,
+                "curve": 1,
+                "line": 5,
+                "point": 5
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": 0,
+                    "v": 0,
+                    "xyz_mm": [
+                        0,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 30,
+                    "v": 20,
+                    "xyz_mm": [
+                        30,
+                        20,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 30,
+                    "v": 0,
+                    "xyz_mm": [
+                        30,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 0,
+                    "v": 20,
+                    "xyz_mm": [
+                        0,
+                        20,
+                        0
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "KLUv/WQaBcUHAJJGGCGgKR3//1xVVVUVGpEdW+p50p1HdDGKwtqedP+95ZYpyRQJ2yERTaJESBwRxbOA2vrSsRQ0XXaC+zyvH/6rit1WL1wpBmBg4F4mtEK8tIptaZzGaQ3TtvQ1VGEMA2o8HkhIqAGjqVVo79CCGaqSNhJgEYBAOkbAMAyD0phwJVDCDRPOTNW2Gm+nOWAb8DifdIfiUshK+O7VGC24EhbprKHeb3WTUpGJ2o+yuhnZXCOQ9GjkxtTp4dDa4+Oy5k/NuP8oMYqmdT7OF6UH5P+KNzNsLYEHVKeeLPx63xy37u1UDC+HvXjhkTrObRmIYd1pGTu45CtUpSWShQ==",
+            "id": 7
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

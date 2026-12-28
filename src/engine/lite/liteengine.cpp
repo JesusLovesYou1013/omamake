@@ -36,6 +36,21 @@
 #include <utility>
 
 namespace omamake {
+
+// A separate piece of a Lite body thinner than this on average is never a part of it (pieces, withoutSlivers).
+// Wider than the exact engines' kSliverWidth (0.0001 mm): Lite's curves are facets (96 to a circle: 0.016 mm off a
+// 30 mm one), so where a cut's outline runs along a faceted rim, needles about 0.0003 mm thick are left there that a
+// true curve never leaves (2026-12-24: a pocket of 21 profiles left 3 of 0.0002 mm3; Heavy made one body, Lite four, and
+// the rebuild of a Heavy design stopped). Still 16 times finer than that facet error, and no made feature is this thin.
+// It grows with the body (a millionth of its box's diagonal), as facet gaps grow with the curves: the same design
+// drawn 30.48 times bigger left needles 0.004 mm thick on a body 13 m across.
+constexpr double kLiteSliverWidth = 1e-3;   // mm, at least
+static double liteSliverWidth(const manifold::Manifold &body) {
+    const manifold::Box b = body.BoundingBox();
+    const double dx = b.max.x - b.min.x, dy = b.max.y - b.min.y, dz = b.max.z - b.min.z;
+    const double diagonal = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return std::max(kLiteSliverWidth, std::isfinite(diagonal) ? 1e-6 * diagonal : 0.0);
+}
 namespace {
 // An edge's points with its ends moved to its true corners: a point next to an end that now lies past it (the corner
 // moved along the curve beyond it, a left-hand thread's flank: the line went 0.1 mm on and came back) is left out,
@@ -559,6 +574,7 @@ public:
     // face numbers, so the pieces' faces are the body's own.
     std::vector<BodyId> pieces(BodyId body) override {
         std::vector<manifold::Manifold> found = m_bodies.at(body).Decompose();
+        const double sliverWidth = liteSliverWidth(m_bodies.at(body));
         if (found.size() < 2)
             return {};
         std::vector<std::pair<double, std::size_t>> order;
@@ -566,7 +582,7 @@ public:
         for (std::size_t i = 0; i < found.size(); ++i) {
             const double v = std::abs(found[i].Volume()), a = found[i].SurfaceArea();
             // a sliver piece never becomes a body (engine.h, withoutSlivers takes it out of this one)
-            if (v < kSliverVolume || (a > 0 && 2 * v / a < kSliverWidth))
+            if (v < kSliverVolume || (a > 0 && 2 * v / a < sliverWidth))
                 ++slivers;
             else
                 order.push_back({v, i});
@@ -577,9 +593,15 @@ public:
             return {};
         std::stable_sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
         std::vector<BodyId> out;
-        for (const auto &[volume, i] : order)
+        std::string each;
+        for (const auto &[volume, i] : order) {
+            const manifold::Box b = found[i].BoundingBox();
+            char line[200];
+            std::snprintf(line, sizeof line, " | %.4f mm3 in (%.2f %.2f %.2f)-(%.2f %.2f %.2f)", volume, b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
+            each += line;
             out.push_back(keep(std::move(found[i])));
-        std::fprintf(stderr, "lite: body %llu is %zu separate solids, each now a body of its own\n", (unsigned long long)body, out.size());
+        }
+        std::fprintf(stderr, "lite: body %llu is %zu separate solids, each now a body of its own%s\n", (unsigned long long)body, out.size(), each.c_str());
         return out;
     }
 
@@ -2018,13 +2040,14 @@ public:
         char line[400];
         // 1. pieces
         const std::vector<manifold::Manifold> parts = shape.Decompose();
+        const double sliverWidth = liteSliverWidth(shape);
         if (parts.size() > 1) {
             std::vector<manifold::Manifold> kept;
             int gone = 0;
             double goneVolume = 0;
             for (const manifold::Manifold &p : parts) {
                 const double v = std::abs(p.Volume()), a = p.SurfaceArea();
-                if (v < kSliverVolume || (a > 0 && 2 * v / a < kSliverWidth)) {
+                if (v < kSliverVolume || (a > 0 && 2 * v / a < sliverWidth)) {
                     ++gone;
                     goneVolume += v;
                 } else {

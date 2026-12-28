@@ -33,15 +33,29 @@
      ("open side ... 20.97 mm long"), so the body isn't closed and is refused.
    - Importing such a file straight into Lite would fail the same way.
    - **Fix:** in Lite's import, drop or mend degenerate faces before closing the mesh (`liteimport`).
-4. **Fillets differ between engines on some parts:** duct reducer 315.6 vs 297.2 mm3 removed (6 %), gear 2 %.
-5. **An oversized chamfer that runs off its face** (suitechamfer: 1.5 in chamfer on a 31.9 mm part, chained edges).
-   - Lite moves a step wall 1 mm, to y 19 with a 0.002 tilt, and leaves a 40 x 1 mm shelf at z 11.9.
-   - Heavy keeps the wall at y 20, as drawn: 0.27 % volume, 1.0 mm apart.
-   - **Fix:** in `litechamfer`, where a chamfer runs past its face.
-6. **A cut leaves a different number of separate bodies in Lite** ("an extrude made a different number of bodies",
-   suite and suitebig designs). The rebuild then can't follow the bodies.
+4. **Fillets differ between engines on some parts, inside Lite only:** duct reducer 315.6 vs 297.2 mm3 removed, gear 2 %.
+   - 2026-12-28: imported and filleted as designs (`make.sh import-fillet-top`, MAKE_R), all three exported STEP files
+     match, because Lite's export makes them again in Heavy (gap 2).
+   - The difference stays in Lite's own model (duct 18 mm3, gear 1.5 mm3). It shows in what Lite draws and measures,
+     and makes the export slow.
+5. **An oversized chamfer that runs off its face.** FIXED 2026-12-28.
+   - suitechamfer: a 1.5 in chamfer on a 31.9 mm part, chained edges.
+   - Before the fix, Lite's cutting tool stood out past the face by its margin and cut a 40 x 1 mm shelf into the block
+     below.
+   - Lite now checks (in the middle of the edge) whether the bevel runs past its face into material. If it does, that
+     side of the tool stays on the face's plane (`litechamfer`: `inMaterial`, `Section::pinA/pinB`).
+   - Now 0.00000 mm apart, with the same 14 faces.
+6. **A cut leaves a different number of separate bodies in Lite.** FIXED 2026-12-28.
+   - The error was "an extrude made a different number of bodies" (suite, suitebig).
+   - The cause: needle pieces of 0.0002 mm3 along a cut's curved rim (facet artifacts). The smallest piece width that
+     counts is now relative to the body: at least 1e-3 mm, or 1e-6 of its box diagonal (`liteSliverWidth`).
+   - Extrude faces are now refound on the step's own body, then on any body. The body is saved with the face.
+   - suite (once resaved in Heavy) now gives the same STEP in both engines, to 1e-9.
+   - suitebig (the same design x 30.48) still times out in Lite: 600 s, 1.4 GB, folding thousands of near-zero faces.
+     That is speed, not shape.
 7. **Fillet edges not found in Heavy, on designs Lite made** ("The picked edges aren't on the model any more", 2 designs).
-   Edge positions saved by Lite aren't matched by Heavy's edge search.
+   - 2026-12-28: once opened and saved in Lite with this build, both designs match exactly in both engines.
+   - Older files need that one resave.
 8. **Rebuild limits in both engines** (52 of 140 old test designs, with their saved solids taken out). These aren't parity,
    but they make Timeline edits of old files fragile:
    - "a kept shape couldn't be read back" (15);
@@ -49,6 +63,17 @@
    - "Only flat faces can be extruded";
    - imported bodies "not in the file as it was imported";
    - "Pick a face ... to extrude up to".
+
+## Regression run (2026-12-28, after fixes 5 and 6)
+
+| Check | Result |
+|---|---|
+| Coverage designs | 15/15 MATCH, all unchanged |
+| Saved designs | 141: MATCH 74, BOTH-FAIL 50, LITE-FAILS 13, HEAVY-FAILS 4. Against the baseline: 139 unchanged, 1 better (suitechamfer, DIFFERS to MATCH), 0 worse |
+| The speaker in the app | delete line then fillet r 2.54: Heavy 119.4493 / Lite 119.5570 mm3, unchanged, no yellow |
+
+`summary.py` now calls two exports MATCH when they are the same STEP, every number within 1e-9. The sampled distance
+misreads solids OpenCascade calls invalid, even against an exact copy.
 
 ## Sweep of 140 saved designs (2026-12-24)
 

@@ -1,7 +1,8 @@
 #!/bin/bash
 # run.sh <design.omamake> <out dir> <lite|heavy> : make the design again from its steps in one engine, headless,
 # and export STEP as File > Export STEP does. Writes <out>/log.txt (the app's log), <out>/parity.txt (the
-# "PARITY" lines), <out>/model.step. PARITY_SAVE_TO=<path>: the rebuilt design saved there too. Test only; never touches the owner's settings (own XDG folders under <out>).
+# "PARITY" lines), <out>/model.step. PARITY_SAVE_TO=<path>: the rebuilt design saved there too.
+# PARITY_KEEP_STEPS=N: only the first N steps (to look at a step that differs). Test only; never touches the owner's settings (own XDG folders under <out>).
 set -u
 HERE=$(dirname "$(realpath "$0")"); PROJ=$(realpath "$HERE/../.."); DOC=$(realpath "$1"); OUT=$(realpath -m "$2"); ENG=$3
 BIN=${PARITY_BIN:-$PROJ/build/omamake}
@@ -9,9 +10,18 @@ rm -rf "$OUT"; mkdir -p "$OUT"/{xdg/config,xdg/data,xdg/state,xdg/cache,run}; ch
 cp -r "$PROJ/qml" "$OUT/qml"
 # The design without its saved solids: opening it makes every body again from its steps in this engine.
 python3 -I - "$DOC" "$OUT/design.omamake" <<'PY'
-import json, sys
+import json, os, sys
 d = json.load(open(sys.argv[1]))
 d["solids"] = []
+keep = os.environ.get("PARITY_KEEP_STEPS")   # test only: the design cut off after its first N steps
+if keep:
+    d["history"] = d["history"][:int(keep)]
+    made = set()   # the bodies those steps made (the rebuild checks it ends with the file's bodies)
+    for h in d["history"]:
+        c = h.get("created"); c = json.loads(c) if isinstance(c, str) else (c or [])
+        made.update(int(x) for x in c)
+        if h.get("body") is not None and h.get("type", "").startswith("import"): made.add(int(h["body"]))
+    d["bodies"] = [b for b in d["bodies"] if int(b["id"]) in made]
 json.dump(d, open(sys.argv[2], "w"))
 PY
 python3 -I - "$HERE/probe.qml" "$OUT" "${PARITY_SAVE_TO:-}" <<'PY'
