@@ -33,7 +33,11 @@ open(out + "/qml/Main.qml", "w").write(m[:i] + t + "\n}\n")
 PY
 cd "$OUT"
 start=$(date +%s.%N)
-QT_QPA_PLATFORM=${PARITY_QPA:-offscreen} QT_FORCE_STDERR_LOGGING=1 OMAMAKE_MACHINE=full OMAMAKE_ENGINE=$ENG OMAMAKE_TEST_INPUT=1 OMAMAKE_QML_DIR="$OUT/qml" \
+# Each run capped at PARITY_MEM (default 4G, the low-end test machine's whole memory; 2026-12-29: one old Heavy file
+# took 19 GB and the owner's desktop ran out). Over it the run is stopped and says so, instead of filling the machine.
+MEM=${PARITY_MEM:-4G}
+CAP=(); command -v systemd-run >/dev/null && CAP=(systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax=0)
+"${CAP[@]}" env QT_QPA_PLATFORM=${PARITY_QPA:-offscreen} QT_FORCE_STDERR_LOGGING=1 OMAMAKE_MACHINE=full OMAMAKE_ENGINE=$ENG OMAMAKE_TEST_INPUT=1 OMAMAKE_QML_DIR="$OUT/qml" \
 XDG_CONFIG_HOME="$OUT/xdg/config" XDG_DATA_HOME="$OUT/xdg/data" XDG_STATE_HOME="$OUT/xdg/state" XDG_CACHE_HOME="$OUT/xdg/cache" \
 XDG_RUNTIME_DIR="$OUT/run" HOME="$OUT" \
     timeout "${PARITY_TIMEOUT:-900}" "$BIN" > "$OUT/log.txt" 2>&1 &
@@ -49,6 +53,9 @@ while kill -0 $PID 2>/dev/null; do
     fi
     sleep 0.2
 done
-wait $PID 2>/dev/null
-{ grep -oE "PARITY .*" "$OUT/log.txt"; grep -E "^export:|export: " "$OUT/log.txt" | cut -c1-400 | sed 's/^/LOG /'
+wait $PID 2>/dev/null; code=$?
+{ grep -oE "PARITY .*" "$OUT/log.txt"; [ $code = 137 ] && ! grep -q "PARITY done" "$OUT/log.txt" && echo "PARITY stopped: over the $MEM memory cap"; grep -E "^export:|export: " "$OUT/log.txt" | cut -c1-400 | sed 's/^/LOG /'
   echo "PARITY wall $(awk -v a=$start -v b=$(date +%s.%N) 'BEGIN {printf "%.1f", b - a}') s | peak memory $((peak / 1024)) MB"; } > "$OUT/parity.txt"
+# Only the log, the result and the STEP stay (2026-12-29: a full regression's copies of qml/, the design and its
+# settings came to gigabytes in /tmp, which is memory).
+rm -rf "${OUT:?}/qml" "${OUT:?}/xdg" "${OUT:?}/run" "${OUT:?}/Documents" "${OUT:?}/design.omamake"

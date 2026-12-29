@@ -1,0 +1,882 @@
+{
+    "active_component": 0,
+    "bodies": [
+        {
+            "component": 0,
+            "id": 3,
+            "key": "b3",
+            "mesh": {
+                "bounds_max_mm": [
+                    15,
+                    5,
+                    10
+                ],
+                "bounds_min_mm": [
+                    -15,
+                    -5,
+                    0
+                ],
+                "edges": 36,
+                "faces": 15,
+                "points": 24,
+                "triangles": 564
+            },
+            "name": "Body1",
+            "shown": true
+        }
+    ],
+    "body_file": "",
+    "components": [
+        {
+            "bodies": [
+                3
+            ],
+            "components": [
+            ],
+            "id": 0,
+            "name": "slot-and-pocket",
+            "next_sketch": 3,
+            "parent": -1,
+            "sketches": [
+                1,
+                2
+            ]
+        }
+    ],
+    "construction_planes": [
+    ],
+    "dxf_exports": [
+    ],
+    "engine": "Heavy (OpenCascade)",
+    "faces": 2,
+    "format": "omamake",
+    "hidden": [
+    ],
+    "history": [
+        {
+            "active_component": 0,
+            "at": "2026-12-28T23:29:35.592Z",
+            "component": 0,
+            "id": 1,
+            "name": "Sketch1",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                0
+            ],
+            "summary": "Created Sketch1 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "arcs": [
+                1,
+                2
+            ],
+            "at": "2026-12-28T23:29:35.597Z",
+            "before": {
+                "drop": {
+                    "arcs": [
+                        1,
+                        2
+                    ],
+                    "lines": [
+                        1,
+                        2
+                    ],
+                    "points": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6
+                    ]
+                },
+                "next": {
+                    "arc": 1,
+                    "constraint": 1,
+                    "curve": 1,
+                    "line": 1,
+                    "point": 1
+                }
+            },
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "in_sketch": 1,
+            "lines": [
+                1,
+                2
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6
+            ],
+            "sketch": 1,
+            "snapshot": 1,
+            "summary": "",
+            "tool": "",
+            "type": "shape"
+        },
+        {
+            "at": "2026-12-28T23:29:35.598Z",
+            "name": "Sketch1",
+            "sketch": 1,
+            "summary": "Finished Sketch1",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-28T23:29:35.602Z",
+            "body": 1,
+            "components": [
+            ],
+            "created": [
+                1
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 1
+                    }
+                ],
+                "d1": 10,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "new",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: new body",
+            "swaps": [
+            ],
+            "token": 1,
+            "type": "extrude"
+        },
+        {
+            "active_component": 0,
+            "at": "2026-12-28T23:29:35.877Z",
+            "component": 0,
+            "id": 2,
+            "name": "Sketch2",
+            "normal": [
+                0,
+                0,
+                1
+            ],
+            "on": "top",
+            "origin": [
+                0,
+                0,
+                10
+            ],
+            "summary": "Created Sketch2 in (Unsaved) on top",
+            "type": "sketch",
+            "x_axis": [
+                1,
+                0,
+                0
+            ],
+            "y_axis": [
+                0,
+                1,
+                0
+            ]
+        },
+        {
+            "arcs": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "at": "2026-12-28T23:29:35.885Z",
+            "before": {
+                "drop": {
+                    "arcs": [
+                        1,
+                        2,
+                        3,
+                        4
+                    ],
+                    "lines": [
+                        1,
+                        2,
+                        3,
+                        4
+                    ],
+                    "points": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        8,
+                        9,
+                        10,
+                        11,
+                        12
+                    ]
+                },
+                "next": {
+                    "arc": 1,
+                    "constraint": 1,
+                    "curve": 1,
+                    "line": 1,
+                    "point": 1
+                }
+            },
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "in_sketch": 2,
+            "lines": [
+                1,
+                2,
+                3,
+                4
+            ],
+            "new_points": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12
+            ],
+            "sketch": 2,
+            "snapshot": 2,
+            "summary": "",
+            "tool": "",
+            "type": "shape"
+        },
+        {
+            "at": "2026-12-28T23:29:35.886Z",
+            "name": "Sketch2",
+            "sketch": 2,
+            "summary": "Finished Sketch2",
+            "type": "finish_sketch"
+        },
+        {
+            "at": "2026-12-28T23:29:35.910Z",
+            "components": [
+            ],
+            "created": [
+            ],
+            "spec": {
+                "areas": [
+                    {
+                        "kind": "sketch",
+                        "profile": 0,
+                        "sketch": 2
+                    }
+                ],
+                "d1": -3,
+                "d2": 0,
+                "extent1": "distance",
+                "extent2": "distance",
+                "mode": "one",
+                "offset1": 0,
+                "offset2": 0,
+                "op1": "cut",
+                "op2": "auto",
+                "perArea": [
+                ],
+                "skip1": [
+                ],
+                "skip2": [
+                ],
+                "taper1": 0,
+                "taper2": 0,
+                "target1": {
+                },
+                "target2": {
+                },
+                "wholeLength": false
+            },
+            "summary": "Extrude: cut Body1",
+            "swaps": [
+                [
+                    1,
+                    3
+                ]
+            ],
+            "token": 2,
+            "type": "extrude"
+        }
+    ],
+    "name": "slot-and-pocket",
+    "next": {
+        "body": 2,
+        "component": 1,
+        "sketch": 3
+    },
+    "next_parameter": 1,
+    "next_plane": 1,
+    "open_sketch": 0,
+    "parameters": [
+    ],
+    "saved_at": "2026-12-28T23:29:36.178Z",
+    "sketch_changed_at": {
+        "1": "2026-12-28T23:29:36.178Z",
+        "2": "2026-12-28T23:29:36.178Z"
+    },
+    "sketches": [
+        {
+            "arcs": [
+                {
+                    "a": 2,
+                    "b": 3,
+                    "centre": 5,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "radius_mm": 5
+                },
+                {
+                    "a": 4,
+                    "b": 1,
+                    "centre": 6,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "radius_mm": 5
+                }
+            ],
+            "component": 0,
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "id": 1,
+            "key": "s1",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 20
+                },
+                {
+                    "a": 3,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 20
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch1",
+            "next": {
+                "arc": 3,
+                "constraint": 1,
+                "curve": 1,
+                "line": 3,
+                "point": 7
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    0
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": -10,
+                    "v": -5,
+                    "xyz_mm": [
+                        -10,
+                        -5,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 10,
+                    "v": -5,
+                    "xyz_mm": [
+                        10,
+                        -5,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 10,
+                    "v": 5,
+                    "xyz_mm": [
+                        10,
+                        5,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": -10,
+                    "v": 5,
+                    "xyz_mm": [
+                        -10,
+                        5,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 5,
+                    "projected": false,
+                    "u": 10,
+                    "v": 0,
+                    "xyz_mm": [
+                        10,
+                        0,
+                        0
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 6,
+                    "projected": false,
+                    "u": -10,
+                    "v": 0,
+                    "xyz_mm": [
+                        -10,
+                        0,
+                        0
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        },
+        {
+            "arcs": [
+                {
+                    "a": 2,
+                    "b": 3,
+                    "centre": 9,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "radius_mm": 2
+                },
+                {
+                    "a": 4,
+                    "b": 5,
+                    "centre": 10,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "radius_mm": 2
+                },
+                {
+                    "a": 6,
+                    "b": 7,
+                    "centre": 11,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "radius_mm": 2
+                },
+                {
+                    "a": 8,
+                    "b": 1,
+                    "centre": 12,
+                    "circle": false,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "radius_mm": 2
+                }
+            ],
+            "component": 0,
+            "constraints": [
+            ],
+            "curves": [
+            ],
+            "id": 2,
+            "key": "s2",
+            "lines": [
+                {
+                    "a": 1,
+                    "b": 2,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "length_mm": 8
+                },
+                {
+                    "a": 3,
+                    "b": 4,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "length_mm": 2
+                },
+                {
+                    "a": 5,
+                    "b": 6,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "length_mm": 8
+                },
+                {
+                    "a": 7,
+                    "b": 8,
+                    "construction": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "length_mm": 2
+                }
+            ],
+            "links": [
+            ],
+            "name": "Sketch2",
+            "next": {
+                "arc": 5,
+                "constraint": 1,
+                "curve": 1,
+                "line": 5,
+                "point": 13
+            },
+            "open": false,
+            "origin_uv": [
+                0,
+                0
+            ],
+            "plane": {
+                "label": "top",
+                "normal": [
+                    0,
+                    0,
+                    1
+                ],
+                "origin": [
+                    0,
+                    0,
+                    10
+                ],
+                "xAxis": [
+                    1,
+                    0,
+                    0
+                ],
+                "yAxis": [
+                    0,
+                    1,
+                    0
+                ]
+            },
+            "points": [
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 1,
+                    "projected": false,
+                    "u": -4,
+                    "v": -3,
+                    "xyz_mm": [
+                        -4,
+                        -3,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 2,
+                    "projected": false,
+                    "u": 4,
+                    "v": -3,
+                    "xyz_mm": [
+                        4,
+                        -3,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 3,
+                    "projected": false,
+                    "u": 6,
+                    "v": -1,
+                    "xyz_mm": [
+                        6,
+                        -1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 4,
+                    "projected": false,
+                    "u": 6,
+                    "v": 1,
+                    "xyz_mm": [
+                        6,
+                        1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 5,
+                    "projected": false,
+                    "u": 4,
+                    "v": 3,
+                    "xyz_mm": [
+                        4,
+                        3,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 6,
+                    "projected": false,
+                    "u": -4,
+                    "v": 3,
+                    "xyz_mm": [
+                        -4,
+                        3,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 7,
+                    "projected": false,
+                    "u": -6,
+                    "v": 1,
+                    "xyz_mm": [
+                        -6,
+                        1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 8,
+                    "projected": false,
+                    "u": -6,
+                    "v": -1,
+                    "xyz_mm": [
+                        -6,
+                        -1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 9,
+                    "projected": false,
+                    "u": 4,
+                    "v": -1,
+                    "xyz_mm": [
+                        4,
+                        -1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 10,
+                    "projected": false,
+                    "u": 4,
+                    "v": 1,
+                    "xyz_mm": [
+                        4,
+                        1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 11,
+                    "projected": false,
+                    "u": -4,
+                    "v": 1,
+                    "xyz_mm": [
+                        -4,
+                        1,
+                        10
+                    ]
+                },
+                {
+                    "circle_rim": false,
+                    "fixed": false,
+                    "fully_constrained": false,
+                    "helper": false,
+                    "id": 12,
+                    "projected": false,
+                    "u": -4,
+                    "v": -1,
+                    "xyz_mm": [
+                        -4,
+                        -1,
+                        10
+                    ]
+                }
+            ],
+            "shown": true,
+            "unsolved_error": 0
+        }
+    ],
+    "solids": [
+        {
+            "file": "KLUv/WSxJE0vAFbnk0rwymwOwKYUV3sTLinuJTMnqEpx4rI4DEgNLltGOp1skPPGbqsGAvy2Q6BPRs19M5JKvNwSwKZWDp1GLqRL1TXoaNgUtLTs7y1TCoEAgwB+ALcP8Qh21SwMs/A2V51Z32tehcOd928RMOvhhrcewqJ97gpzazTIQbm4FsCn1zsmEblZihUOfYc2PICwMmF4lKVqfTAq3o3NTyZm2AR+HMdx3ifXQ3+U1fp674wD3e5VQXkwup1P16J2He0H66XFkXlp3po316LMYjJcTNb2eDU2NLY8iuOGFfj76HoL7t3F426WSCNzOVHM2/2Xz+M+eSbd93//EyxHA4gKQZ1aibZcrY9Xo2OAy6EffCmkHUJM4PCKoHPBw42FmNfAZ93hrIfAoIRYhoxYhowg/Ctvv/L2n4VAoHAY0vp4O12MzQ+HgtD8ZHq6GZtcz4aCtLNV75XBoXkDKNfuh3ukTo9NhvI2Q3AqdqI/bhOUtwlaC4woLCkhbsBftRIZIXl3k/eT/xhrXM+8slpxHE+0XKOEmfcpoWFXiQqXvMasd8qsdz7rC5Zq2B5RMqPsjrUnrWyZeVZQvMVWMxGINFoKrpbLZpnLWm0USXKr5JUVF5YXW/aM2WML7mY3sxkf4Ac8gQeR/YFP8LcXPS9hpuvIAlWervqUuqJquvqA1NCEylJZdsJcRUCkUMndRXcPtVSzVNKw6DMaIV2UMNSSy/yQSLuitCC5aDFM7i66O0bJpxyNVgCphkm7YeJITa8yFYm0APJ0suFyeLi76O4csJSkoGA7AoJVqELr3UhJQUEprQGiDBQyDELn8AYSwEA4RDgKUQxBBipkjCFSRAIRkRGRpCAFaQNG92krjVFCy9NrBDnJ1pBeP9Bcvo88pZERy2gIZ4HCY5wM8PnZ+B9kuEZFDGKLTMYPcqZ+sD8eB44hibaAABOIOyyBGg1Crjw5Zk9320DZ2Acf8DUpocm100JwLBihAtcr8+OKqEmArEgRlkEwqPlOHWxLBe7KLzzwgA0pf5Sk3tXXnzDQIdAe4OOlPW7a5apE8I6UgBkJgwLnSsK2UPDBKveGTKpo4IVsEalnYybraeqUmns0gKvH8sCH489kJmkMqpRgKJX4v8qRYaxFHGufjQcRQEIQJF0iVG9jDuX+uolA1TkWvueHfLH57QpA6JRcgwtihl2SUOzKZWENTgOJrOo8IZQtJCC1lBHd7BlBjJmbqUhhAF04GgUE6KfhCACM4nDcBXzhU/pjQMJnr2SXUx9FjE3tRFSeHKq+AKuEGII5tm6lci2NH1ThTWeBoZ7S1QaYMXPgblowyB51w97YBg2fMRMhTUH1ej3qdLf0G9hODBlXpdfiTxZuFdnVAinUDSYmnl0lNM39LpCabMrqMc4isx09rv4NFfuod+sI1sN19+G9i0OLi41wndgHPmKCyxkNYALwCGUkIqT9xcHkHIMciQJHgZc2oYLYPTsFoAgegYwVcnKlGfgeO8I1TMde2Mbb8gDJgU9OPo3dMLnEnbCLaFDzzHBPMhdz7vPkhbEIcXZwnAy4MCWHiWBgyIrANspcoi3gj4X91S+Z/sTA0+z6uCv1m+gZbxU5Ijt8fJJB+1RcyeNsPWObwwwXjTQAsHTywbkXSZkZ0ZpnvyMisYeytO23VuWhsV6HDW55uEvvsTfQbj1CEBYsnEtxZ2jRTZE/ojWVjA3aIG0rrLBuRgmesQK8tOGjw0J4Q9uOX3fAZ4qWpuSqCQpg90P2eQqVVjiPUirONViWXbRt4OWaSm79GjC73yR6zx3ok3fjU+KfwyKd/M332mzNJq8od4zujEXmlmEvxRI0D4p2vUQzdnWH3/fW0Pam0+cH0QbGW94pu2r/mv3QUM2swTOyd1GzxmCO+Z5XcUgTmOKFcv72f5qycvmUiaSBR8lYnfxB7iBUVknEOmuZQOtEJMtLrkJrCtwRM/BgeROy1oaEZ7I7Y0ixJby5kKU2Xk8NcIeFaYOfZByrwBOryjBp2dWO8E587cFnaQXy1kj9",
+            "id": 3
+        }
+    ],
+    "step_file": "",
+    "units": "mm (shown in inches unless a dimension says otherwise)",
+    "version": 1
+}

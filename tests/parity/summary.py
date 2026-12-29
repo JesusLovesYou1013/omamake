@@ -3,7 +3,9 @@
 Verdicts, per design:
   MATCH        both engines made and exported it; their surfaces lie within TOL mm of each other everywhere sampled,
                or the two STEP files are the same entity for entity, every number within SAME (the sampled distance
-               misreads a solid OpenCascade calls invalid, even measured against an exact copy of itself)
+               misreads a solid OpenCascade calls invalid, even measured against an exact copy of itself),
+               or every point farther apart lies within 1.5 x the tolerance of the Heavy file's nearest edge
+               (a CAD file's faces meet only to that: compare.cpp pastTolerance)
   DIFFERS      both made it, but some point of one lies more than TOL mm from the other (the shape differs)
   LITE-FAILS   Heavy made it, Lite stopped (or made no body, or didn't export)
   HEAVY-FAILS  the other way round
@@ -40,7 +42,7 @@ def read(path):
 
 def engine(d, e):
     t = read(os.path.join(d, e, "parity.txt"))
-    why = re.search(r'build why "(.*?)"', t)
+    why = re.search(r'PARITY stopped: (over the \S+ memory cap)', t) or re.search(r'build why "(.*?)"', t)
     vols = [float(v) for v in re.findall(r"body \d+ \| volume ([\d.eE+-]+)", t)]
     route = ("Lite's own writer" if "Lite wrote it from its true surfaces" in t else
              "made again in Heavy" if "the design made again in the Heavy engine" in t else
@@ -78,6 +80,9 @@ for name in sorted(os.listdir(out)):
         v = "NO-COMPARE"
     else:
         v = "MATCH" if dev <= TOL else "DIFFERS"
+        past = re.search(r"past the file's own edge tolerance: most ([\d.]+) mm", c)
+        if v == "DIFFERS" and past and float(past.group(1)) <= 0:
+            v, where = "MATCH", (where + " (within its file's own edge tolerance)").strip()
         if v == "DIFFERS" and same_step(os.path.join(d, "heavy", "model.step"), os.path.join(d, "lite", "model.step")):
             v, where = "MATCH", "same STEP to 1e-9"
             dev = 0.0

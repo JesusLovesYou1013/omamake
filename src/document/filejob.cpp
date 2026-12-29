@@ -329,7 +329,10 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
             exacts.push_back({id, named.name, named.component, m_engine->exactOf(omamake::BodyId(id))});
             lacking = lacking || exacts.back().exact.empty();
         }
-    if (lite && !lacking) {
+    // Tests (2026-12-28): OMAMAKE_LITE_OWN_WRITER=1 writes from Lite's own true surfaces even when every body carries
+    // its exact solid, so the parity check measures what Lite itself tracks.
+    static const bool ownWriter = qEnvironmentVariableIntValue("OMAMAKE_LITE_OWN_WRITER") == 1;
+    if (lite && !lacking && !ownWriter) {
         directWhy = QStringLiteral("every body carries its exact solid");
     } else if (lite) {
         omamake::ExactStepBody b;
@@ -345,11 +348,15 @@ QString Document::exportInBackground(const QString &path, const QVariantList &bo
         } else if (!m_engine->exactShape(id, b.shape)) {
             directWhy = QStringLiteral("its faces and edges couldn't be read");
         } else if (const auto odd = std::find_if(b.shape.faces.begin(), b.shape.faces.end(), [](const omamake::ExactSurface &f) {
-                       return f.kind > omamake::ExactSurface::Torus; });
+                       // A spline face with its own NURBS surface (2026-12-28) is written as it is.
+                       return f.kind > omamake::ExactSurface::Torus && !(f.kind == omamake::ExactSurface::Spline && !f.nurbs.empty()) &&
+                              // and a thread's flank as Lite's Thread tool keeps it (2026-12-28)
+                              !(f.kind == omamake::ExactSurface::Helical && f.prof.size() == 2 && !f.pts.empty() &&
+                                (f.e[0] != 0 || f.e[1] != 0 || f.e[2] != 0)); });
                    odd != b.shape.faces.end()) {
             // A face Lite doesn't write yet (a thread's flank, a freeform face): straight to the Heavy engine,
             // without reading the edges.
-            directWhy = QStringLiteral("face %1 isn't a plane, cylinder, cone, sphere or torus (Lite writes those itself so far)")
+            directWhy = QStringLiteral("face %1 isn't a plane, cylinder, cone, sphere, torus, NURBS or thread surface (Lite writes those itself so far)")
                             .arg(odd - b.shape.faces.begin());
         } else {
             b.edgePoints.resize(b.shape.edges.size());

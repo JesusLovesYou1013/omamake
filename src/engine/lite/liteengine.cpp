@@ -113,6 +113,13 @@ manifold::vec3 nearestOnTriangle(manifold::vec3 q, manifold::vec3 a, manifold::v
 
 // A point moved onto a marked surface (along its normal, the nearer way, a few times).
 manifold::vec3 ontoSurface(const lite::curves::Surface &s, manifold::vec3 p) {
+    // A NURBS face: its nearest point is its foot already, one search (2026-12-28: the normal steps below cost about 18
+    // searches a point, and a file's B-spline faces kept as such took one import's volume from seconds to 13 minutes).
+    if (s.kind == lite::curves::Surface::Spline && s.spline) {
+        const auto uv = s.spline->param({p.x, p.y, p.z});
+        const auto q = s.spline->point(uv[0], uv[1]);
+        return manifold::vec3(q[0], q[1], q[2]);
+    }
     for (int it = 0; it < 6; ++it) {
         manifold::vec3 n;
         const double d = s.off(p, &n);
@@ -212,18 +219,29 @@ double trueVolume(const manifold::Manifold &solid, const lite::Topo &topo, std::
         }
         vec3 p = m;
         if (curved && !on.empty()) {
+            // A file's NURBS face meets the faces beside it only within its file's gap (spline::Patch::gap): there the
+            // point is settled once it lies that near every surface, which is as near as they come.
+            double gap = 0;
+            for (const auto *s : on)
+                if (s->kind == lite::curves::Surface::Spline && s->spline)
+                    gap = std::max(gap, 1.5 * s->spline->gap);
+            const double settled = std::max(1e-9 * std::max(1.0, topo.size), gap);
+            const auto worstOff = [&](vec3 q) {
+                double w = 0;
+                for (const auto *s : on)
+                    w = std::max(w, s->off(q));
+                return w;
+            };
             for (int it = 0; it < 40; ++it) {
                 const vec3 was = p;
                 for (const auto *s : on)
                     p = onto(*s, p);
-                if (la::length(p - was) < 1e-13 * std::max(1.0, topo.size))
+                if (la::length(p - was) < 1e-13 * std::max(1.0, topo.size) || (gap > 0 && worstOff(p) <= gap))
                     break;
             }
-            double worst = 0;
-            for (const auto *s : on)
-                worst = std::max(worst, s->off(p));
+            const double worst = worstOff(p);
             // Settled onto every surface, and near the drawn middle (a sag, never a jump to another branch).
-            if (!(worst <= 1e-9 * std::max(1.0, topo.size)) || la::length(p - m) > 0.25 * la::length(topo.pos[a] - topo.pos[b]) + 1e-9) {
+            if (!(worst <= settled) || la::length(p - m) > 0.25 * la::length(topo.pos[a] - topo.pos[b]) + 1e-9) {
                 p = m;
                 ++stuck;
             }
@@ -1146,6 +1164,14 @@ public:
         // to tell one curve from another to 0.001 mm between them).
         for (const manifold::vec3 &p : edgeOnSurfaces(*topo, marks, edge, 1e-7 * std::max(1.0, topo->size), std::min(0.05, std::max(1e-3, topo->size * 2e-3))))
             out.push_back({p.x, p.y, p.z});
+        if (out.empty()) {   // never silent (2026-12-28): which surfaces the edge runs between, and where
+            const auto &chain = topo->edges[edge];
+            const std::vector<std::size_t> sides = chain.size() >= 2 ? topo->trianglesOn(chain[0], chain[1]) : std::vector<std::size_t>{};
+            const manifold::vec3 a = chain.empty() ? manifold::vec3(0.0, 0.0, 0.0) : topo->pos[chain.front()], b = chain.empty() ? manifold::vec3(0.0, 0.0, 0.0) : topo->pos[chain.back()];
+            std::fprintf(stderr, "lite: edge %zu: no points on its true curve: %zu vertices, %zu triangles at its first step (%s, %s), from (%.4f %.4f %.4f) to (%.4f %.4f %.4f)\n",
+                         edge, chain.size(), sides.size(), sides.size() == 2 ? marks[sides[0]].name() : "-", sides.size() == 2 ? marks[sides[1]].name() : "-",
+                         a.x, a.y, a.z, b.x, b.y, b.z);
+        }
         return out;
     }
     // Construction planes on Lite (2026-12-04, owner: both engines alike in every tool): a face's true surface (its
@@ -3281,14 +3307,55 @@ bool LiteEngine::exactShape(BodyId body, ExactShape &out) const {
         return false;
     const double tol = 1e-9 * std::max(1.0, topo->size);
     std::vector<int> faceMark(topo->faceCount, -1);   // a triangle carrying the face's one surface; -2 none or several
+    std::vector<char> unmarked(topo->faceCount, 0);   // the face has a triangle with no mark
     for (std::size_t k = 0; k < marks.size(); ++k) {
         int &m = faceMark[topo->face[k]];
         if (marks[k].kind == lite::curves::Surface::Unknown)
-            m = -2;
+            unmarked[topo->face[k]] = 1;
         else if (m == -1)
             m = int(k);
         else if (m >= 0 && !marks[std::size_t(m)].same(marks[k], tol))
             m = -2;
+    }
+    // A face whose other triangles all carry one surface, and whose unmarked ones lie on it too, every corner, is on
+    // that surface (2026-12-28: a fillet tool marks only its round; where its far side lay in the model's flat top,
+    // the cut kept the tool's copy of a few triangles there, on the plane but with no mark, and the speaker's export
+    // fell back to the Heavy engine). A triangle off it, by more than a millionth of a millimetre, leaves the face
+    // unknown, as before: never guessed.
+    {
+        const double onTol = std::max(1e-6, 1e-8 * topo->size);
+        std::vector<char> off(topo->faceCount, 0);
+        for (std::size_t k = 0; k < marks.size(); ++k) {
+            const std::uint32_t f = topo->face[k];
+            if (!unmarked[f] || faceMark[f] < 0 || off[f] || marks[k].kind != lite::curves::Surface::Unknown)
+                continue;
+            const lite::curves::Surface &s = marks[std::size_t(faceMark[f])];
+            for (int j = 0; j < 3 && !off[f]; ++j)
+                off[f] = s.off(topo->pos[topo->tri[3 * k + std::size_t(j)]]) > onTol;
+        }
+        int healed = 0, said = 0;
+        for (std::uint32_t f = 0; f < topo->faceCount; ++f)
+            if (unmarked[f]) {
+                if (faceMark[f] >= 0 && !off[f]) {
+                    ++healed;
+                    continue;
+                }
+                if (said++ < 4) {   // why not: no marked triangle, or how far off its surface the unmarked ones lie
+                    double worst = 0;
+                    if (faceMark[f] >= 0)
+                        for (std::size_t k = 0; k < marks.size(); ++k)
+                            if (topo->face[k] == f && marks[k].kind == lite::curves::Surface::Unknown)
+                                for (int j = 0; j < 3; ++j)
+                                    worst = std::max(worst, marks[std::size_t(faceMark[f])].off(topo->pos[topo->tri[3 * k + std::size_t(j)]]));
+                    std::fprintf(stderr, "lite: exact shape of body %llu: face %u stays unknown: %s %.3g mm\n", (unsigned long long)body, f,
+                                 faceMark[f] == -1 ? "no triangle of it is marked" : faceMark[f] == -2 ? "two surfaces in it" : "unmarked triangles off its surface by",
+                                 worst);
+                }
+                faceMark[f] = -2;
+            }
+        if (healed)
+            std::fprintf(stderr, "lite: exact shape of body %llu: %d face(s) with unmarked triangles that lie on the face's one surface: that surface\n",
+                         (unsigned long long)body, healed);
     }
     out.faces.resize(topo->faceCount);
     {   // never silent (hammer test 2026-12-07): faces left without one surface, why, and where the first is
@@ -3354,11 +3421,16 @@ bool LiteEngine::exactShape(BodyId body, ExactShape &out) const {
                          (unsigned long long)body, unknown, mixed, kinds.c_str(), at.x, at.y, at.z);
         }
     }
+    std::map<std::string, int> beyond;   // faces past a torus, by Lite's own kind (for the log)
     for (std::uint32_t f = 0; f < topo->faceCount; ++f) {
-        if (faceMark[f] < 0)
+        if (faceMark[f] < 0) {
+            ++beyond["no one surface"];
             continue;
+        }
         const std::size_t k = std::size_t(faceMark[f]);
         out.faces[f] = lite::curves::exact(marks[k]);
+        if (out.faces[f].kind > ExactSurface::Torus && !(out.faces[f].kind == ExactSurface::Helical && out.faces[f].prof.size() == 2))
+            ++beyond[marks[k].name()];
         if (out.faces[f].kind == ExactSurface::Plane) {   // its normal out of the body, as the triangle's
             const double dot = out.faces[f].d[0] * topo->normal[k].x + out.faces[f].d[1] * topo->normal[k].y + out.faces[f].d[2] * topo->normal[k].z;
             if (dot < 0)
@@ -3366,8 +3438,95 @@ bool LiteEngine::exactShape(BodyId body, ExactShape &out) const {
                     x = -x;
         }
     }
+    // A screw face's own points (2026-12-28): how far round and out it runs, for the STEP writer (at most 2000, spread
+    // over the face; its corners among them, each once).
+    {
+        std::vector<std::vector<std::uint64_t>> verts(topo->faceCount);
+        for (std::size_t k = 0; k < marks.size(); ++k) {
+            const std::uint32_t f = topo->face[k];
+            if (out.faces[f].kind == ExactSurface::Helical && out.faces[f].prof.size() == 2)
+                for (int j = 0; j < 3; ++j)
+                    verts[f].push_back(topo->tri[3 * k + std::size_t(j)]);
+        }
+        // A thread's crest or root (2026-12-28): a cylinder strip winding round its thread's axis more than once. On a
+        // cylinder (its angle repeating every turn) such a face lies over itself, and the STEP file's measures and
+        // readers go wrong (an M8 peg's crest 71.50 mm2 read as 71.97); as the Heavy engine's own thread is made, it
+        // goes as a screw surface too: its section the straight line along the axis at its radius, unwound by its
+        // thread's lead (the face's own points all at one place along that lead, spread over more than one turn).
+        std::vector<std::uint32_t> screws;
+        for (std::uint32_t f = 0; f < topo->faceCount; ++f)
+            if (out.faces[f].kind == ExactSurface::Helical && out.faces[f].prof.size() == 2)
+                screws.push_back(f);
+        if (!screws.empty()) {
+            for (std::size_t k = 0; k < marks.size(); ++k) {
+                const std::uint32_t f = topo->face[k];
+                if (out.faces[f].kind == ExactSurface::Cylinder)
+                    for (int j = 0; j < 3; ++j)
+                        verts[f].push_back(topo->tri[3 * k + std::size_t(j)]);
+            }
+            for (std::uint32_t f = 0; f < topo->faceCount; ++f) {
+                if (out.faces[f].kind != ExactSurface::Cylinder || verts[f].empty())
+                    continue;
+                std::vector<std::uint64_t> &v = verts[f];
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+                const ExactSurface cyl = out.faces[f];
+                for (const std::uint32_t sf : screws) {
+                    const ExactSurface &sc = out.faces[sf];
+                    const manifold::vec3 d(sc.d[0], sc.d[1], sc.d[2]), e(sc.e[0], sc.e[1], sc.e[2]), g = manifold::la::cross(d, e);
+                    const manifold::vec3 cd(cyl.d[0], cyl.d[1], cyl.d[2]), w0 = manifold::vec3(cyl.c[0], cyl.c[1], cyl.c[2]) - manifold::vec3(sc.c[0], sc.c[1], sc.c[2]);
+                    if (std::abs(std::abs(manifold::la::dot(cd, d)) - 1) > 1e-9 ||
+                        manifold::la::length(w0 - d * manifold::la::dot(w0, d)) > 1e-6 * std::max(1.0, topo->size))
+                        continue;   // not round its axis
+                    const double lead = sc.hand * sc.lead;
+                    double zFirst = 0, zLo = 1e300, zHi = -1e300, hLo = 1e300, hHi = -1e300;
+                    for (std::size_t i = 0; i < v.size(); ++i) {
+                        const manifold::vec3 p = topo->at(v[i]) - manifold::vec3(sc.c[0], sc.c[1], sc.c[2]);
+                        const double h = manifold::la::dot(p, d), angle = std::atan2(manifold::la::dot(p, g), manifold::la::dot(p, e));
+                        double z = h - lead * angle / (2 * M_PI);
+                        if (i == 0)
+                            zFirst = z;
+                        z -= sc.lead * std::round((z - zFirst) / sc.lead);
+                        zLo = std::min(zLo, z), zHi = std::max(zHi, z), hLo = std::min(hLo, h), hHi = std::max(hHi, h);
+                    }
+                    if (!(zHi - zLo < 0.9 * sc.lead) || !(hHi - hLo > 1.05 * sc.lead))
+                        continue;   // not one strip along the thread, or not past one turn
+                    ExactSurface strip = sc;
+                    strip.prof = {{cyl.r, (zLo + zHi) / 2}, {cyl.r, (zLo + zHi) / 2 + 1}};
+                    strip.pts.clear();
+                    const std::size_t every = std::max<std::size_t>(1, (v.size() + 1999) / 2000);
+                    for (std::size_t i = 0; i < v.size(); i += every) {
+                        const manifold::vec3 q = topo->at(v[i]);
+                        strip.pts.push_back({q.x, q.y, q.z, 0, 0, 0});
+                    }
+                    out.faces[f] = strip;
+                    v.clear();
+                    break;
+                }
+                v.clear();
+            }
+        }
+        for (std::uint32_t f = 0; f < topo->faceCount; ++f) {
+            std::vector<std::uint64_t> &v = verts[f];
+            if (v.empty() || !out.faces[f].pts.empty())
+                continue;
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+            const std::size_t every = std::max<std::size_t>(1, (v.size() + 1999) / 2000);
+            for (std::size_t i = 0; i < v.size(); i += every) {
+                const manifold::vec3 q = topo->at(v[i]);
+                out.faces[f].pts.push_back({q.x, q.y, q.z, 0, 0, 0});
+            }
+        }
+    }
+    if (!beyond.empty()) {
+        std::string said;
+        for (const auto &[kind, n] : beyond)
+            said += " " + kind + " x" + std::to_string(n);
+        std::fprintf(stderr, "lite: exact: body %llu: faces not plane to torus, by Lite's kind:%s\n", (unsigned long long)body, said.c_str());
+    }
     std::unordered_map<std::uint64_t, int> cornerOf;   // a corner's vertex -> its number in out.corners
-    std::vector<bool> trueCorner;                      // out.corners[k] is a true corner (Topo::corner)
+    std::vector<bool> trueCorner;                     // out.corners[k] is a true corner (Topo::corner)
     for (const auto &chain : topo->edges) {
         ExactCurve e;
         // How it joins the rest (2026-12-03): the faces of the triangles either side, and its end vertices' corners

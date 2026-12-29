@@ -116,6 +116,26 @@
                         if (best >= 0 && bd < 0.05 && doc.deleteEdges([doc.edgeRef(best)]).ok) ++n }
                     root.mkSay("deleted " + n + " of " + MAKE_DELPTS.length + " edges") },
             () => root.mkRound("fillet", "radius", 2.54, 2.54, [], root.mkFlatFaces(0, 0, 1, true))]
+        // The same without the fillet: an imported part's B-spline faces kept through an edit, for Lite's own writer.
+        designs["delete-edge"] = designs["delete-edge-fillet"].slice(0, 3)
+        // A rounded slot (two lines into two tangent half circles) pushed up 10, and a rounded-corner pocket cut 3 into
+        // its top: lines running smoothly into arcs, the commonest sketch there is (2026-12-28: Lite had joined such a
+        // side wall into one face, flats and rounds together, and its export fell back to Heavy).
+        designs["slot-and-pocket"] = [() => {
+                const s = doc.addSketch(root.mkXY(0))
+                doc.addSketchShape(s, {points: [{u: -10, v: -5}, {u: 10, v: -5}, {u: 10, v: 5}, {u: -10, v: 5}, {u: 10, v: 0}, {u: -10, v: 0}],
+                                      lines: [[0, 1], [2, 3]], arcs: [[4, 1, 2], [5, 3, 0]]})
+                doc.finishSketch(s)
+                root.mkExtrude({areas: [root.mkArea(s, 0, 0)], d1: 10, op1: "new"})
+            }, () => {
+                const s = doc.addSketch(root.mkXY(10))
+                // a 12 x 6 rectangle with corners rounded r 2: four lines, four quarter circles
+                doc.addSketchShape(s, {points: [{u: -4, v: -3}, {u: 4, v: -3}, {u: 6, v: -1}, {u: 6, v: 1}, {u: 4, v: 3}, {u: -4, v: 3},
+                                               {u: -6, v: 1}, {u: -6, v: -1}, {u: 4, v: -1}, {u: 4, v: 1}, {u: -4, v: 1}, {u: -4, v: -1}],
+                                      lines: [[0, 1], [2, 3], [4, 5], [6, 7]], arcs: [[8, 1, 2], [9, 3, 4], [10, 5, 6], [11, 7, 0]]})
+                doc.finishSketch(s)
+                root.mkExtrude({areas: [root.mkArea(s, 0, 0)], d1: -3, op1: "cut"})
+            }]
         // Fillet the top of an imported part (MAKE_STEP) at MAKE_R mm: every flat face looking up at the top height.
         designs["import-fillet-top"] = [() => doc.importFile("MAKE_STEP"), root.mkWaitBodies,
             () => root.mkRound("fillet", "radius", MAKE_R, MAKE_R, [], root.mkFlatFaces(0, 0, 1, true))]

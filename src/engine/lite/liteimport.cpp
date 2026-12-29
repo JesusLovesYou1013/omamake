@@ -848,7 +848,10 @@ manifold::Manifold facedBody(FacedTriangles &&t, std::string &why) {
         for (std::size_t f = 0; f < surfaces.size(); ++f) {
             rows[f] = curves::fromExact(surfaces[f]);
             omamake::spline::Patch patch;
-            if (f < splines.size() && !splines[f].empty() && omamake::spline::Patch::fromBytes(splines[f], patch)) {
+            // A NURBS face Lite knows no closer kind of (a thread's flank told as a Helix stays one).
+            static const bool noSplines = std::getenv("OMAMAKE_LITE_NO_IMPORT_SPLINES") != nullptr;   // tests: as before 2026-12-28
+            if (!noSplines && rows[f].kind == curves::Surface::Unknown && f < splines.size() && !splines[f].empty() &&
+                omamake::spline::Patch::fromBytes(splines[f], patch)) {
                 rows[f] = curves::Surface{};
                 rows[f].kind = curves::Surface::Spline;
                 rows[f].spline = std::make_shared<const omamake::spline::Patch>(std::move(patch));

@@ -1662,11 +1662,22 @@ ExactSurface exact(const Surface &s) {
                                                ExactSurface::Other, ExactSurface::Other};
     static_assert(sizeof kinds / sizeof kinds[0] == Surface::Unknown + 1, "one for each kind");
     out.kind = s.kind == Surface::Blend ? ExactSurface::Other : kinds[s.kind];   // Blend: a spline, as Heavy's
+    if (s.kind == Surface::Helix && s.lead != 0 && la::length(s.t) > 0) {
+        // Its own screw surface (2026-12-28), for the STEP writer: axis, angle 0, lead and hand, the section's line.
+        out.kind = ExactSurface::Helical;
+        for (int k = 0; k < 3; ++k)
+            out.c[k] = s.c[k], out.d[k] = s.d[k], out.e[k] = s.e[k];
+        out.lead = std::abs(s.lead);
+        out.hand = s.lead > 0 ? 1 : -1;
+        out.prof = {{s.a.x, s.a.y}, {s.a.x + s.t.x, s.a.y + s.t.y}};
+        return out;
+    }
     if (s.kind == Surface::Spline) {
         // As the Heavy engine names its own spline faces: Spline, with points on it and their normals.
         out.kind = s.spline ? ExactSurface::Spline : ExactSurface::Other;
         if (s.spline) {
             const omamake::spline::Patch &p = *s.spline;
+            out.nurbs = p.bytes();
             constexpr int kSide = 20;
             for (int i = 0; i <= kSide; ++i)
                 for (int j = 0; j <= kSide; ++j) {
@@ -2402,6 +2413,12 @@ manifold::Manifold trueNear(const manifold::Manifold &shape, const manifold::Man
     };
     const auto unsure = [&](std::size_t k) {
         const Surface &s = surf[k];
+        // A file's NURBS face whose edges were only as near it as its file's gap (spline::Patch::gap), past this tol:
+        // its triangles are as true as its file made them, and can't come nearer (2026-12-28: an imported speaker cut
+        // through such faces split 124 thousand triangles to the 469 thousand cap in 357 s, moved points onto faces
+        // that only nearly meet, and left 69 chips; before that day those faces weren't marked, so weren't refined).
+        if (s.kind == Surface::Spline && s.spline && s.spline->gap > tol)
+            return false;
         const vec3 a = P(tris[k].v[0]), b = P(tris[k].v[1]), c = P(tris[k].v[2]);
         // Points across the facet (every quarter of the way along each side): a grazing cut's band is narrow.
         for (int i = 0; i <= 4; ++i)
@@ -2765,9 +2782,34 @@ std::vector<vec3> edgeExact(const Surface &s1, const Surface &s2, const std::vec
         *sag = 0;
     if (chain.size() < 2 || s1.kind == Surface::Unknown || s2.kind == Surface::Unknown || !(step > 0))
         return out;
+    // Beside a NURBS face from a file, as near as that file's own edges were to it (spline::Patch::gap, OpenCascade's
+    // edge tolerance): such a face meets its neighbours only to that (2026-12-28: the speaker's B-spline faces, edges
+    // up to 0.025 mm off them, so every edge beside one came out empty and Lite couldn't write the file itself).
+    double gap = 0;
+    for (const Surface *s : {&s1, &s2})
+        if (s->kind == Surface::Spline && s->spline)
+            gap = std::max(gap, s->spline->gap);
+    const double near = std::max(tol, 1.5 * gap);
+    const double reach = std::max(step, 1e-3) * 4 + near;
     const auto both = [&](vec3 p, vec3 &q) {
+        // Faces that meet only to a file's gap (a NURBS face beside another, nearly touching): where they come within
+        // the gap of each other is a band, not a line, and Newton on both at once slides along it (2026-12-28: the
+        // speaker, 0.01 mm off the file's own edge). The file's own edge is the truth there, and the triangles'
+        // points along it came from it: each moves as little as it must, left where it is when it already lies
+        // within the gap of both, else onto both, else onto each in turn.
+        if (gap > 0 && s1.off(p) <= near && s2.off(p) <= near) {
+            q = p;
+            return true;
+        }
         q = ontoBoth(s1, s2, p);
-        return s1.off(q) <= tol && s2.off(q) <= tol && la::length(q - p) <= std::max(step, 1e-3) * 4;
+        if (s1.off(q) <= near && s2.off(q) <= near && la::length(q - p) <= reach)
+            return true;
+        if (!(gap > 0))
+            return false;
+        q = p;
+        for (int i = 0; i < 40; ++i)
+            q = onto(s2, onto(s1, q));
+        return s1.off(q) <= near && s2.off(q) <= near && la::length(q - p) <= reach;
     };
     for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
         const vec3 a = chain[i], b = chain[i + 1];

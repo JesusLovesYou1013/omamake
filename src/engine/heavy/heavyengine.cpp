@@ -8602,12 +8602,13 @@ bool shapeTriangles(TopoDS_Shape shape, FacedTriangles &out, std::string &why, c
             }
             out.surfaces.resize(faceNumber + 1);
             out.surfaces[faceNumber] = exactSurfaceOf(face);
-            // Fillet's corner patches for Lite (2026-12-11): their own NURBS surface with them (only there, so STEP,
-            // Fit and saved solids read as before).
-            if (cornerPiece && out.surfaces[faceNumber].kind == ExactSurface::Other) {
+            // A face's own NURBS surface for Lite: Fillet's corner patches (2026-12-11), and since 2026-12-28 every
+            // B-spline face (a STEP file's, a saved exact solid's), so Lite keeps it exactly and writes it again as
+            // it is (the speaker's 39 B-spline faces had come into Lite unmarked: its export fell back to Heavy).
+            if (out.surfaces[faceNumber].kind == ExactSurface::Other) {
                 out.splines.resize(faceNumber + 1);
                 out.splines[faceNumber] = splineBytesOf(face);
-                if (out.splines[faceNumber].empty()) {
+                if (out.splines[faceNumber].empty() && cornerPiece) {
                     const BRepAdaptor_Surface a(face);
                     const bool bs = a.GetType() == GeomAbs_BSplineSurface;
                     engineLog("engine: %s: face %u (%s, degrees %d x %d, %d x %d poles) is no B-spline Lite can mark; drawn from its triangles\n",

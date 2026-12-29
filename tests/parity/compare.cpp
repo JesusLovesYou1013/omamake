@@ -80,7 +80,8 @@ static std::vector<gp_Pnt> pointsOn(const TopoDS_Shape &s, size_t most) {
 
 // Each point's distance to `to`'s surface (its shells, not the solid: a point inside it is not 0 away): the largest
 // (and where), the mean. Spread over the processor's cores, each with its own distance finder.
-struct Apart { double most = 0, mean = 0; gp_Pnt at; size_t n = 0; bool ok = true; };
+struct Apart { double most = 0, mean = 0; gp_Pnt at; size_t n = 0; bool ok = true; std::vector<std::pair<double, gp_Pnt>> far; };
+static constexpr double kFar = 0.01;   // mm: summary.py's TOL; points farther apart than it are looked at again (below)
 static Apart apart(const std::vector<gp_Pnt> &pts, const TopoDS_Shape &to) {
     TopoDS_Compound skin;
     BRep_Builder bb;
@@ -103,6 +104,7 @@ static Apart apart(const std::vector<gp_Pnt> &pts, const TopoDS_Shape &to) {
                 const double v = d.Value();
                 r.mean += v; ++r.n;
                 if (v > r.most) { r.most = v; r.at = pts[i]; }
+                if (v > kFar) r.far.push_back({v, pts[i]});
             }
         });
     for (std::thread &t : run)
@@ -111,9 +113,41 @@ static Apart apart(const std::vector<gp_Pnt> &pts, const TopoDS_Shape &to) {
     for (const Apart &p : part) {
         r.mean += p.mean; r.n += p.n; r.ok = r.ok && p.ok;
         if (p.most > r.most) { r.most = p.most; r.at = p.at; }
+        r.far.insert(r.far.end(), p.far.begin(), p.far.end());
     }
     if (r.n) r.mean /= double(r.n);
     return r;
+}
+
+// How far past its file's own accuracy the farthest-apart points lie (2026-12-28): a CAD file's faces meet only to its
+// edges' tolerance (the speaker's B-spline faces: edges up to 0.025 mm off them), and an engine that puts such an edge
+// where the faces come nearest, not on the file's own curve, may differ from it by that much there. Each point farther
+// apart than kFar is allowed 1.5 x the tolerance of the loosest of A's (the Heavy file's) edges whose zone reaches it
+// (within that allowance plus kFar); the most any point lies past what it is allowed (0: all within the file's accuracy).
+static double pastTolerance(const std::vector<std::pair<double, gp_Pnt>> &far, const TopoDS_Shape &a, double *tolThere, gp_Pnt *worstAt = nullptr) {
+    std::vector<std::pair<double, gp_Pnt>> pts = far;
+    std::sort(pts.begin(), pts.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+    if (pts.size() > 200) pts.resize(200);
+    std::vector<TopoDS_Edge> edges;
+    for (TopExp_Explorer e(a, TopAbs_EDGE); e.More(); e.Next()) edges.push_back(TopoDS::Edge(e.Current()));
+    double worst = 0;
+    if (tolThere) *tolThere = 0;
+    for (const auto &[v, p] : pts) {
+        if (v - kFar <= worst) break;   // sorted: none further can be worse
+        const TopoDS_Vertex pv = BRepBuilderAPI_MakeVertex(p);
+        // Every edge of A whose tolerance zone (1.5 x its tolerance, plus kFar) reaches the point: the largest
+        // allowance among them (near a corner several edges meet, each as loose as its file made it).
+        double tol = 0;
+        for (const TopoDS_Edge &e : edges) {
+            const double te = BRep_Tool::Tolerance(e);
+            if (1.5 * te <= std::max(kFar, 1.5 * tol)) continue;   // couldn't allow more than already
+            BRepExtrema_DistShapeShape d(pv, e);
+            if (d.IsDone() && d.Value() <= 1.5 * te + kFar) tol = te;
+        }
+        const double allow = std::max(kFar, 1.5 * tol);
+        if (v - allow > worst) { worst = v - allow; if (tolThere) *tolThere = tol; if (worstAt) *worstAt = p; }
+    }
+    return worst;
 }
 
 int main(int argc, char **argv) {
@@ -134,5 +168,14 @@ int main(int argc, char **argv) {
     printf("volume off %.4f %% | A to B: most %.6f mm at (%.3f %.3f %.3f), mean %.6f | B to A: most %.6f mm at (%.3f %.3f %.3f), mean %.6f | points %zu %zu%s\n",
            va ? 100 * (vb - va) / va : 0, ab.most, ab.at.X(), ab.at.Y(), ab.at.Z(), ab.mean, ba.most, ba.at.X(), ba.at.Y(), ba.at.Z(), ba.mean,
            ab.n, ba.n, ab.ok && ba.ok ? "" : " (some distances failed)");
+    std::vector<std::pair<double, gp_Pnt>> far = ab.far;
+    far.insert(far.end(), ba.far.begin(), ba.far.end());
+    if (!far.empty()) {
+        double tolThere = 0;
+        gp_Pnt at;
+        const double past = pastTolerance(far, a, &tolThere, &at);
+        printf("past the file's own edge tolerance: most %.6f mm at (%.3f %.3f %.3f) (%zu points over %.3f mm; A's edge tolerance %.6f mm there)\n", past,
+               at.X(), at.Y(), at.Z(), far.size(), kFar, tolThere);
+    }
     return 0;
 }

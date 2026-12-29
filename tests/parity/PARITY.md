@@ -23,11 +23,31 @@
      face-push now matches 0.00000 mm both ways (made in Heavy, rebuilt in Lite, and the reverse).
    - **Still by number:** construction-plane refs, and sketches that follow a face. A plain rebuild uses their saved
      plane, so they're right; only a Timeline edit of an earlier step, after an engine swap, would follow the wrong face.
-2. **Lite can't write these STEP files itself**, so the export rebuilds the whole design in Heavy:
-   - fillets on round edges (the writer's solid comes out 5-8 % small and is refused);
-   - fillets meeting at a box corner ("edge couldn't be made");
-   - threads and free-form/imported faces (stages 2-3 of Lite's writer, not built yet).
+2. **Lite can't write these STEP files itself**, so the export rebuilds the whole design in Heavy.
    - **Cost:** the speaker took 41 s and 522 MB from Lite, against 0.4 s in Heavy. That's too heavy for an N200 or a 4 GB PC.
+   - **2026-12-28: what Lite now writes itself.**
+     - Threads: a flank is a ruled B-spline through its exact helices, as Heavy's are. A crest or root strip winding
+       round more than once is written the same way, not on a cylinder that would lie over itself. Each face's
+       trimming curves are its edges' own (turn, s), not OpenCascade's projections.
+       - Result: M6 holes and M8 peg match Heavy, volumes to 1e-7, export about 0.3 s.
+     - A file's B-spline faces: every one now reaches Lite as its own NURBS surface (only fillet corners did), and the
+       writer writes it as it is.
+       - Edges beside such a face are allowed the file's own gap (`spline::Patch::gap`: the speaker's edges sit up to
+         0.025 mm off its faces). Elsewhere the limits are unchanged.
+     - A face with unmarked triangles that all lie on its one surface (a fillet tool's far side kept in a flat face)
+       counts as that surface.
+     - The writer's volume check measures again to 1e-7 before refusing, since the quick measure misreads long
+       B-spline faces.
+   - **Still through Heavy:**
+     - The speaker after delete-the-line and fillet: Lite's own fillet leaves a flat wall where Heavy's round runs into
+       a turned surface. That is gap 4, a shape difference, and Lite rightly refuses to write it.
+     - Rounds along sketch curves (Swept), turned and pushed sketch curves (Revolution, Extrusion) and chamfer corner
+       blends (Blend): Lite tracks them exactly but doesn't write them yet. None blocked a saved design.
+     - STL meshes and pre-tracking files (saved before 2026-12): only triangles, written as flat facets by both engines.
+   - **Speaker, line deleted only** (`OMAMAKE_LITE_OWN_WRITER=1`): Lite writes it. It is within about 0.012 mm of Heavy
+     at a few edges between nearly tangent B-spline faces, where Lite puts the edge where the faces come nearest and
+     Heavy keeps the file's edge curve (file tolerance there 0.002-0.008 mm). The volume agrees to 0.0001 %, with the
+     same 152 faces. Not yet counted a match.
 3. **Lite can't read some STEP files that Heavy reads** ("the imported body couldn't be read back (Imported rule)").
    - **Cause:** the file has a zero-area sliver face whose outline crosses itself. Lite's mesher leaves gaps beside it
      ("open side ... 20.97 mm long"), so the body isn't closed and is refused.
@@ -63,6 +83,37 @@
    - "Only flat faces can be extruded";
    - imported bodies "not in the file as it was imported";
    - "Pick a face ... to extrude up to".
+
+## Regression run (2026-12-29, Lite writes threads and B-spline faces)
+
+- **Coverage:** 17 of 17 MATCH (adds `slot-and-pocket`), 0 worse.
+- **Saved designs:** 141 checked; 137 unchanged, 4 changed (all still MATCH), 0 worse.
+  - Lite's own volume moved on four designs; only the Fit spacer's comes out much closer to Heavy (it was -42.4 mm3, now +3.9: its fitted faces keep their exact surfaces). The others are small shifts: Test Sketch +3.13 to +1.86, ProectIssue +36.3 to +34.8, speaker-try -9.5 to -10.2.
+- **Found and fixed during the run:**
+  - The speaker-suite cut came out as 69 chips. Lite refined a grazing cut on B-spline faces past the file's own gap, up to its triangle cap; it no longer refines a face whose gap exceeds the tolerance.
+  - ProectIssue's Lite volume took 13 minutes. Points were put onto B-spline faces by normal steps (about 18 nearest-point searches each); now one search.
+- **Test runs are capped:** `run.sh` runs each app under a `PARITY_MEM` cap (default 4G, the low-end machine's size) and reports "over the 4G memory cap". Each run deletes its working copies when done.
+  - The old `suitehammer/result.omamake` makes Heavy use 12-19 GB uncapped. Under the cap, OmaMake's own memory guard stopped it cleanly at 4 GB. Already a both-fail.
+
+## Gaps still open (2026-12-29)
+
+1. **Heavy's memory on long designs:** `suitehammer/result.omamake` (86 extrudes) takes 12-19 GB in Heavy. That is far past a 4 GB PC.
+2. **Lite doesn't write Swept, Revolution, Extrusion or Blend faces yet.** It tracks them exactly but hands their export to Heavy.
+3. **ProectIssue:** Lite's own volume is 0.1 % high. One cylinder-to-torus edge can't be put on both surfaces, so the volume falls back to triangles. The export matches.
+4. **Edges between nearly tangent B-spline faces** (speaker, line deleted) sit about 0.001 mm past the file's tolerance.
+5. **Faces holding mixed surfaces** (the face-split probes) still go through Heavy.
+6. **Lite's fillet where a straight round meets a turned surface** (speaker, delete the line and fillet): it leaves a flat wall.
+
+## Tools added 2026-12-28
+
+- `OMAMAKE_LITE_OWN_WRITER=1`: Lite writes from its own true surfaces even when every body carries an exact solid,
+  so the check measures what Lite itself tracks.
+- `OMAMAKE_DEBUG_EXACTSTEP_DUMP=<folder>`: keeps each solid Lite's writer makes (`body<n>.brep`), to look at one it
+  refused.
+- `compare.cpp`: points farther apart than 0.01 mm are allowed 1.5 x the tolerance of the loosest Heavy-file edge
+  whose zone reaches them (a CAD file's faces meet only to that). `summary.py` counts all-within as MATCH.
+- `designs.qml`: `slot-and-pocket` (lines into tangent arcs), `delete-edge` (the speaker's line deleted, no fillet),
+  `import-fillet-top`.
 
 ## Regression run (2026-12-28, after fixes 5 and 6)
 

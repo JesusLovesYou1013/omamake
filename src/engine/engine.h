@@ -475,6 +475,14 @@ struct ExactSurface {
     // where it climbs from c, heights wrapped into 0..lead. Its points, about 400 at most.
     std::vector<std::array<double, 2>> prof;
     std::vector<std::array<double, 6>> pts;    // spline: points on it with their normals (x, y, z, nx, ny, nz), 2000 at most
+    // Helical from Lite (2026-12-28, a thread's flank as Lite's Thread tool keeps it): e its angle 0 (square to d);
+    // prof two points (out from the axis, along it) of its straight section there; turned by angle q about d (right
+    // hand) the section has moved hand x lead x q / 2 pi along d. pts: the face's own points (normals 0), so the STEP
+    // writer knows how far round and out it runs. e all 0 otherwise (recognizeSurface's, prof wrapped as said above).
+    double e[3] = {0, 0, 0};
+    // Spline (2026-12-28): its own NURBS surface (spline::Patch::bytes) when the engine knows it exactly; the STEP
+    // writer writes it as it is. Empty: only the points above are known.
+    std::string nurbs;
 };
 struct ExactCurve {
     // Circle: a whole circle or an arc of one. Ellipse, Helix and Spline (2026-12-03) only from recognizeCurve
